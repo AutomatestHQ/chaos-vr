@@ -20,6 +20,9 @@ add_library(chaosvr_core STATIC
     src/voxel_mesher.cpp
     src/voxel_bastion.cpp
     src/world_catalog.cpp
+    src/sgsr_pipeline.cpp
+    src/optical_flow.cpp
+    src/thermal_governor.cpp
 )
 
 target_include_directories(chaosvr_core PUBLIC
@@ -56,4 +59,9 @@ if(CHAOSVR_BUILD_TESTS AND NOT ANDROID)
     target_link_libraries(test_w5_worlds PRIVATE chaosvr_core)
     target_include_directories(test_w5_worlds PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     add_test(NAME w5_worlds COMMAND test_w5_worlds)
+
+    add_executable(test_w2_sgsr_thermal tests/test_w2_sgsr_thermal.cpp)
+    target_link_libraries(test_w2_sgsr_thermal PRIVATE chaosvr_core)
+    target_include_directories(test_w2_sgsr_thermal PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    add_test(NAME w2_sgsr_thermal COMMAND test_w2_sgsr_thermal)
 endif()

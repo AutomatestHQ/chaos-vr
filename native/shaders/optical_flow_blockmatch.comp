@@ -1,0 +1,29 @@
+#version 320 es
+// SPDX-License-Identifier: MIT
+// Lightweight block-match optical-flow frame fill with hard scene-cut bypass.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D uPrevFrame;
+layout(binding = 1) uniform sampler2D uCurrFrame;
+layout(rgba16f, binding = 2) writeonly uniform highp image2D uOutFrame;
+
+uniform float uAlpha;
+uniform int uSceneCut;
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = imageSize(uOutFrame);
+    if (coord.x >= sz.x || coord.y >= sz.y) {
+        return;
+    }
+    vec2 uv = (vec2(coord) + 0.5) / vec2(sz);
+    vec4 prevC = texture(uPrevFrame, uv);
+    vec4 currC = texture(uCurrFrame, uv);
+    if (uSceneCut != 0) {
+        imageStore(uOutFrame, coord, uAlpha >= 0.5 ? currC : prevC);
+        return;
+    }
+    float diff = length(currC.rgb - prevC.rgb);
+    vec4 blended = diff > 0.25 ? (uAlpha >= 0.5 ? currC : prevC) : mix(prevC, currC, clamp(uAlpha, 0.0, 1.0));
+    imageStore(uOutFrame, coord, blended);
+}
