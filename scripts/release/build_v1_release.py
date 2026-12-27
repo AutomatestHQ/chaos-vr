@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Reproducible sealed release builder for Chaos VR APK + ROG Companion Baker zip (apk-delivery)."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import os
+import shutil
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+FIXED_ZIP_DATE = (2026, 1, 1, 0, 0, 0)
+SKIP_PARTS = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", "dist", "build"})
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def build_deterministic_baker_zip(baker_dir: Path, out_zip: Path) -> Path:
+    """Packs tools/rog-baker deterministically (sorted paths, fixed mtime, zero __pycache__/.pyc)."""
+    out_zip.parent.mkdir(parents=True, exist_ok=True)
+    files = sorted(
+        p for p in baker_dir.rglob("*")
+        if p.is_file()
+        and not any(part in SKIP_PARTS or part.endswith(".egg-info") for part in p.relative_to(baker_dir).parts)
+        and p.suffix.lower() not in (".pyc", ".pyo")
+    )
+    with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for f in files:
+            rel = f.relative_to(baker_dir).as_posix()
+            zi = zipfile.ZipInfo(rel, date_time=FIXED_ZIP_DATE)
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            zi.external_attr = 0o644 << 16
+            zf.writestr(zi, f.read_bytes())
+    return out_zip
+
+
+def strip_idsig_files(dist_dir: Path) -> list[Path]:
+    """Removes any apksigner *.idsig sidecars so rclone check --one-way passes cleanly."""
+    removed: list[Path] = []
+    for p in sorted(dist_dir.glob("*.idsig")):
+        p.unlink()
+        removed.append(p)
+    return removed
+
+
+def write_and_verify_sha256sums(dist_dir: Path, artifact_names: list[str]) -> Path:
+    sums_path = dist_dir / "SHA256SUMS.txt"
+    lines: list[str] = []
+    expected: dict[str, str] = {}
+    for name in sorted(artifact_names):
+        fp = dist_dir / name
+        if not fp.is_file():
+            raise FileNotFoundError(f"missing release artifact: {fp}")
+        digest = sha256_file(fp)
+        expected[name] = digest
+        lines.append(f"{digest}  {name}")
+    sums_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    # Verify round-trip readback immediately.
+    for line in sums_path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        recorded_sha, recorded_name = line.split("  ", 1)
+        actual = sha256_file(dist_dir / recorded_name)
+        if actual != recorded_sha:
+            raise RuntimeError(f"SHA-256 mismatch for {recorded_name}: {actual} != {recorded_sha}")
+    leftover = list(dist_dir.glob("*.idsig"))
+    if leftover:
+        raise RuntimeError(f"unexpected .idsig sidecar(s) remain in {dist_dir}: {leftover}")
+    return sums_path
+
+
+def verify_apk_contents(apk_path: Path) -> None:
+    with zipfile.ZipFile(apk_path, "r") as zf:
+        names = set(zf.namelist())
+    required = {"lib/arm64-v8a/libchaosvr.so", "assets/cas/cas_manifest.json"}
+    missing = sorted(required - names)
+    if missing:
+        raise RuntimeError(f"APK missing required entries: {missing}")
+
+
+def _find_build_tool(name: str) -> Path:
+    sdk_root = Path(os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or Path.home() / "Android/Sdk")
+    bt = sdk_root / "build-tools/35.0.0" / name
+    if bt.is_file():
+        return bt
+    found = shutil.which(name)
+    if found:
+        return Path(found)
+    raise FileNotFoundError(f"cannot locate Android build tool: {name}")
+
+
+def _parse_apksigner_sha256(output: str) -> str:
+    for line in output.splitlines():
+        if "certificate SHA-256 digest:" in line:
+            return line.split(":", 1)[1].strip().lower()
+    raise RuntimeError("could not parse certificate SHA-256 digest from apksigner output")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Build & seal Chaos VR release APK + ROG Baker zip")
+    parser.add_argument("--version", default="1.0.1")
+    parser.add_argument("--dist-dir", type=Path, default=ROOT / "dist")
+    parser.add_argument("--skip-gradle", action="store_true")
+    args = parser.parse_args(argv)
+
+    secrets_dir = Path.home() / ".config/chaos-vr/.secrets"
+    p12_path = Path(os.environ.get("SIGNING_P12_PATH", str(secrets_dir / "chaos-vr-release.p12")))
+    pass_file = Path(os.environ.get("SIGNING_PASS_FILE", str(secrets_dir / "chaos-vr-release.pass")))
+    fp_file = Path(os.environ.get("SIGNING_FP_FILE", str(secrets_dir / "chaos-vr-release.sha256")))
+
+    for req in (p12_path, pass_file, fp_file):
+        if not req.is_file():
+            print(f"[RELEASE-FAIL] missing external signing file: {req}", file=sys.stderr)
+            return 2
+
+    dist_dir = args.dist_dir.resolve()
+    if dist_dir.exists():
+        for old in list(dist_dir.glob("*.apk")) + list(dist_dir.glob("*.zip")) + list(dist_dir.glob("*.idsig")):
+            old.unlink()
+    dist_dir.mkdir(parents=True, exist_ok=True)
+
+    apk_name = f"chaos-vr-v{args.version}.apk"
+    zip_name = f"chaos-vr-rog-baker-v{args.version}.zip"
+    unsigned_apk = ROOT / "app/build/outputs/apk/release/app-release-unsigned.apk"
+    aligned_apk = dist_dir / f".aligned-{apk_name}"
+    signed_apk = dist_dir / apk_name
+
+    if not args.skip_gradle:
+        subprocess.run(
+            ["./gradlew", "--no-daemon", "--max-workers=2", ":app:assembleRelease"],
+            cwd=ROOT,
+            check=True,
+        )
+    if not unsigned_apk.is_file():
+        print(f"[RELEASE-FAIL] missing unsigned APK: {unsigned_apk}", file=sys.stderr)
+        return 2
+
+    zipalign = _find_build_tool("zipalign")
+    apksigner = _find_build_tool("apksigner")
+    subprocess.run([str(zipalign), "-p", "-f", "-v", "4", str(unsigned_apk), str(aligned_apk)], check=True)
+    subprocess.run(
+        [
+            str(apksigner), "sign",
+            "--ks", str(p12_path),
+            "--ks-type", "PKCS12",
+            "--ks-pass", f"file:{pass_file}",
+            "--v1-signing-enabled", "true",
+            "--v2-signing-enabled", "true",
+            "--v3-signing-enabled", "true",
+            "--out", str(signed_apk),
+            str(aligned_apk),
+        ],
+        check=True,
+    )
+    aligned_apk.unlink(missing_ok=True)
+    strip_idsig_files(dist_dir)
+
+    verify_proc = subprocess.run(
+        [str(apksigner), "verify", "--print-certs", str(signed_apk)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    actual_fp = _parse_apksigner_sha256(verify_proc.stdout)
+    expected_fp = fp_file.read_text(encoding="utf-8").strip().lower().split()[0]
+    if actual_fp != expected_fp:
+        print(f"[RELEASE-FAIL] cert SHA-256 mismatch: {actual_fp} != {expected_fp}", file=sys.stderr)
+        return 3
+
+    verify_apk_contents(signed_apk)
+    subprocess.run(
+        [sys.executable, str(ROOT / "scripts/ci/check_lgpl_ffmpeg_audit.py"), "--apk", str(signed_apk)],
+        check=True,
+    )
+
+    build_deterministic_baker_zip(ROOT / "tools/rog-baker", dist_dir / zip_name)
+    sums_path = write_and_verify_sha256sums(dist_dir, [apk_name, zip_name])
+    print(f"PASS: Sealed release v{args.version} ready in {dist_dir}")
+    print(f"CERT_SHA256={actual_fp}")
+    print(sums_path.read_text(encoding="utf-8").strip())
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

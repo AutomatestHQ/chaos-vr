@@ -9,7 +9,8 @@ import os
 import sys
 from pathlib import Path
 
-from .cvr3d_format import MAX_PARALLAX_DEG, verify_cvr3d_sidecar, write_cvr3d_sidecar
+from .cvr3d_format import DEFAULT_MODEL_ID, MAX_PARALLAX_DEG, verify_cvr3d_sidecar, write_cvr3d_sidecar
+from .pipeline import bake_video_gpu
 from .thermal_guard import check_rog_guards
 
 
@@ -21,14 +22,18 @@ def _read_key(env_name: str) -> bytes:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Chaos VR ROG Companion Baker (.cvr3d)")
+    parser = argparse.ArgumentParser(description="Chaos VR ROG Companion Baker (.cvr3d + Full-SBS hevc_nvenc)")
     parser.add_argument("--check-guards", action="store_true")
     parser.add_argument("--bake", type=Path, help="Input 2D video path")
     parser.add_argument("--out", type=Path, help="Output .cvr3d sidecar path")
+    parser.add_argument("--sbs-out", type=Path, help="Output 3840x1080 Full-SBS .mp4 path (GPU mode)")
     parser.add_argument("--verify", type=Path, help="Verify existing .cvr3d sidecar")
     parser.add_argument("--key-env", default="CVR_BAKER_HMAC_KEY")
     parser.add_argument("--parallax-deg", type=float, default=1.0)
-    parser.add_argument("--codec", choices=("av1", "hevc"), default="av1")
+    parser.add_argument("--codec", choices=("hevc", "av1"), default="hevc")
+    parser.add_argument("--backend", choices=("auto", "torch", "onnx"), default="auto")
+    parser.add_argument("--onnx-model", type=Path, help="Path to local Apache-2.0 Depth-Anything-V2-Small ONNX model")
+    parser.add_argument("--fps", type=float, default=30.0)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--allow-cpu-test", action="store_true")
     args = parser.parse_args(argv)
@@ -60,19 +65,48 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[GUARD-BLOCK] {json.dumps(report)}", file=sys.stderr)
             return 3
         if args.dry_run:
-            print(json.dumps({"dry_run": True, "input": str(args.bake), "out": str(args.out)}))
+            print(json.dumps({
+                "dry_run": True,
+                "model_id": DEFAULT_MODEL_ID,
+                "codec": args.codec,
+                "input": str(args.bake),
+                "out": str(args.out),
+                "sbs_out": str(args.sbs_out) if args.sbs_out else None,
+            }))
             return 0
         try:
             key = _read_key(args.key_env)
         except ValueError as exc:
             print(f"[ERROR] {exc}", file=sys.stderr)
             return 2
-        # Deterministic placeholder RGBD frame descriptor when baking in host/CI mode.
-        src_digest = hashlib.sha256(args.bake.read_bytes()).digest()
-        depth_payload = b"CVR3D-RGBD-V1:" + src_digest
+
+        if args.allow_cpu_test:
+            # Deterministic CI-only payload (no GPU/CUDA runtime required).
+            src_digest = hashlib.sha256(args.bake.read_bytes()).digest()
+            depth_payload = f"CVR3D-RGBD-V1:ci:{DEFAULT_MODEL_ID}:".encode("ascii") + src_digest
+        else:
+            sbs_out = args.sbs_out or args.out.with_name(f"{args.out.stem}.sbs.mp4")
+            try:
+                depth_payload = bake_video_gpu(
+                    input_path=args.bake,
+                    sbs_out_path=sbs_out,
+                    parallax_deg=args.parallax_deg,
+                    backend=args.backend,
+                    onnx_model_path=args.onnx_model,
+                    fps=args.fps,
+                )
+            except (OSError, RuntimeError, ValueError) as exc:
+                print(f"[BAKER-ERROR] {exc}", file=sys.stderr)
+                return 4
+
         manifest = write_cvr3d_sidecar(
-            args.out, args.bake, depth_payload, key,
-            parallax_deg=args.parallax_deg, codec=args.codec,
+            args.out,
+            args.bake,
+            depth_payload,
+            key,
+            parallax_deg=args.parallax_deg,
+            model_id=DEFAULT_MODEL_ID,
+            codec=args.codec,
         )
         print(json.dumps(manifest, indent=2))
         return 0
