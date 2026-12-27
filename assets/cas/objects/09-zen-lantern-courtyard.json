@@ -1,0 +1,15 @@
+{
+  "comfort_distance_m": 3.5,
+  "is_rest_sanctuary": true,
+  "license": "CC0-1.0",
+  "max_triangles_per_eye": 160000,
+  "network_required": false,
+  "palette": {
+    "accent_luminous": "#4ADE32",
+    "accent_primary": "#3C8527",
+    "background": "#0F172A",
+    "structure": "#334155"
+  },
+  "schema": "chaos-vr-world/v1",
+  "slug": "09-zen-lantern-courtyard"
+}

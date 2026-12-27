@@ -1,0 +1,20 @@
+{
+  "chunk_size": 16,
+  "hotbar": [
+    "Wall",
+    "Emerald Beacon",
+    "Pick"
+  ],
+  "license": "CC0-1.0",
+  "max_triangles_per_eye": 400000,
+  "network_required": false,
+  "night_duration_s": 240,
+  "palette": {
+    "beacon_luminous": "#4ADE32",
+    "beacon_primary": "#3C8527",
+    "sky": "#0F172A",
+    "wall": "#526378"
+  },
+  "schema": "chaos-vr-game/v1",
+  "slug": "voxel-bastion"
+}
