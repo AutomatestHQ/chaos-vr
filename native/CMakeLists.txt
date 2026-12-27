@@ -25,6 +25,7 @@ add_library(chaosvr_core STATIC
     src/thermal_governor.cpp
     src/depth_pipeline.cpp
     src/dibr_synth.cpp
+    src/hrtf_mixer.cpp
 )
 
 target_include_directories(chaosvr_core PUBLIC
@@ -71,4 +72,9 @@ if(CHAOSVR_BUILD_TESTS AND NOT ANDROID)
     target_link_libraries(test_w3_depth PRIVATE chaosvr_core)
     target_include_directories(test_w3_depth PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     add_test(NAME w3_depth COMMAND test_w3_depth)
+
+    add_executable(test_w4_media_hrtf tests/test_w4_media_hrtf.cpp)
+    target_link_libraries(test_w4_media_hrtf PRIVATE chaosvr_core)
+    target_include_directories(test_w4_media_hrtf PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    add_test(NAME w4_media_hrtf COMMAND test_w4_media_hrtf)
 endif()
