@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: MIT
-"""Unit tests for Chaos VR ROG Companion Baker (.cvr3d sign/verify round-trip)."""
+"""Unit tests for Chaos VR ROG Companion Baker (Apache-2.0 Depth-Anything-V2-Small pipeline & .cvr3d)."""
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
 import os
 import sys
 import tempfile
@@ -13,11 +16,22 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools/rog-baker"))
 
 from chaos_vr_baker import cli  # noqa: E402
-from chaos_vr_baker.cvr3d_format import verify_cvr3d_sidecar, write_cvr3d_sidecar  # noqa: E402
+from chaos_vr_baker.cvr3d_format import (  # noqa: E402
+    DEFAULT_MODEL_ID,
+    verify_cvr3d_sidecar,
+    write_cvr3d_sidecar,
+)
+from chaos_vr_baker.pipeline import (  # noqa: E402
+    TemporalDepthSmoother,
+    build_decode_cmd,
+    build_hevc_nvenc_cmd,
+    compute_max_disparity_px,
+    warp_dibr_full_sbs_rgb,
+)
 
 
 class RogBakerTest(unittest.TestCase):
-    def test_cvr3d_round_trip_and_tamper_rejection(self) -> None:
+    def test_cvr3d_round_trip_strict_model_id_and_tamper_rejection(self) -> None:
         key = b"unit-test-key-minimum-16-bytes"
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -25,9 +39,29 @@ class RogBakerTest(unittest.TestCase):
             src.write_bytes(b"fake-2d-video-bytes")
             out = root / "sample.cvr3d"
 
-            write_cvr3d_sidecar(out, src, b"depth-stream", key, parallax_deg=1.0)
+            manifest = write_cvr3d_sidecar(out, src, b"depth-stream", key, parallax_deg=1.0)
+            self.assertEqual(manifest["model_id"], DEFAULT_MODEL_ID)
+            self.assertEqual(manifest["codec"], "hevc")
             ok, msg = verify_cvr3d_sidecar(out, key)
             self.assertTrue(ok, msg)
+
+            # Non-Apache-2.0 model IDs rejected on write AND verify.
+            with self.assertRaises(ValueError):
+                write_cvr3d_sidecar(
+                    root / "bad_model.cvr3d", src, b"x", key,
+                    model_id="depth-anything-v2-large-apache2",
+                )
+            bad_model_zip = root / "tampered_model.cvr3d"
+            tampered_manifest = dict(manifest, model_id="depth-anything-v2-large")
+            raw_m = json.dumps(tampered_manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            bad_sig = hmac.new(key, raw_m, hashlib.sha256).hexdigest().encode("ascii")
+            with zipfile.ZipFile(bad_model_zip, "w") as zf:
+                zf.writestr("manifest.json", raw_m)
+                zf.writestr("signature.hmac", bad_sig)
+                zf.writestr("depth_stream.bin", b"depth-stream")
+            ok_bm, msg_bm = verify_cvr3d_sidecar(bad_model_zip, key)
+            self.assertFalse(ok_bm)
+            self.assertIn("disallowed model_id", msg_bm)
 
             # Wrong key fails closed.
             ok_wrong, _ = verify_cvr3d_sidecar(out, b"different-key-minimum-16-bytes")
@@ -47,7 +81,39 @@ class RogBakerTest(unittest.TestCase):
             self.assertFalse(ok_t)
             self.assertIn("mismatch", msg_t)
 
-    def test_cli_bake_and_verify(self) -> None:
+    def test_temporal_ema_smoother_and_hard_cut_reset(self) -> None:
+        smoother = TemporalDepthSmoother(alpha=0.25, cut_threshold=0.18)
+        f1 = smoother.smooth([0.2, 0.2, 0.2, 0.2])
+        self.assertEqual(f1, [0.2, 0.2, 0.2, 0.2])
+        f2 = smoother.smooth([0.3, 0.3, 0.3, 0.3])
+        self.assertAlmostEqual(f2[0], 0.225, places=4)
+        self.assertEqual(smoother.cut_resets, 0)
+        # Hard cut jumps by > 0.18 -> immediate reset, zero ghosting.
+        f3 = smoother.smooth([0.9, 0.9, 0.9, 0.9])
+        self.assertEqual(f3, [0.9, 0.9, 0.9, 0.9])
+        self.assertEqual(smoother.cut_resets, 1)
+
+    def test_dibr_full_sbs_dimensions_and_ffmpeg_nvenc_commands(self) -> None:
+        disp_ok = compute_max_disparity_px(1920, 1.0)
+        self.assertGreater(disp_ok, 0.0)
+        self.assertLess(disp_ok, compute_max_disparity_px(1920, 1.5))
+        with self.assertRaises(ValueError):
+            compute_max_disparity_px(1920, 1.51)
+
+        w, h = 8, 4
+        rgb = bytes([i % 255 for i in range(w * h * 3)])
+        depth = [0.0 if (i % w) < 4 else 1.0 for i in range(w * h)]
+        sbs = warp_dibr_full_sbs_rgb(rgb, depth, w, h, parallax_deg=1.5)
+        self.assertEqual(len(sbs), w * 2 * h * 3)
+
+        dec = build_decode_cmd(Path("in.mp4"))
+        self.assertIn("rawvideo", dec)
+        self.assertIn("rgb24", dec)
+        enc = build_hevc_nvenc_cmd(Path("out.sbs.mp4"))
+        self.assertIn("hevc_nvenc", enc)
+        self.assertIn("3840x1080", enc)
+
+    def test_cli_bake_and_verify_deterministic_ci_mode(self) -> None:
         env_key = "CVR_BAKER_TEST_KEY"
         os.environ[env_key] = "cli-roundtrip-key-at-least-16b"
         try:

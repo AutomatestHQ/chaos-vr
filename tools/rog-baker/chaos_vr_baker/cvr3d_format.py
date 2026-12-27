@@ -10,6 +10,8 @@ from pathlib import Path
 
 MAX_PARALLAX_DEG = 1.5
 SCHEMA_VERSION = "cvr3d/v1"
+DEFAULT_MODEL_ID = "depth-anything-v2-small"
+ALLOWED_MODEL_IDS = frozenset({DEFAULT_MODEL_ID})
 
 
 def _canonical_json(obj: dict) -> bytes:
@@ -22,11 +24,13 @@ def write_cvr3d_sidecar(
     depth_payload: bytes,
     signing_key: bytes,
     parallax_deg: float = 1.0,
-    model_id: str = "depth-anything-v2-large-apache2",
-    codec: str = "av1",
+    model_id: str = DEFAULT_MODEL_ID,
+    codec: str = "hevc",
 ) -> dict:
     if not (0.0 <= parallax_deg <= MAX_PARALLAX_DEG):
         raise ValueError(f"parallax_deg {parallax_deg} outside safe range [0.0, {MAX_PARALLAX_DEG}]")
+    if model_id not in ALLOWED_MODEL_IDS:
+        raise ValueError(f"disallowed model_id {model_id!r}; only Apache-2.0 {sorted(ALLOWED_MODEL_IDS)} allowed")
     if len(signing_key) < 16:
         raise ValueError("signing_key must be at least 16 bytes")
 
@@ -82,6 +86,9 @@ def verify_cvr3d_sidecar(sidecar_path: Path, signing_key: bytes) -> tuple[bool, 
 
     if manifest.get("schema") != SCHEMA_VERSION:
         return False, f"unsupported schema: {manifest.get('schema')!r}"
+    model_id = manifest.get("model_id")
+    if model_id not in ALLOWED_MODEL_IDS:
+        return False, f"disallowed model_id: {model_id!r} (only Apache-2.0 {sorted(ALLOWED_MODEL_IDS)} allowed)"
     px = manifest.get("parallax_deg")
     if not isinstance(px, (int, float)) or not (0.0 <= px <= MAX_PARALLAX_DEG):
         return False, f"unsafe parallax_deg: {px!r}"

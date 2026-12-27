@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 [project]
 name = "chaos-vr-rog-baker"
-version = "1.0.0"
+version = "1.0.1"
 description = "Offline ROG workstation companion baker producing signed .cvr3d stereo sidecars for Chaos VR"
 requires-python = ">=3.11"
 license = { text = "MIT" }
