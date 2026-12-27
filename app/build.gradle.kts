@@ -16,10 +16,6 @@ android {
         versionCode = 1
         versionName = "1.0.0"
 
-        ndk {
-            abiFilters += "arm64-v8a"
-        }
-
         externalNativeBuild {
             cmake {
                 cppFlags += listOf("-std=c++20", "-Wall", "-Wextra", "-Werror")
@@ -30,6 +26,9 @@ android {
 
     buildTypes {
         release {
+            ndk {
+                abiFilters += "arm64-v8a"
+            }
             isMinifyEnabled = false
             isDebuggable = false
             proguardFiles(
@@ -38,6 +37,9 @@ android {
             )
         }
         debug {
+            ndk {
+                abiFilters += listOf("arm64-v8a", "x86_64")
+            }
             isDebuggable = true
         }
     }

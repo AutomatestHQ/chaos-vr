@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: MIT
+package org.automatest.chaosvr.ui
+
+import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
+import android.graphics.Shader
+import android.view.View
+import org.automatest.chaosvr.gl.WorldBadgeKind
+import org.automatest.chaosvr.gl.WorldTheme
+
+/**
+ * Chunky kid-friendly illustrated world card (>= 76dp tall, 20dp rounded corners)
+ * rendered with custom Canvas artwork matching each 3D world's exact color mood.
+ */
+class WorldCardView(
+    context: Context,
+    val theme: WorldTheme,
+    private val onSelected: (WorldTheme) -> Unit,
+) : View(context) {
+    private val density = context.resources.displayMetrics.density
+    private val cornerPx = 20f * density
+    private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val artPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textSize = 13.5f * density
+        isFakeBoldText = true
+    }
+    private val tagPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(226, 232, 240)
+        textSize = 9.5f * density
+    }
+    private val cardRect = RectF()
+    private val iconPath = Path()
+
+    var selectedWorld: Boolean = false
+        set(value) {
+            if (field != value) {
+                field = value
+                invalidate()
+            }
+        }
+
+    init {
+        isClickable = true
+        isFocusable = true
+        contentDescription = "world_card_${theme.slug}"
+        minimumWidth = (146f * density).toInt()
+        minimumHeight = (82f * density).toInt()
+        setOnClickListener { onSelected(theme) }
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val w = (154f * density).toInt()
+        val h = (84f * density).toInt()
+        setMeasuredDimension(w, h)
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val pad = 4f * density
+        cardRect.set(pad, pad, width - pad, height - pad)
+        val topCol = Color.rgb(
+            (theme.skyTop.r * 255).toInt().coerceIn(0, 255),
+            (theme.skyTop.g * 255).toInt().coerceIn(0, 255),
+            (theme.skyTop.b * 255).toInt().coerceIn(0, 255),
+        )
+        val botCol = Color.rgb(
+            (theme.cardBottom.r * 255).toInt().coerceIn(0, 255),
+            (theme.cardBottom.g * 255).toInt().coerceIn(0, 255),
+            (theme.cardBottom.b * 255).toInt().coerceIn(0, 255),
+        )
+        val accentCol = Color.rgb(
+            (theme.cardAccent.r * 255).toInt().coerceIn(0, 255),
+            (theme.cardAccent.g * 255).toInt().coerceIn(0, 255),
+            (theme.cardAccent.b * 255).toInt().coerceIn(0, 255),
+        )
+
+        bgPaint.shader = LinearGradient(0f, cardRect.top, 0f, cardRect.bottom, topCol, botCol, Shader.TileMode.CLAMP)
+        canvas.drawRoundRect(cardRect, cornerPx, cornerPx, bgPaint)
+
+        // Playful horizon band
+        artPaint.style = Paint.Style.FILL
+        artPaint.color = Color.argb(65, 255, 255, 255)
+        canvas.drawCircle(width - 28f * density, 24f * density, 16f * density, artPaint)
+
+        drawBadgeIcon(canvas, width - 28f * density, 26f * density, 12f * density, accentCol)
+
+        // Title and short tagline
+        canvas.drawText(theme.title, 14f * density, height - 28f * density, titlePaint)
+        val shortTag = if (theme.tagline.length > 22) theme.tagline.take(21) + "…" else theme.tagline
+        canvas.drawText(shortTag, 14f * density, height - 13f * density, tagPaint)
+
+        // Active Voxel Emerald focus border (#4ADE32) vs calm hairline
+        strokePaint.strokeWidth = (if (selectedWorld) 3.4f else 1.5f) * density
+        strokePaint.color = if (selectedWorld) Color.parseColor("#4ADE32") else Color.parseColor("#64748B")
+        canvas.drawRoundRect(cardRect, cornerPx, cornerPx, strokePaint)
+    }
+
+    private fun drawBadgeIcon(canvas: Canvas, cx: Float, cy: Float, r: Float, accent: Int) {
+        artPaint.color = accent
+        iconPath.reset()
+        when (theme.badge) {
+            WorldBadgeKind.BASTION -> {
+                canvas.drawRect(cx - r * 0.7f, cy - r * 0.2f, cx + r * 0.7f, cy + r * 0.7f, artPaint)
+                canvas.drawRect(cx - r * 0.75f, cy - r * 0.75f, cx - r * 0.3f, cy - r * 0.1f, artPaint)
+                canvas.drawRect(cx + r * 0.3f, cy - r * 0.75f, cx + r * 0.75f, cy - r * 0.1f, artPaint)
+            }
+            WorldBadgeKind.TELESCOPE, WorldBadgeKind.ORBIT -> {
+                canvas.drawCircle(cx, cy, r * 0.55f, artPaint)
+                strokePaint.color = Color.WHITE
+                strokePaint.strokeWidth = 2f * density
+                canvas.drawOval(cx - r, cy - r * 0.32f, cx + r, cy + r * 0.32f, strokePaint)
+            }
+            WorldBadgeKind.CORAL -> {
+                canvas.drawCircle(cx - r * 0.3f, cy + r * 0.1f, r * 0.38f, artPaint)
+                canvas.drawCircle(cx + r * 0.35f, cy - r * 0.1f, r * 0.42f, artPaint)
+                canvas.drawCircle(cx, cy - r * 0.45f, r * 0.32f, artPaint)
+            }
+            WorldBadgeKind.TREEHOUSE, WorldBadgeKind.VOLCANO -> {
+                iconPath.moveTo(cx, cy - r * 0.9f)
+                iconPath.lineTo(cx + r * 0.85f, cy + r * 0.65f)
+                iconPath.lineTo(cx - r * 0.85f, cy + r * 0.65f)
+                iconPath.close()
+                canvas.drawPath(iconPath, artPaint)
+            }
+            WorldBadgeKind.AURORA -> {
+                strokePaint.color = accent
+                strokePaint.strokeWidth = 3f * density
+                iconPath.moveTo(cx - r, cy + r * 0.25f)
+                iconPath.quadTo(cx - r * 0.3f, cy - r * 0.9f, cx + r * 0.2f, cy)
+                iconPath.quadTo(cx + r * 0.6f, cy + r * 0.6f, cx + r, cy - r * 0.3f)
+                canvas.drawPath(iconPath, strokePaint)
+            }
+            WorldBadgeKind.CINEMA -> {
+                canvas.drawRoundRect(cx - r * 0.9f, cy - r * 0.55f, cx + r * 0.9f, cy + r * 0.55f, 4f, 4f, artPaint)
+            }
+            WorldBadgeKind.GEARS -> {
+                canvas.drawCircle(cx, cy, r * 0.68f, artPaint)
+                artPaint.color = Color.parseColor("#0F172A")
+                canvas.drawCircle(cx, cy, r * 0.28f, artPaint)
+            }
+            WorldBadgeKind.LANTERN -> {
+                canvas.drawRoundRect(cx - r * 0.48f, cy - r * 0.62f, cx + r * 0.48f, cy + r * 0.62f, 8f, 8f, artPaint)
+            }
+        }
+    }
+}
