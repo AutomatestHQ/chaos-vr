@@ -60,6 +60,7 @@ class ChaosVrGlRenderer(
     private var worldProgram = 0
     private var particleProgram = 0
     private var hudProgram = 0
+    private var prewarpProgram = 0
 
     private var skyVbo = 0
     private var staticVbo = 0
@@ -72,12 +73,29 @@ class ChaosVrGlRenderer(
     private val playerBlockAnchors = mutableListOf<Triple<Float, Float, Float>>()
     private var hudVbo = 0
 
+    // Offscreen FBO for single-pass CardoO 40mm Brown-Conrady pre-warp & subtle RGB CA.
+    private var eyeFbo = 0
+    private var eyeColorTex = 0
+    private var eyeDepthRbo = 0
+    private var eyeFboWidth = 0
+    private var eyeFboHeight = 0
+    private var fboReady = false
+
+    @Volatile private var fadeStartNs = 0L
+    @Volatile private var walkVignetteStartNs = 0L
+    @Volatile var enableOpticalPrewarp: Boolean = true
+
     data class PlayerBlockSpec(val x: Float, val y: Float, val z: Float, val color: Rgb, val emissive: Float)
 
     fun requestWorldSwitch(slug: String) {
         if (slug == activeWorldSlug) return
         activeWorldSlug = slug
+        fadeStartNs = System.nanoTime()
         pendingWorldSlug.set(slug)
+    }
+
+    fun triggerWalkVignettePulse() {
+        walkVignetteStartNs = System.nanoTime()
     }
 
     fun placeBlockInFront(isBeacon: Boolean) {
@@ -114,6 +132,7 @@ class ChaosVrGlRenderer(
         worldProgram = buildProgram(WORLD_VERT, WORLD_FRAG)
         particleProgram = buildProgram(PARTICLE_VERT, PARTICLE_FRAG)
         hudProgram = buildProgram(HUD_VERT, HUD_FRAG)
+        prewarpProgram = buildProgram(HUD_VERT, PREWARP_FRAG)
 
         skyVbo = uploadFloatArray(floatArrayOf(-1f, -1f, 3f, -1f, -1f, 3f))
         hudVbo = uploadFloatArray(floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, -1f, 1f, 1f, -1f, 1f))
@@ -124,6 +143,7 @@ class ChaosVrGlRenderer(
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
         surfaceWidth = width.coerceAtLeast(1)
         surfaceHeight = height.coerceAtLeast(1)
+        setupEyeFbo(surfaceWidth / 2, surfaceHeight)
     }
 
     override fun onDrawFrame(gl: GL10?) {
@@ -135,7 +155,10 @@ class ChaosVrGlRenderer(
         }
         drainPendingPlayerBlocks()
 
-        val timeS = (System.nanoTime() - startTimeNs) / 1_000_000_000.0f
+        val nowNs = System.nanoTime()
+        val timeS = (nowNs - startTimeNs) / 1_000_000_000.0f
+        val fadeFrac = computeWorldFade(nowNs)
+        val walkVig = computeWalkVignette(nowNs)
         val theme = currentScene.theme
         GLES30.glViewport(0, 0, surfaceWidth, surfaceHeight)
         GLES30.glClearColor(theme.fogColor.r, theme.fogColor.g, theme.fogColor.b, 1f)
@@ -143,13 +166,131 @@ class ChaosVrGlRenderer(
 
         if (vrStereoMode) {
             val (leftVp, rightVp) = KidIpdController.computeViewports(surfaceWidth, surfaceHeight, septumGuardPx = 6)
-            val halfIpdM = kidIpdMm * 0.0005f * 2.2f // comfortable toy-scale stereo separation
-            renderEye(leftVp.x, leftVp.y, leftVp.width, leftVp.height, -halfIpdM, timeS, showReticle = true)
-            renderEye(rightVp.x, rightVp.y, rightVp.width, rightVp.height, +halfIpdM, timeS, showReticle = true)
+            val halfIpdM = kidIpdMm * 0.0005f * 2.2f
+            if (enableOpticalPrewarp && fboReady && eyeFbo != 0) {
+                renderPrewarpedEye(leftVp.x, leftVp.y, leftVp.width, leftVp.height, -halfIpdM, timeS, walkVig)
+                renderPrewarpedEye(rightVp.x, rightVp.y, rightVp.width, rightVp.height, +halfIpdM, timeS, walkVig)
+            } else {
+                renderEye(leftVp.x, leftVp.y, leftVp.width, leftVp.height, -halfIpdM, timeS, showReticle = true)
+                renderEye(rightVp.x, rightVp.y, rightVp.width, rightVp.height, +halfIpdM, timeS, showReticle = true)
+            }
             drawSeptumDivider(leftVp.width, rightVp.x)
         } else {
             renderEye(0, 0, surfaceWidth, surfaceHeight, 0f, timeS, showReticle = false)
         }
+
+        if (fadeFrac > 0.005f) {
+            drawFadeOverlay(fadeFrac)
+        }
+    }
+
+    private fun computeWorldFade(nowNs: Long): Float {
+        if (fadeStartNs == 0L) return 0f
+        val elapsedMs = (nowNs - fadeStartNs) / 1_000_000f
+        if (elapsedMs >= WORLD_FADE_MS) return 0f
+        return (1f - elapsedMs / WORLD_FADE_MS).coerceIn(0f, 1f)
+    }
+
+    private fun computeWalkVignette(nowNs: Long): Float {
+        if (walkVignetteStartNs == 0L) return 0f
+        val elapsedMs = (nowNs - walkVignetteStartNs) / 1_000_000f
+        if (elapsedMs >= WALK_VIGNETTE_MS) return 0f
+        val p = elapsedMs / WALK_VIGNETTE_MS
+        return (sin(p * Math.PI).toFloat() * 0.55f).coerceIn(0f, 0.55f)
+    }
+
+    private fun setupEyeFbo(eyeW: Int, eyeH: Int) {
+        releaseEyeFbo()
+        val w = eyeW.coerceIn(64, 1920)
+        val h = eyeH.coerceIn(64, 1920)
+        val fbos = IntArray(1)
+        val texs = IntArray(1)
+        val rbos = IntArray(1)
+        GLES30.glGenFramebuffers(1, fbos, 0)
+        GLES30.glGenTextures(1, texs, 0)
+        GLES30.glGenRenderbuffers(1, rbos, 0)
+        eyeFbo = fbos[0]
+        eyeColorTex = texs[0]
+        eyeDepthRbo = rbos[0]
+
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, eyeColorTex)
+        GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA, w, h, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+
+        GLES30.glBindRenderbuffer(GLES30.GL_RENDERBUFFER, eyeDepthRbo)
+        GLES30.glRenderbufferStorage(GLES30.GL_RENDERBUFFER, GLES30.GL_DEPTH_COMPONENT16, w, h)
+
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, eyeFbo)
+        GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, eyeColorTex, 0)
+        GLES30.glFramebufferRenderbuffer(GLES30.GL_FRAMEBUFFER, GLES30.GL_DEPTH_ATTACHMENT, GLES30.GL_RENDERBUFFER, eyeDepthRbo)
+        val status = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        if (status == GLES30.GL_FRAMEBUFFER_COMPLETE) {
+            eyeFboWidth = w
+            eyeFboHeight = h
+            fboReady = true
+        } else {
+            releaseEyeFbo()
+        }
+    }
+
+    private fun releaseEyeFbo() {
+        fboReady = false
+        if (eyeFbo != 0) GLES30.glDeleteFramebuffers(1, intArrayOf(eyeFbo), 0)
+        if (eyeColorTex != 0) GLES30.glDeleteTextures(1, intArrayOf(eyeColorTex), 0)
+        if (eyeDepthRbo != 0) GLES30.glDeleteRenderbuffers(1, intArrayOf(eyeDepthRbo), 0)
+        eyeFbo = 0
+        eyeColorTex = 0
+        eyeDepthRbo = 0
+    }
+
+    private fun renderPrewarpedEye(
+        vx: Int,
+        vy: Int,
+        vw: Int,
+        vh: Int,
+        eyeOffsetM: Float,
+        timeS: Float,
+        walkVig: Float,
+    ) {
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, eyeFbo)
+        GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT or GLES30.GL_DEPTH_BUFFER_BIT)
+        renderEye(0, 0, eyeFboWidth, eyeFboHeight, eyeOffsetM, timeS, showReticle = true)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+
+        GLES30.glViewport(vx, vy, vw, vh)
+        GLES30.glEnable(GLES30.GL_SCISSOR_TEST)
+        GLES30.glScissor(vx, vy, vw, vh)
+        GLES30.glDisable(GLES30.GL_DEPTH_TEST)
+        GLES30.glUseProgram(prewarpProgram)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, eyeColorTex)
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(prewarpProgram, "uEyeTex"), 0)
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(prewarpProgram, "uVignetteBoost"), 0.25f + walkVig)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, hudVbo)
+        GLES30.glEnableVertexAttribArray(0)
+        GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 8, 0)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 6)
+        GLES30.glDisableVertexAttribArray(0)
+        GLES30.glEnable(GLES30.GL_DEPTH_TEST)
+        GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
+    }
+
+    private fun drawFadeOverlay(alpha: Float) {
+        GLES30.glViewport(0, 0, surfaceWidth, surfaceHeight)
+        GLES30.glDisable(GLES30.GL_DEPTH_TEST)
+        GLES30.glUseProgram(hudProgram)
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(hudProgram, "uMode"), 1)
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(hudProgram, "uHot"), alpha)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, hudVbo)
+        GLES30.glEnableVertexAttribArray(0)
+        GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 8, 0)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 6)
+        GLES30.glDisableVertexAttribArray(0)
+        GLES30.glEnable(GLES30.GL_DEPTH_TEST)
     }
 
     private fun renderEye(
@@ -637,10 +778,15 @@ void main() {
         private const val HUD_FRAG = """#version 300 es
 precision mediump float;
 in vec2 vUv;
+uniform int uMode;
 uniform float uHot;
 out vec4 outColor;
 
 void main() {
+    if (uMode == 1) {
+        outColor = vec4(0.059, 0.090, 0.165, clamp(uHot, 0.0, 1.0));
+        return;
+    }
     vec2 p = vUv * 2.0 - 1.0;
     float edge = smoothstep(0.82, 1.38, dot(p, p));
     float d = length(p);
@@ -651,5 +797,38 @@ void main() {
     float alpha = max(edge * 0.58, ring * 0.92);
     outColor = vec4(col, alpha);
 }"""
+
+        private const val PREWARP_FRAG = """#version 300 es
+precision mediump float;
+in vec2 vUv;
+uniform sampler2D uEyeTex;
+uniform float uVignetteBoost;
+out vec4 outColor;
+
+vec2 brownConrady(vec2 ndc, float scale) {
+    vec2 p = ndc * scale;
+    float r2 = dot(p, p);
+    float distort = 1.0 + 0.22 * r2 + 0.10 * r2 * r2;
+    return (p * distort) * 0.5 + 0.5;
+}
+
+void main() {
+    vec2 ndc = vUv * 2.0 - 1.0;
+    vec2 uvR = brownConrady(ndc, 0.992);
+    vec2 uvG = brownConrady(ndc, 1.000);
+    vec2 uvB = brownConrady(ndc, 1.011);
+    if (uvG.x < 0.0 || uvG.x > 1.0 || uvG.y < 0.0 || uvG.y > 1.0) {
+        outColor = vec4(0.059, 0.090, 0.165, 1.0);
+        return;
+    }
+    float r = texture(uEyeTex, clamp(uvR, 0.0, 1.0)).r;
+    float g = texture(uEyeTex, uvG).g;
+    float b = texture(uEyeTex, clamp(uvB, 0.0, 1.0)).b;
+    float vig = 1.0 - uVignetteBoost * smoothstep(0.55, 1.25, dot(ndc, ndc));
+    outColor = vec4(vec3(r, g, b) * vig, 1.0);
+}"""
+
+        private const val WORLD_FADE_MS = 350f
+        private const val WALK_VIGNETTE_MS = 520f
     }
 }

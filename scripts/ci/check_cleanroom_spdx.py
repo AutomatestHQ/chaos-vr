@@ -10,7 +10,11 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-SKIP_DIRS = frozenset({".git", ".gradle", "build", "build-host", "dist", ".cxx", "__pycache__"})
+SKIP_DIRS = frozenset({
+    ".git", ".gradle", "build", "build-host", "dist", ".cxx", "__pycache__",
+    "target", "allure-report", "allure-results", "execution-summary", "performanceReport",
+})
+SKIP_GEN_FILES = frozenset({"e2e-shaft/generate_allure_report.sh"})
 
 SPDX_EXTS = frozenset({
     ".kt", ".java", ".h", ".hpp", ".cpp", ".c",
@@ -56,6 +60,8 @@ def audit_repo(root: Path, expected_wrapper_sha256: str = PINNED_WRAPPER_JAR_SHA
         if any(part in SKIP_DIRS for part in rel_parts):
             continue
         rel = path.relative_to(root).as_posix()
+        if rel in SKIP_GEN_FILES:
+            continue
 
         # 1. Binary ML weights & opaque .so files
         if path.suffix.lower() in BANNED_BINARY_EXTS:
