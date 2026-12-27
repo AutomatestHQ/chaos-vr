@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: MIT
+.gradle/
+build/
+*/build/
+build-host/
+dist/
+.cxx/
+*/.cxx/
+local.properties
+*.iml
+.idea/
+.DS_Store
+
+# Signing keys and secrets (NEVER commit)
+*.p12
+*.jks
+*.keystore
+*.pass
+*.pem
+*.key
+.env
+.env.*
+
+# ML model weights & opaque binaries (on-demand SHA-256 verified only)
+*.tflite
+*.litertlm
+*.onnx
+*.pt
+*.pth
+*.safetensors
+*.gguf
+*.cvr3d
+*.so
+*.apk
+*.aab
+
+# Python cache
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/

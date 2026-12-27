@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: MIT
+cmake_minimum_required(VERSION 3.22.1)
+project(chaosvr LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+add_compile_options(-Wall -Wextra -Werror)
+
+option(CHAOSVR_BUILD_TESTS "Build host-side C++ unit tests" OFF)
+
+add_library(chaosvr_core STATIC
+    src/version.cpp
+)
+
+target_include_directories(chaosvr_core PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+
+if(ANDROID)
+    add_library(chaosvr SHARED
+        src/jni_bridge.cpp
+    )
+    target_link_libraries(chaosvr
+        chaosvr_core
+        GLESv3
+        EGL
+        android
+        log
+        nativewindow
+    )
+endif()
+
+if(CHAOSVR_BUILD_TESTS AND NOT ANDROID)
+    enable_testing()
+    add_executable(test_foundation tests/test_foundation.cpp)
+    target_link_libraries(test_foundation PRIVATE chaosvr_core)
+    target_include_directories(test_foundation PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    add_test(NAME foundation COMMAND test_foundation)
+endif()

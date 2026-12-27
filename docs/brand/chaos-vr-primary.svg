@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: MIT -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108" width="512" height="512" data-geometry="caliber-v1" data-product="chaos-vr">
+  <path fill="#FFFFFF" d="M 0 0 H 108 V 108 H 0 Z" />
+  <path fill="#526378" d="M 41 38 H 67 L 70 41 H 38 Z" />
+  <path fill="#0F172A" d="M 40 42 H 68 L 72 46 V 62 L 68 66 H 59 L 56 61 H 52 L 49 66 H 40 L 36 62 V 46 Z" />
+  <path fill="#3C8527" d="M 42 47 H 50 V 57 H 42 Z" />
+  <path fill="#3C8527" d="M 58 47 H 66 V 57 H 58 Z" />
+  <path fill="#4ADE32" d="M 54 47 L 58 52 L 54 57 L 50 52 Z" />
+  <path fill="#526378" d="M 41 68 H 49 L 47 70 H 43 Z" />
+  <path fill="#526378" d="M 59 68 H 67 L 65 70 H 61 Z" />
+</svg>

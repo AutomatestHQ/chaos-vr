@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "max_bytes": 157286400,
+  "objects": [
+    {
+      "id": "01-caliber-obsidian-cinema",
+      "path": "objects/01-caliber-obsidian-cinema.json",
+      "sha256": "faa02663c510c32d8b24a289c9e69964c84da4abbac0e19c03adab0f9c9dc115",
+      "bytes": 301,
+      "license": "CC0-1.0"
+    }
+  ]
+}

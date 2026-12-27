@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: MIT -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Chaos VR Caliber Design System v2.0 (caliber-v1): max radius 20.62dp <= 25.0dp -->
+    <path
+        android:fillColor="#526378"
+        android:pathData="M 41 38 H 67 L 70 41 H 38 Z" />
+    <path
+        android:fillColor="#0F172A"
+        android:pathData="M 40 42 H 68 L 72 46 V 62 L 68 66 H 59 L 56 61 H 52 L 49 66 H 40 L 36 62 V 46 Z" />
+    <path
+        android:fillColor="#3C8527"
+        android:pathData="M 42 47 H 50 V 57 H 42 Z" />
+    <path
+        android:fillColor="#3C8527"
+        android:pathData="M 58 47 H 66 V 57 H 58 Z" />
+    <path
+        android:fillColor="#4ADE32"
+        android:pathData="M 54 47 L 58 52 L 54 57 L 50 52 Z" />
+    <path
+        android:fillColor="#526378"
+        android:pathData="M 41 68 H 49 L 47 70 H 43 Z" />
+    <path
+        android:fillColor="#526378"
+        android:pathData="M 59 68 H 67 L 65 70 H 61 Z" />
+</vector>
