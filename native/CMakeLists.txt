@@ -12,6 +12,11 @@ option(CHAOSVR_BUILD_TESTS "Build host-side C++ unit tests" OFF)
 
 add_library(chaosvr_core STATIC
     src/version.cpp
+    src/eye_ring.cpp
+    src/atw_compositor.cpp
+    src/cardoo_optics.cpp
+    src/kid_ipd.cpp
+    src/imu_tracker.cpp
 )
 
 target_include_directories(chaosvr_core PUBLIC
@@ -38,4 +43,9 @@ if(CHAOSVR_BUILD_TESTS AND NOT ANDROID)
     target_link_libraries(test_foundation PRIVATE chaosvr_core)
     target_include_directories(test_foundation PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     add_test(NAME foundation COMMAND test_foundation)
+
+    add_executable(test_w1_core_vr tests/test_w1_core_vr.cpp)
+    target_link_libraries(test_w1_core_vr PRIVATE chaosvr_core)
+    target_include_directories(test_w1_core_vr PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    add_test(NAME w1_core_vr COMMAND test_w1_core_vr)
 endif()
