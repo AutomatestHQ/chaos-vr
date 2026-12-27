@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: MIT -->
+<resources>
+    <!-- Caliber Design System v2.0 + Voxel Emerald (0% Krypton Sapphire) -->
+    <color name="caliber_obsidian">#0F172A</color>
+    <color name="caliber_surface">#162033</color>
+    <color name="caliber_hairline">#334155</color>
+    <color name="caliber_focus_stroke">#64748B</color>
+    <color name="caliber_canvas">#FFFFFF</color>
+    <color name="caliber_keyline">#CBD5E1</color>
+    <color name="caliber_deep_navy">#00335C</color>
+    <color name="caliber_cyber_garnet">#C4162A</color>
+    <color name="caliber_titanium">#526378</color>
+    <color name="voxel_emerald_primary">#3C8527</color>
+    <color name="voxel_emerald_luminous">#4ADE32</color>
+</resources>

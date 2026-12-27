@@ -1,0 +1,13 @@
+{
+  "schema": "chaos-vr-world/v1",
+  "slug": "01-caliber-obsidian-cinema",
+  "license": "CC0-1.0",
+  "max_triangles_per_eye": 120000,
+  "palette": {
+    "background": "#0F172A",
+    "baffle": "#334155",
+    "aisle_primary": "#3C8527",
+    "aisle_luminous": "#4ADE32"
+  },
+  "screen_distance_m": 3.5
+}

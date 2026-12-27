@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: MIT -->
+<network-security-config>
+    <!-- Deny all cleartext traffic and trust zero public CAs (zero external telemetry egress).
+         ChaosControl Dad Co-Pilot uses an isolated custom TLSv1.3 dual-pin leaf-SPKI SSLContext. -->
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors />
+    </base-config>
+</network-security-config>

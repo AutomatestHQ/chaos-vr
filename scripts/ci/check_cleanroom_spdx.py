@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""SPDX, LGPL FFmpeg, hot-path GL, binary ML weight, and clean-room IP gate for Chaos VR."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+SKIP_DIRS = frozenset({".git", ".gradle", "build", "build-host", "dist", ".cxx", "__pycache__"})
+
+SPDX_EXTS = frozenset({
+    ".kt", ".java", ".h", ".hpp", ".cpp", ".c",
+    ".glsl", ".vert", ".frag", ".comp", ".py", ".sh", ".xml", ".kts",
+})
+SGSR_BSD_PREFIX = "native/shaders/sgsr_"
+
+BANNED_BINARY_EXTS = frozenset({
+    ".tflite", ".litertlm", ".onnx", ".pt", ".pth", ".safetensors", ".gguf", ".so",
+})
+AUDITED_WRAPPER_JAR = "gradle/wrapper/gradle-wrapper.jar"
+# Pinned after Gradle 8.11.1 wrapper generation
+PINNED_WRAPPER_JAR_SHA256 = "2db75c40782f5e8ba1fc278a5574bab070adccb2d21ca5a6e5ed840888448046"
+
+FORBIDDEN_CODE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("GPL/nonfree FFmpeg flag", re.compile(r"--enable-(?:gpl|nonfree)\b")),
+    ("GPL/nonfree codec library", re.compile(r"\b(?:libx264|libx265|libfdk[-_]aac|libxvid)\b")),
+    ("blocking glFinish() in source", re.compile(r"\bglFinish\s*\(")),
+    ("blocking glReadPixels() in source", re.compile(r"\bglReadPixels\s*\(")),
+    ("Mojang/Minecraft IP reference", re.compile(r"\b(?:mojang|minecraft|creeper|enderman|notch)\b", re.IGNORECASE)),
+)
+ALLOW_TERM_FILES = frozenset({
+    "README.md",
+    "NOTICE.md",
+    "scripts/ci/check_cleanroom_spdx.py",
+    "scripts/ci/check_lgpl_ffmpeg_audit.py",
+    "tests/test_ci_gates.py",
+    "tests/test_lgpl_audit.py",
+})
+
+
+def _sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def audit_repo(root: Path, expected_wrapper_sha256: str = PINNED_WRAPPER_JAR_SHA256) -> list[str]:
+    findings: list[str] = []
+
+    for path in sorted(root.rglob("*")):
+        if not path.is_file():
+            continue
+        rel_parts = path.relative_to(root).parts
+        if any(part in SKIP_DIRS for part in rel_parts):
+            continue
+        rel = path.relative_to(root).as_posix()
+
+        # 1. Binary ML weights & opaque .so files
+        if path.suffix.lower() in BANNED_BINARY_EXTS:
+            findings.append(f"{rel}: committed binary artifact banned ({path.suffix})")
+            continue
+
+        # 2. Audited gradle-wrapper.jar SHA-256 check
+        if rel == AUDITED_WRAPPER_JAR:
+            if expected_wrapper_sha256:
+                actual = _sha256_file(path)
+                if actual != expected_wrapper_sha256:
+                    findings.append(f"{rel}: SHA-256 mismatch ({actual} != {expected_wrapper_sha256})")
+            continue
+
+        if path.suffix.lower() == ".jar":
+            findings.append(f"{rel}: unexpected committed JAR binary")
+            continue
+
+        # 3. SPDX license header on first-party code/config/shader files
+        if path.suffix.lower() in SPDX_EXTS:
+            try:
+                text = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                findings.append(f"{rel}: unreadable UTF-8 text file")
+                continue
+            head = "\n".join(text.splitlines()[:6])
+            if rel.startswith(SGSR_BSD_PREFIX):
+                if "SPDX-License-Identifier: BSD-3-Clause" not in head:
+                    findings.append(f"{rel}: missing SPDX-License-Identifier: BSD-3-Clause header")
+                if "Qualcomm Innovation Center" not in head:
+                    findings.append(f"{rel}: missing Qualcomm Innovation Center attribution")
+            else:
+                if "SPDX-License-Identifier: MIT" not in head:
+                    findings.append(f"{rel}: missing SPDX-License-Identifier: MIT header")
+
+            # 4. Forbidden flags, blocking GL calls, and IP strings
+            if rel in ALLOW_TERM_FILES or rel.startswith("docs/adr/"):
+                continue
+            for label, pat in FORBIDDEN_CODE_PATTERNS:
+                if pat.search(text):
+                    findings.append(f"{rel}: forbidden pattern ({label})")
+
+    return findings
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--root", type=Path, default=ROOT)
+    args = parser.parse_args(argv)
+    findings = audit_repo(args.root.resolve())
+    if findings:
+        for item in findings:
+            print(f"[SPDX-FAIL] {item}", file=sys.stderr)
+        return 1
+    print("PASS: Clean-room SPDX/LGPL/GL/ML-weight gate passed.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
