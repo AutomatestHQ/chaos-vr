@@ -1,0 +1,15 @@
+{
+  "comfort_distance_m": 3.5,
+  "is_rest_sanctuary": false,
+  "license": "CC0-1.0",
+  "max_triangles_per_eye": 220000,
+  "network_required": false,
+  "palette": {
+    "accent_luminous": "#4ADE32",
+    "accent_primary": "#3C8527",
+    "background": "#0F172A",
+    "structure": "#64748B"
+  },
+  "schema": "chaos-vr-world/v1",
+  "slug": "07-orbital-station-cupola"
+}

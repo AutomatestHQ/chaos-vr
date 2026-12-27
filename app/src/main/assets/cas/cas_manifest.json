@@ -1,0 +1,76 @@
+{
+  "version": 1,
+  "max_bytes": 157286400,
+  "objects": [
+    {
+      "id": "01-caliber-obsidian-cinema",
+      "path": "objects/01-caliber-obsidian-cinema.json",
+      "sha256": "3d4b321b45c632f5122dea35aae9b10303417b395c07be27072a1a733a0bbe82",
+      "bytes": 366,
+      "license": "CC0-1.0"
+    },
+    {
+      "id": "02-starlight-observatory",
+      "path": "objects/02-starlight-observatory.json",
+      "sha256": "d7fe544d1ba2982389bb22cc7a1a38ff02bc65bb41708db514c1f2679875fe8a",
+      "bytes": 364,
+      "license": "CC0-1.0"
+    },
+    {
+      "id": "03-coral-reef-sanctuary",
+      "path": "objects/03-coral-reef-sanctuary.json",
+      "sha256": "4f88110518f8dc92d66a83a12426f3d251e8c7852390682132b39c3976063065",
+      "bytes": 363,
+      "license": "CC0-1.0"
+    },
+    {
+      "id": "04-emerald-treehouse-canopy",
+      "path": "objects/04-emerald-treehouse-canopy.json",
+      "sha256": "20564e610b7dfbc247e94a08a8d910162cb827ed90bd6b58ac87f370d18a1188",
+      "bytes": 367,
+      "license": "CC0-1.0"
+    },
+    {
+      "id": "05-alpine-aurora-cabin",
+      "path": "objects/05-alpine-aurora-cabin.json",
+      "sha256": "f1431ca04d14170c399fd39951a5ddac9c68964b692e133ff4fd0de7c08a69aa",
+      "bytes": 362,
+      "license": "CC0-1.0"
+    },
+    {
+      "id": "06-dino-valley-overlook",
+      "path": "objects/06-dino-valley-overlook.json",
+      "sha256": "cbd8e0906259af915b3cc010dd1635c31c501f13a56380f1d186bd6e4836a416",
+      "bytes": 363,
+      "license": "CC0-1.0"
+    },
+    {
+      "id": "07-orbital-station-cupola",
+      "path": "objects/07-orbital-station-cupola.json",
+      "sha256": "ff6af38a309ade64740b036c3566ded89c1f559d62162598daefbc11263b3bdd",
+      "bytes": 365,
+      "license": "CC0-1.0"
+    },
+    {
+      "id": "08-clockwork-toy-workshop",
+      "path": "objects/08-clockwork-toy-workshop.json",
+      "sha256": "921b38fc04405accc20a9fd85acd4a799adb0b2cfe81bfc76bde294eb800496c",
+      "bytes": 365,
+      "license": "CC0-1.0"
+    },
+    {
+      "id": "09-zen-lantern-courtyard",
+      "path": "objects/09-zen-lantern-courtyard.json",
+      "sha256": "75ed2259a4a9c17e28e4b815dcfabbe77a0cdba9943a5af192fdc1e26fd7af9c",
+      "bytes": 363,
+      "license": "CC0-1.0"
+    },
+    {
+      "id": "voxel-bastion",
+      "path": "objects/voxel-bastion.json",
+      "sha256": "62efda0e4620098c8c42bea5f880549a9e82762d2e3c3772eb01bddaa99438a7",
+      "bytes": 392,
+      "license": "CC0-1.0"
+    }
+  ]
+}
