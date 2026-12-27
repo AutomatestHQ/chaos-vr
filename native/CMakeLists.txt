@@ -23,6 +23,8 @@ add_library(chaosvr_core STATIC
     src/sgsr_pipeline.cpp
     src/optical_flow.cpp
     src/thermal_governor.cpp
+    src/depth_pipeline.cpp
+    src/dibr_synth.cpp
 )
 
 target_include_directories(chaosvr_core PUBLIC
@@ -64,4 +66,9 @@ if(CHAOSVR_BUILD_TESTS AND NOT ANDROID)
     target_link_libraries(test_w2_sgsr_thermal PRIVATE chaosvr_core)
     target_include_directories(test_w2_sgsr_thermal PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     add_test(NAME w2_sgsr_thermal COMMAND test_w2_sgsr_thermal)
+
+    add_executable(test_w3_depth tests/test_w3_depth.cpp)
+    target_link_libraries(test_w3_depth PRIVATE chaosvr_core)
+    target_include_directories(test_w3_depth PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    add_test(NAME w3_depth COMMAND test_w3_depth)
 endif()
