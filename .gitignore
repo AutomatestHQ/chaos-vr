@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: MIT
 .gradle/
-build/
-*/build/
-build-host/
-dist/
+/build/
+/*/build/
+!scripts/build/
+/build-host/
+/dist/
 .cxx/
-*/.cxx/
+/*/.cxx/
 local.properties
 *.iml
 .idea/
