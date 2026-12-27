@@ -27,6 +27,8 @@ jobs:
         run: python3 scripts/ci/check_brand_palette.py
       - name: Clean-Room SPDX / LGPL / GL / ML-Weight Gate
         run: python3 scripts/ci/check_cleanroom_spdx.py
+      - name: LGPL-2.1+ FFmpeg Flag & Relinking Audit
+        run: python3 scripts/ci/check_lgpl_ffmpeg_audit.py
       - name: COPPA & Zero-Egress Privacy Gate
         run: python3 scripts/ci/check_coppa_zero_egress.py
       - name: CAS Manifest Verifier
