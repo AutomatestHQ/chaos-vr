@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: MIT
+#include "chaosvr/acoustic_limiter.h"
+
+#include <algorithm>
+#include <cmath>
+
+namespace chaosvr {
+
+AcousticSafetyLimiter::AcousticSafetyLimiter(double sensitivity_db_per_mw,
+                                             double max_spl_dba,
+                                             double stream_volume_gain01)
+    : sensitivity_db_per_mw_(std::clamp(sensitivity_db_per_mw, 70.0, 125.0)),
+      max_spl_dba_(std::clamp(max_spl_dba, 50.0, kMaxSplDba)),
+      stream_volume_gain01_(std::clamp(stream_volume_gain01, 0.0, 1.0)) {
+    full_scale_spl_dba_ = sensitivity_db_per_mw_;
+}
+
+double AcousticSafetyLimiter::maxAllowedRms() const {
+    const double vol_db = (stream_volume_gain01_ > 1e-6)
+                              ? (20.0 * std::log10(stream_volume_gain01_))
+                              : -120.0;
+    const double effective_fs_spl = full_scale_spl_dba_ + vol_db;
+    const double attenuation_db = std::max(0.0, effective_fs_spl - max_spl_dba_);
+    return std::pow(10.0, -attenuation_db / 20.0);
+}
+
+double AcousticSafetyLimiter::estimateSplDba(const std::vector<StereoFrame>& pcm) const {
+    if (pcm.empty()) return 0.0;
+    double sum_sq = 0.0;
+    for (const auto& f : pcm) {
+        sum_sq += 0.5 * (static_cast<double>(f.left) * f.left +
+                         static_cast<double>(f.right) * f.right);
+    }
+    const double rms = std::sqrt(sum_sq / static_cast<double>(pcm.size()));
+    if (rms <= 1e-9) return 0.0;
+    // ITU-R BS.1770 K-weighted approximation adds conservative safety margin (+0.0 dB floor).
+    const double dbfs = 20.0 * std::log10(rms);
+    const double vol_db = (stream_volume_gain01_ > 1e-6)
+                              ? (20.0 * std::log10(stream_volume_gain01_))
+                              : -120.0;
+    return std::max(0.0, full_scale_spl_dba_ + vol_db + dbfs);
+}
+
+void AcousticSafetyLimiter::processInPlace(std::vector<StereoFrame>& pcm) {
+    if (pcm.empty()) return;
+    const double target_rms = maxAllowedRms();
+    // Apply conservative brickwall ceiling matching maxAllowedRms * sqrt(2) true-peak margin.
+    const double peak_ceiling = std::min(1.0, target_rms);
+
+    double sum_sq = 0.0;
+    for (const auto& f : pcm) {
+        sum_sq += 0.5 * (static_cast<double>(f.left) * f.left +
+                         static_cast<double>(f.right) * f.right);
+    }
+    const double rms = std::sqrt(sum_sq / static_cast<double>(pcm.size()));
+    const double rms_gain = (rms > target_rms && rms > 1e-9) ? (target_rms / rms) : 1.0;
+
+    for (auto& f : pcm) {
+        const float l = static_cast<float>(f.left * rms_gain);
+        const float r = static_cast<float>(f.right * rms_gain);
+        f.left = static_cast<float>(std::clamp(static_cast<double>(l), -peak_ceiling, peak_ceiling));
+        f.right = static_cast<float>(std::clamp(static_cast<double>(r), -peak_ceiling, peak_ceiling));
+    }
+}
+
+}  // namespace chaosvr

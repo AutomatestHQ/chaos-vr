@@ -26,6 +26,8 @@ add_library(chaosvr_core STATIC
     src/depth_pipeline.cpp
     src/dibr_synth.cpp
     src/hrtf_mixer.cpp
+    src/touch_shield.cpp
+    src/acoustic_limiter.cpp
 )
 
 target_include_directories(chaosvr_core PUBLIC
@@ -77,4 +79,9 @@ if(CHAOSVR_BUILD_TESTS AND NOT ANDROID)
     target_link_libraries(test_w4_media_hrtf PRIVATE chaosvr_core)
     target_include_directories(test_w4_media_hrtf PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     add_test(NAME w4_media_hrtf COMMAND test_w4_media_hrtf)
+
+    add_executable(test_w6_safety tests/test_w6_safety.cpp)
+    target_link_libraries(test_w6_safety PRIVATE chaosvr_core)
+    target_include_directories(test_w6_safety PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    add_test(NAME w6_safety COMMAND test_w6_safety)
 endif()

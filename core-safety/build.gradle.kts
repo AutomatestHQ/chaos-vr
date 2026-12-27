@@ -23,5 +23,6 @@ android {
 }
 
 dependencies {
+    implementation(project(":core-media"))
     testImplementation(libs.junit)
 }
