@@ -1,0 +1,231 @@
+// SPDX-License-Identifier: MIT
+package org.automatest.chaosvr.ui
+
+import android.content.Context
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.view.Gravity
+import android.view.View
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.TextView
+import java.util.Locale
+
+/**
+ * Parent Settings Drawer opened cleanly after Touch-Shield unlocks (5 s hold OR 3-finger chord).
+ * Exposes IPD, parallax comfort, session cap (20/30/40m), Eye Break trigger, Exit VR, and thermal status.
+ */
+class ParentDrawerView(
+    context: Context,
+    private val onExitVr: () -> Unit,
+    private val onIpdDelta: (Float) -> Unit,
+    private val onParallaxDelta: (Float) -> Unit,
+    private val onSelectCap: (Int) -> Unit,
+    private val onTriggerRest: () -> Unit,
+    private val onCloseLock: () -> Unit,
+) : FrameLayout(context) {
+    private val density = context.resources.displayMetrics.density
+    private val exitVrBtn: TextView
+    private val ipdVal: TextView
+    private val parallaxVal: TextView
+    private val statusVal: TextView
+    private val capButtons = mutableMapOf<Int, TextView>()
+
+    init {
+        visibility = GONE
+        setBackgroundColor(Color.argb(150, 15, 23, 42))
+        isClickable = true
+
+        val card = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            val cp = (22f * density).toInt()
+            setPadding(cp, cp, cp, cp)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#162033"))
+                cornerRadius = 24f * density
+                setStroke((2.5f * density).toInt(), Color.parseColor("#4ADE32"))
+            }
+        }
+
+        val header = TextView(context).apply {
+            text = "Parent Controls"
+            textSize = 20f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#FFFFFF"))
+        }
+
+        statusVal = TextView(context).apply {
+            text = "Thermal: NOMINAL • Dad Co-Pilot: Offline Ready"
+            textSize = 12f
+            setTextColor(Color.parseColor("#CBD5E1"))
+            setPadding(0, (4f * density).toInt(), 0, (12f * density).toInt())
+        }
+
+        // IPD Row
+        ipdVal = TextView(context).apply {
+            text = "54.0 mm"
+            contentDescription = "ipd_value_text"
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#4ADE32"))
+            gravity = Gravity.CENTER
+            minWidth = (90f * density).toInt()
+        }
+        val ipdRow = makeControlRow(
+            label = "Kid IPD",
+            minusId = "ipd_minus_btn",
+            valueView = ipdVal,
+            plusId = "ipd_plus_btn",
+            onMinus = { onIpdDelta(-0.5f) },
+            onPlus = { onIpdDelta(+0.5f) },
+        )
+
+        // Depth Comfort Row
+        parallaxVal = TextView(context).apply {
+            text = "1.0°"
+            contentDescription = "parallax_value_text"
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#4ADE32"))
+            gravity = Gravity.CENTER
+            minWidth = (90f * density).toInt()
+        }
+        val parallaxRow = makeControlRow(
+            label = "Depth Comfort",
+            minusId = "parallax_minus_btn",
+            valueView = parallaxVal,
+            plusId = "parallax_plus_btn",
+            onMinus = { onParallaxDelta(-0.1f) },
+            onPlus = { onParallaxDelta(+0.1f) },
+        )
+
+        // Session Cap Row
+        val capRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, (10f * density).toInt(), 0, (12f * density).toInt())
+        }
+        capRow.addView(TextView(context).apply {
+            text = "Session Cap"
+            textSize = 14f
+            setTextColor(Color.parseColor("#FFFFFF"))
+            minWidth = (120f * density).toInt()
+        })
+        for (minVal in listOf(20, 30, 40)) {
+            val btn = makeBtn("${minVal}m", "#0F172A", "#64748B", "cap_${minVal}_btn") {
+                onSelectCap(minVal)
+            }
+            capButtons[minVal] = btn
+            capRow.addView(btn)
+            capRow.addView(View(context).apply {
+                layoutParams = LinearLayout.LayoutParams((8f * density).toInt(), 1)
+            })
+        }
+
+        // Actions row
+        val actionsRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+
+        exitVrBtn = makeBtn("EXIT VR TO HUB", "#00335C", "#64748B", "parent_exit_vr_btn") {
+            onExitVr()
+        }
+        val restBtn = makeBtn("EYE BREAK (20s)", "#3C8527", "#4ADE32", "parent_rest_btn") {
+            onTriggerRest()
+        }
+        val closeBtn = makeBtn("LOCK & CLOSE", "#0F172A", "#FFFFFF", "parent_close_btn") {
+            onCloseLock()
+        }
+
+        actionsRow.addView(exitVrBtn)
+        actionsRow.addView(View(context).apply {
+            layoutParams = LinearLayout.LayoutParams((8f * density).toInt(), 1)
+        })
+        actionsRow.addView(restBtn)
+        actionsRow.addView(View(context).apply {
+            layoutParams = LinearLayout.LayoutParams((8f * density).toInt(), 1)
+        })
+        actionsRow.addView(closeBtn)
+
+        card.addView(header)
+        card.addView(statusVal)
+        card.addView(ipdRow)
+        card.addView(parallaxRow)
+        card.addView(capRow)
+        card.addView(actionsRow)
+
+        addView(
+            card,
+            LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER),
+        )
+    }
+
+    fun updateValues(
+        inVrMode: Boolean,
+        ipdMm: Float,
+        parallaxDeg: Float,
+        sessionCapMin: Int,
+        thermalLabel: String,
+    ) {
+        exitVrBtn.visibility = if (inVrMode) VISIBLE else GONE
+        ipdVal.text = String.format(Locale.US, "%.1f mm", ipdMm)
+        parallaxVal.text = String.format(Locale.US, "%.1f°", parallaxDeg)
+        statusVal.text = "Thermal: $thermalLabel • Dad Co-Pilot: Offline Ready"
+        capButtons.forEach { (minVal, btn) ->
+            val active = minVal == sessionCapMin
+            btn.background = GradientDrawable().apply {
+                setColor(Color.parseColor(if (active) "#3C8527" else "#0F172A"))
+                cornerRadius = 16f * density
+                setStroke((2f * density).toInt(), Color.parseColor(if (active) "#4ADE32" else "#64748B"))
+            }
+        }
+    }
+
+    private fun makeControlRow(
+        label: String,
+        minusId: String,
+        valueView: TextView,
+        plusId: String,
+        onMinus: () -> Unit,
+        onPlus: () -> Unit,
+    ): LinearLayout = LinearLayout(context).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(0, (6f * density).toInt(), 0, (6f * density).toInt())
+        addView(TextView(context).apply {
+            text = label
+            textSize = 14f
+            setTextColor(Color.parseColor("#FFFFFF"))
+            minWidth = (120f * density).toInt()
+        })
+        addView(makeBtn("−", "#0F172A", "#64748B", minusId, onMinus))
+        addView(valueView)
+        addView(makeBtn("+", "#0F172A", "#64748B", plusId, onPlus))
+    }
+
+    private fun makeBtn(
+        label: String,
+        fillHex: String,
+        strokeHex: String,
+        a11yId: String,
+        onClick: () -> Unit,
+    ): TextView = TextView(context).apply {
+        text = label
+        contentDescription = a11yId
+        textSize = 13f
+        typeface = Typeface.DEFAULT_BOLD
+        gravity = Gravity.CENTER
+        setTextColor(Color.parseColor("#FFFFFF"))
+        setPadding((16f * density).toInt(), (9f * density).toInt(), (16f * density).toInt(), (9f * density).toInt())
+        minWidth = (44f * density).toInt()
+        background = GradientDrawable().apply {
+            setColor(Color.parseColor(fillHex))
+            cornerRadius = 16f * density
+            setStroke((2f * density).toInt(), Color.parseColor(strokeHex))
+        }
+        setOnClickListener { onClick() }
+    }
+}

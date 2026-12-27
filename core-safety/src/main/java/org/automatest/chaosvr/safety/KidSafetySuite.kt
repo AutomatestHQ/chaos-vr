@@ -43,6 +43,33 @@ class VisorTouchShield {
         }
     }
 
+    fun holdProgress(nowMs: Long): Float = when (state) {
+        ShieldState.UNLOCKED -> 1.0f
+        ShieldState.HOLDING -> ((nowMs - holdStartMs).coerceAtLeast(0L).toFloat() / HOLD_THRESHOLD_MS.toFloat()).coerceIn(0f, 1f)
+        else -> 0.0f
+    }
+
+    fun remainingHoldSeconds(nowMs: Long): Int = when (state) {
+        ShieldState.UNLOCKED -> 0
+        ShieldState.HOLDING -> {
+            val remMs = (HOLD_THRESHOLD_MS - (nowMs - holdStartMs)).coerceAtLeast(0L)
+            ((remMs + 999L) / 1000L).toInt()
+        }
+        else -> (HOLD_THRESHOLD_MS / 1000L).toInt()
+    }
+
+    /**
+     * Advances an active hold and auto-transitions HOLDING -> UNLOCKED at HOLD_THRESHOLD_MS
+     * so users never have to guess when to release.
+     */
+    fun onHoldTick(nowMs: Long): Boolean {
+        if (state == ShieldState.HOLDING && nowMs - holdStartMs >= HOLD_THRESHOLD_MS) {
+            state = ShieldState.UNLOCKED
+            return true
+        }
+        return false
+    }
+
     fun remoteUnlock() {
         state = ShieldState.UNLOCKED
     }
@@ -59,7 +86,7 @@ enum class RestMode { ACTIVE, REST_BREAK_20S, SESSION_CAP_REACHED }
  * Zero skip or bypass methods are exposed to the kid UI.
  */
 class RestTimerPolicy(
-    private val sessionCapMinutes: Int = 20,
+    sessionCapMinutes: Int = 20,
 ) {
     companion object {
         const val WORK_INTERVAL_S = 20L * 60L
@@ -68,8 +95,16 @@ class RestTimerPolicy(
         val ALLOWED_CAPS = setOf(20, 30, 40)
     }
 
+    var sessionCapMinutes: Int = sessionCapMinutes
+        private set
+
     init {
         require(sessionCapMinutes in ALLOWED_CAPS) { "session cap must be 20, 30, or 40 min" }
+    }
+
+    fun setSessionCapMinutes(minutes: Int) {
+        require(minutes in ALLOWED_CAPS) { "session cap must be 20, 30, or 40 min" }
+        sessionCapMinutes = minutes
     }
 
     var activeSeconds: Long = 0L
@@ -98,6 +133,9 @@ class RestTimerPolicy(
             restElapsedSeconds = 0L
         }
     }
+
+    fun remainingRestSeconds(): Long =
+        (REST_DURATION_S - restElapsedSeconds).coerceAtLeast(0L)
 
     fun parentTriggerRest() {
         if (mode == RestMode.ACTIVE) {
