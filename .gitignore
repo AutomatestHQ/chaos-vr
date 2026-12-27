@@ -40,3 +40,18 @@ __pycache__/
 *.pyc
 .pytest_cache/
 .venv/
+
+# SHAFT E2E Maven & report outputs
+e2e-shaft/target/
+e2e-shaft/allure-report/
+e2e-shaft/allure-results/
+e2e-shaft/allurerc.yaml
+e2e-shaft/execution-summary/
+e2e-shaft/extent-reports/
+e2e-shaft/generate_allure_report.sh
+e2e-shaft/performanceReport/
+e2e-shaft/test-output/
+allure-results/
+execution-summary/
+extent-reports/
+target/

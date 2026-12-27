@@ -36,7 +36,10 @@ SCAN_EXTS = frozenset({
     ".kt", ".java", ".xml", ".svg", ".glsl", ".vert", ".frag", ".comp",
     ".h", ".hpp", ".cpp", ".c", ".kts", ".py", ".sh", ".json", ".properties",
 })
-SKIP_DIRS = frozenset({".git", ".gradle", "build", "build-host", "dist", ".cxx", "__pycache__"})
+SKIP_DIRS = frozenset({
+    ".git", ".gradle", "build", "build-host", "dist", ".cxx", "__pycache__",
+    "target", "allure-report", "allure-results", "execution-summary", "performanceReport",
+})
 BAN_DOC_FILES = frozenset({
     "README.md",
     "NOTICE.md",

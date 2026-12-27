@@ -8,12 +8,15 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.view.Display
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.Surface
 import android.view.View
 import android.widget.FrameLayout
 import org.automatest.chaosvr.gl.ChaosVrGlRenderer
 import org.automatest.chaosvr.gl.ImuSensorDriver
+import org.automatest.chaosvr.media.CinemaRuntimeBridge
 import org.automatest.chaosvr.safety.RestMode
 import org.automatest.chaosvr.safety.ShieldState
 import org.automatest.chaosvr.ui.BastionHudView
@@ -25,6 +28,9 @@ import org.automatest.chaosvr.ui.TouchShieldRingView
 
 class MainActivity : Activity() {
     private val session = ChaosVrSessionController()
+    private val cinemaBridge by lazy {
+        CinemaRuntimeBridge(session.cinemaPlayer, session.hrtfProcessor, session.acousticBus)
+    }
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var glView: GLSurfaceView
     private lateinit var imuDriver: ImuSensorDriver
@@ -90,6 +96,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableImmersiveSticky()
+        cinemaBridge.prepareLocalUri("cas://01-caliber-obsidian-cinema", isDrmProtected = false, hasEglProtectedExt = false)
 
         audioEngine = SafeRetroAudioEngine(session.acousticBus)
         imuDriver = ImuSensorDriver(this)
@@ -116,6 +123,7 @@ class MainActivity : Activity() {
             renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
         }
         root.addView(glView, matchParent())
+        negotiatePreferredRefreshRate()
 
         hubOverlay = KidHubOverlay(
             context = this,
@@ -166,6 +174,7 @@ class MainActivity : Activity() {
             },
             onActionHoldWalk = {
                 session.onBastionHoldWalk(0.5f)
+                renderer.triggerWalkVignettePulse()
                 audioEngine.playBlockPlace()
                 syncBastionHud()
             },
@@ -369,6 +378,24 @@ class MainActivity : Activity() {
     private fun updateDisplayRotation() {
         val disp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display else windowManager.defaultDisplay
         imuDriver.setDisplayRotation(disp)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun negotiatePreferredRefreshRate() {
+        val disp: Display? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display else windowManager.defaultDisplay
+        val modes = disp?.supportedModes ?: return
+        val supportedHz = modes.map { it.refreshRate.toInt() }.distinct().toIntArray()
+        val targetHz = NativeBridge.negotiateRefreshHz(supportedHz)
+        val best = modes.minByOrNull { kotlin.math.abs(it.refreshRate - targetHz.toFloat()) } ?: return
+        val params = window.attributes
+        params.preferredDisplayModeId = best.modeId
+        window.attributes = params
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            glView.holder.surface?.takeIf { it.isValid }?.setFrameRate(
+                targetHz.toFloat(),
+                Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+            )
+        }
     }
 
     @Suppress("DEPRECATION")

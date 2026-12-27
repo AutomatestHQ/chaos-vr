@@ -18,7 +18,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
-SKIP_DIRS = frozenset({".git", ".gradle", "build", "build-host", "dist", ".cxx", "__pycache__"})
+SKIP_DIRS = frozenset({
+    ".git", ".gradle", "build", "build-host", "dist", ".cxx", "__pycache__",
+    "target", "allure-report", "allure-results", "execution-summary", "performanceReport",
+})
 
 BANNED_PERMISSIONS = frozenset({
     "android.permission.CAMERA",
