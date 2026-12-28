@@ -174,10 +174,40 @@ def _read_regular_json_nofollow(path: Path, max_bytes: int = 65_536) -> dict[str
 
 def default_release_meta_candidates(pkg_file: Path | None = None) -> list[Path]:
     anchor = (pkg_file or Path(__file__)).resolve()
-    return [
-        anchor.parent / "RELEASE_META.json",
-        anchor.parents[1] / "RELEASE_META.json",
-    ]
+    cands = [anchor.parent / "RELEASE_META.json"]
+    if len(anchor.parents) > 1:
+        cands.append(anchor.parents[1] / "RELEASE_META.json")
+    return cands
+
+
+def resolve_baker_version(
+    module_file: Path | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+    fallback_version: str = FALLBACK_VERSION,
+    now_utc: datetime | None = None,
+) -> dict[str, str]:
+    """Resolve runtime baker version safely from either source checkout or installed wheel.
+
+    Checks bundled ``parent / RELEASE_META.json`` before ``parents[1] / RELEASE_META.json``,
+    and guards ``repo_root`` lookup so shallow install paths never raise IndexError.
+    """
+    anchor = (module_file or Path(__file__)).resolve()
+    parents = anchor.parents
+    repo_root = parents[3] if len(parents) > 3 and (parents[3] / ".git").exists() else None
+    bundled_meta = anchor.parent / "RELEASE_META.json"
+    parent_meta = (parents[1] / "RELEASE_META.json") if len(parents) > 1 else None
+    preferred_meta = bundled_meta if bundled_meta.is_file() else (
+        parent_meta if (parent_meta is not None and parent_meta.is_file()) else bundled_meta
+    )
+    return resolve_runtime_version(
+        env=env,
+        repo_root=repo_root,
+        release_meta_path=preferred_meta,
+        pkg_file=anchor,
+        fallback_version=fallback_version,
+        now_utc=now_utc,
+    )
 
 
 def resolve_runtime_version(
@@ -185,6 +215,7 @@ def resolve_runtime_version(
     env: Mapping[str, str] | None = None,
     repo_root: Path | None = None,
     release_meta_path: Path | None = None,
+    pkg_file: Path | None = None,
     fallback_version: str = FALLBACK_VERSION,
     now_utc: datetime | None = None,
 ) -> dict[str, str]:
@@ -204,7 +235,9 @@ def resolve_runtime_version(
     meta_candidates: list[Path] = []
     if release_meta_path is not None:
         meta_candidates.append(release_meta_path)
-    meta_candidates.extend(default_release_meta_candidates())
+    for cand in default_release_meta_candidates(pkg_file):
+        if cand not in meta_candidates:
+            meta_candidates.append(cand)
     env_meta = eff_env.get(ENV_RELEASE_META_PATH, "").strip()
     if env_meta:
         meta_candidates.append(Path(env_meta))

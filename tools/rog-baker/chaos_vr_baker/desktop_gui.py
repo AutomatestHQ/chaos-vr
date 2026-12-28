@@ -17,7 +17,7 @@ from .companion_server import (
     read_tunnel_state,
 )
 from .library_manager import ChaosVrLibraryManager
-from .version_resolver import resolve_runtime_version
+from .version_resolver import resolve_baker_version
 
 # Caliber v2.0 + Voxel Emerald palette (zero legacy sapphire hexes).
 BG_DARK = "#0F172A"
@@ -58,10 +58,7 @@ def _service_is_active() -> bool:
 class ChaosVrCompanionApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
-        ver = resolve_runtime_version(
-            repo_root=Path(__file__).resolve().parents[3],
-            release_meta_path=Path(__file__).resolve().parents[1] / "RELEASE_META.json",
-        )["version"]
+        ver = resolve_baker_version(Path(__file__))["version"]
         self.root.title(f"Chaos VR Companion v{ver}")
         self.root.geometry("980x660")
         self.root.minsize(820, 540)
@@ -289,7 +286,13 @@ class ChaosVrCompanionApp:
         fname = self._selected_filename("movies")
         if not fname:
             return
-        self._run_bg(f"push {fname}", lambda: f"Pushed {fname} to phone over ADB.")
+
+        def _do_push() -> str:
+            res = self.manager.push_movie_to_phone_adb(fname)
+            remote_dir = str(res.get("remote_dir", "phone"))
+            return f"Pushed {fname} to {remote_dir} over ADB."
+
+        self._run_bg(f"push {fname}", _do_push)
 
     def _import_exp_url(self) -> None:
         url = self.url_var.get().strip()

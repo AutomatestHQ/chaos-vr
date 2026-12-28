@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -12,6 +14,7 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 BAKER_ROOT = Path(__file__).resolve().parents[1] / "tools" / "rog-baker"
 if str(BAKER_ROOT) not in sys.path:
@@ -19,13 +22,20 @@ if str(BAKER_ROOT) not in sys.path:
 
 from chaos_vr_baker.companion_server import (
     CloudflaredTunnelManager,
+    CompanionState,
     SUPPORTED_VIDEO_EXTS,
+    TUNNEL_LOG_RING_MAXLEN,
+    TUNNEL_STATE_FILENAME,
     CompanionServer,
+    _make_handler,
     build_pairing_uri,
     compute_server_proof,
     detect_stereo_mode,
     ensure_pinned_tls_cert,
+    read_tunnel_state,
+    redact_tunnel_output,
     validate_tunnel_url,
+    write_tunnel_state,
 )
 from chaos_vr_baker.experiences import TOP_10_EXPERIENCES, sync_experiences
 
@@ -114,6 +124,11 @@ class CompanionServerTest(unittest.TestCase):
                     self.assertEqual(health["spki_sha256"], pin_hex)
                     self.assertEqual(health["movies_count"], 1)
                     self.assertEqual(health["experiences_count"], 1)
+                    self.assertIn("tunnel_url", health)
+                    self.assertIn("tunnel_mode", health)
+                    self.assertIn("tunnel_ready", health)
+                    self.assertIn("tunnel_last_event", health)
+                    self.assertFalse(health["tunnel_ready"])
 
                 # 3. Catalog endpoint
                 req = urllib.request.Request(f"{base}/api/v1/catalog", headers=headers)
@@ -157,6 +172,105 @@ class CompanionServerTest(unittest.TestCase):
                 self.assertIn("--url", q_argv)
             finally:
                 server.shutdown()
+
+    def test_tunnel_ring_buffer_redaction_atomic_state_health_and_stop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cert_dir = root / "tls"
+            movies_dir = root / "movies"
+            exp_dir = root / "experiences"
+            movies_dir.mkdir()
+            exp_dir.mkdir()
+
+            # 1. Atomic write_tunnel_state uses 0600 permissions and leaves no .tmp artifacts.
+            state_path = write_tunnel_state(
+                cert_dir,
+                "https://cool-vr-test.trycloudflare.com",
+                "quick",
+                ready=True,
+                last_event="connected token=supersecret1234567890",
+            )
+            self.assertEqual(state_path.name, TUNNEL_STATE_FILENAME)
+            mode_bits = stat.S_IMODE(os.stat(state_path).st_mode)
+            self.assertEqual(mode_bits, 0o600)
+            self.assertEqual(list(cert_dir.glob("*.tmp")), [])
+            saved = read_tunnel_state(cert_dir)
+            self.assertEqual(saved["tunnel_url"], "https://cool-vr-test.trycloudflare.com")
+            self.assertTrue(saved["ready"])
+            self.assertNotIn("supersecret1234567890", str(saved["last_event"]))
+            self.assertIn("<REDACTED>", str(saved["last_event"]))
+
+            # 2. Ring buffer bounded to 40 lines and redacts tokens/JWTs/hex secrets.
+            redacted = redact_tunnel_output(
+                "TUNNEL_TOKEN=abc123def456 Bearer my-secret-jwt eyJhbGciOiJIUzI1NiJ9.payload.sig 0123456789abcdef0123456789abcdef",
+                secret_values=("customSecretValue99",),
+            )
+            self.assertNotIn("abc123def456", redacted)
+            self.assertNotIn("my-secret-jwt", redacted)
+            self.assertNotIn("eyJhbGciOiJIUzI1NiJ9", redacted)
+            self.assertNotIn("0123456789abcdef0123456789abcdef", redacted)
+
+            mgr = CloudflaredTunnelManager(8765, cert_dir=cert_dir, quick_tunnel=True)
+            for idx in range(55):
+                mgr.record_output_line(f"line-{idx} token=secret-{idx}")
+            ring = mgr.recent_output()
+            self.assertEqual(len(ring), TUNNEL_LOG_RING_MAXLEN)
+            self.assertTrue(ring[0].startswith("line-15"))
+            self.assertTrue(ring[-1].startswith("line-54"))
+            self.assertTrue(all("secret-" not in line for line in ring))
+
+            # 3. Live tunnel manager exposed in /api/v1/health and cleared cleanly on stop().
+            cert_path, _, _ = ensure_pinned_tls_cert(cert_dir, san_ips=["127.0.0.1"])
+            server = CompanionServer(movies_dir, exp_dir, host="127.0.0.1", port=0, cert_dir=cert_dir)
+            mgr.mode = "quick"
+            mgr.tunnel_url = "https://cool-vr-test.trycloudflare.com"
+            mgr._ready_event.set()
+            server.attach_tunnel_manager(mgr)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                client_ctx = ssl.create_default_context(cafile=str(cert_path))
+                client_ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+                base = f"https://127.0.0.1:{server.port}"
+                headers = {"X-ChaosVR-Token": server.token}
+                req = urllib.request.Request(f"{base}/api/v1/health", headers=headers)
+                with urllib.request.urlopen(req, context=client_ctx, timeout=5) as resp:
+                    health = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(health["tunnel_url"], "https://cool-vr-test.trycloudflare.com")
+                    self.assertEqual(health["tunnel_mode"], "quick")
+                    self.assertTrue(health["tunnel_ready"])
+                    self.assertTrue(health["tunnel_last_event"].startswith("line-54"))
+
+                mgr.stop()
+                stopped_disk = read_tunnel_state(cert_dir)
+                self.assertEqual(stopped_disk["tunnel_url"], "")
+                self.assertEqual(stopped_disk["mode"], "stopped")
+                self.assertFalse(stopped_disk["ready"])
+
+                req2 = urllib.request.Request(f"{base}/api/v1/health", headers=headers)
+                with urllib.request.urlopen(req2, context=client_ctx, timeout=5) as resp2:
+                    health2 = json.loads(resp2.read().decode("utf-8"))
+                    self.assertEqual(health2["tunnel_url"], "")
+                    self.assertEqual(health2["tunnel_mode"], "stopped")
+                    self.assertFalse(health2["tunnel_ready"])
+                    self.assertEqual(health2["tunnel_last_event"], "stopped")
+            finally:
+                server.shutdown()
+
+    def test_wfile_write_swallows_ssl_and_os_disconnect_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            movies_dir = root / "movies"
+            exp_dir = root / "experiences"
+            movies_dir.mkdir()
+            exp_dir.mkdir()
+            state = CompanionState(movies_dir, exp_dir, "a" * 64, "b" * 32, cert_dir=root / "tls")
+            handler_cls = _make_handler(state)
+            inst = handler_cls.__new__(handler_cls)
+            for err in (BrokenPipeError("pipe"), ConnectionResetError("reset"), ssl.SSLError("eof"), OSError("closed")):
+                inst.wfile = mock.Mock()
+                inst.wfile.write.side_effect = err
+                self.assertFalse(inst._write_bytes(b"chunk"))
 
 
 if __name__ == "__main__":

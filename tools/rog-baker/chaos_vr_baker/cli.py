@@ -16,7 +16,7 @@ from .companion_server import (
     CompanionServer,
     DEFAULT_CERT_DIR,
 )
-from .version_resolver import resolve_runtime_version
+from .version_resolver import resolve_baker_version
 from .cvr3d_format import DEFAULT_MODEL_ID, MAX_PARALLAX_DEG, verify_cvr3d_sidecar, write_cvr3d_sidecar
 from .desktop_installer import install_desktop_launcher
 from .experiences import sync_experiences
@@ -81,15 +81,7 @@ def collect_doctor_report(allow_cpu_test: bool = False) -> dict[str, object]:
                     )
 
     guards_ok, guards_report = check_rog_guards(allow_cpu_test=allow_cpu_test)
-    baker_version = "1.0.2"
-    meta_path = Path(__file__).resolve().parents[1] / "RELEASE_META.json"
-    if meta_path.is_file():
-        try:
-            meta_obj = json.loads(meta_path.read_text(encoding="utf-8"))
-            if isinstance(meta_obj, dict) and meta_obj.get("version"):
-                baker_version = str(meta_obj["version"])
-        except (OSError, ValueError):
-            pass
+    baker_version = resolve_baker_version(Path(__file__))["version"]
 
     return {
         "version": baker_version,
@@ -188,11 +180,9 @@ def main(argv: list[str] | None = None) -> int:
             token_file=args.cloudflared_token_file,
             named_tunnel_url=args.tunnel_url,
         )
+        server.attach_tunnel_manager(tunnel_mgr)
         tunnel_url = tunnel_mgr.start(timeout_s=25.0)
-        ver_info = resolve_runtime_version(
-            repo_root=Path(__file__).resolve().parents[3],
-            release_meta_path=Path(__file__).resolve().parents[1] / "RELEASE_META.json",
-        )
+        ver_info = resolve_baker_version(Path(__file__))
         print(json.dumps({
             "status": "listening",
             "version": ver_info["version"],

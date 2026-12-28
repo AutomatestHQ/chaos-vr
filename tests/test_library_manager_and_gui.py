@@ -103,6 +103,36 @@ class LibraryManagerAndGuiTest(unittest.TestCase):
         mod = importlib.import_module("chaos_vr_baker.desktop_gui")
         self.assertTrue(callable(mod.main))
 
+    def test_push_selected_movie_invokes_manager_adb_push(self) -> None:
+        mod = importlib.import_module("chaos_vr_baker.desktop_gui")
+        app = mod.ChaosVrCompanionApp.__new__(mod.ChaosVrCompanionApp)
+        app.manager = mock.Mock()
+        app.manager.push_movie_to_phone_adb.return_value = {
+            "transport": "adb",
+            "remote_dir": "/sdcard/Android/data/org.automatest.chaosvr/files/Movies",
+            "verified_files": {"clip.sbs.mp4": "abc"},
+        }
+        app._selected_filename = mock.Mock(return_value="clip.sbs.mp4")
+
+        captured: list[tuple[str, str]] = []
+
+        def _fake_run_bg(label: str, fn: object) -> None:
+            msg = fn()  # type: ignore[operator]
+            captured.append((label, str(msg)))
+
+        app._run_bg = _fake_run_bg
+        app._push_selected_movie()
+
+        app.manager.push_movie_to_phone_adb.assert_called_once_with("clip.sbs.mp4")
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0][0], "push clip.sbs.mp4")
+        self.assertIn("clip.sbs.mp4", captured[0][1])
+
+        # Errors from push_movie_to_phone_adb must propagate to _run_bg instead of returning fake success.
+        app.manager.push_movie_to_phone_adb.side_effect = FileNotFoundError("Preprocess movie first")
+        with self.assertRaises(FileNotFoundError):
+            app._push_selected_movie()
+
 
 if __name__ == "__main__":
     unittest.main()
