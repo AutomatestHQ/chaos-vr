@@ -2,6 +2,7 @@
 #include "chaosvr/remote_play_pipeline.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 
 namespace chaosvr {
 namespace {
@@ -28,12 +29,13 @@ Upscale4kTargetPlan RemotePlay4kPlanner::planTarget(RemotePlayUpscalePreset pres
 
 bool RemotePlay4kPlanner::validateFrameGraph(const std::vector<RemotePlayStage>& stages) {
   if (stages.size() < 5 || stages.front() != RemotePlayStage::OesStream1080p) return false;
-  bool up = false, pr = false, atw = false, sc = false, depth = false;
+  bool oes = false, up = false, pr = false, atw = false, sc = false, depth = false;
   for (RemotePlayStage s : stages) {
     if (sc) return false;
     switch (s) {
       case RemotePlayStage::OesStream1080p:
-        if (up || pr || atw) return false;
+        if (oes || depth || up || pr || atw) return false;
+        oes = true;
         break;
       case RemotePlayStage::AsyncDepthDibr:
         if (depth || pr || atw) return false;

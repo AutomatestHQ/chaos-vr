@@ -46,6 +46,10 @@ class RemotePlayAndroidHost(private val context: Context) {
       release()
       return -1
     }
+    if (virtualDisplay == null) {
+      release()
+      return -1
+    }
     return activeDisplayId
   }
 

@@ -78,12 +78,13 @@ object RemotePlaySessionCoordinator {
 
   fun isPermittedCleanRoomDepthModel(modelId: String?, spdxLicense: String?): Boolean {
     val id = modelId?.trim()?.lowercase() ?: return false
+    val lic = spdxLicense?.trim()?.takeIf { it.isNotEmpty() } ?: return false
     if (id.contains("base") || id.contains("large") || id.contains("giant")) return false
-    return PERMITTED_DEPTH[id] == spdxLicense?.trim()
+    return PERMITTED_DEPTH[id] == lic
   }
 
   fun selectPreferredTarget(installed: Set<String>, companionRelayPaired: Boolean, preferred: RemotePlayTargetApp? = null): RemotePlayTargetApp? {
-    if (preferred != null && ((preferred == RemotePlayTargetApp.ROG_COMPANION_RELAY && companionRelayPaired) || installed.contains(preferred.packageName))) return preferred
+    if (preferred != null && (if (preferred == RemotePlayTargetApp.ROG_COMPANION_RELAY) companionRelayPaired else installed.contains(preferred.packageName))) return preferred
     return when {
       installed.contains(RemotePlayTargetApp.PXPLAY.packageName) -> RemotePlayTargetApp.PXPLAY
       companionRelayPaired -> RemotePlayTargetApp.ROG_COMPANION_RELAY
@@ -100,7 +101,7 @@ object RemotePlaySessionCoordinator {
     bluetoothHeadsetActive: Boolean, wifi5GhzOr6Ghz: Boolean, enabledAccessibilityServices: String?,
   ): RemotePlayPreflightReport {
     val ctrl = PlayStationControllerModel.identify(controllerVendorId, controllerProductId)
-    val okPkg = (requestedTarget == RemotePlayTargetApp.ROG_COMPANION_RELAY && companionRelayPaired) || installedPackages.contains(requestedTarget.packageName)
+    val okPkg = if (requestedTarget == RemotePlayTargetApp.ROG_COMPANION_RELAY) companionRelayPaired else installedPackages.contains(requestedTarget.packageName)
     val tier = when {
       !okPkg -> RemotePlayIngestTier.UNAVAILABLE_NEEDS_INSTALL
       requestedTarget == RemotePlayTargetApp.ROG_COMPANION_RELAY -> RemotePlayIngestTier.ROG_COMPANION_STREAM

@@ -20,6 +20,8 @@ int main() {
     RemotePlayStage::AtwPreWarp, RemotePlayStage::Upscale4kMipFbo, RemotePlayStage::Scanout}));
   CVR_CHECK(!RemotePlay4kPlanner::validateFrameGraph({RemotePlayStage::OesStream1080p, RemotePlayStage::Upscale4kMipFbo,
     RemotePlayStage::Upscale4kMipFbo, RemotePlayStage::ProjectionMesh, RemotePlayStage::AtwPreWarp, RemotePlayStage::Scanout}));
+  CVR_CHECK(!RemotePlay4kPlanner::validateFrameGraph({RemotePlayStage::OesStream1080p, RemotePlayStage::OesStream1080p,
+    RemotePlayStage::Upscale4kMipFbo, RemotePlayStage::ProjectionMesh, RemotePlayStage::AtwPreWarp, RemotePlayStage::Scanout}));
   CVR_CHECK(RemotePlay4kPlanner::clampAvSyncOffsetMs(163) == 165 && RemotePlay4kPlanner::computeVideoHoldFrames(150, 60) == 9);
 
   const auto c = RemotePlayProjectionMath::paniniInverseToUv(0.0f, 0.0f, 0.85f, 150.0f);

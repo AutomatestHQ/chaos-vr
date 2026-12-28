@@ -50,6 +50,8 @@ class RemotePlaySessionSpecTest {
     assertTrue(RemotePlaySessionCoordinator.isPermittedCleanRoomDepthModel("midas-v21-small-256", "MIT"))
     assertFalse(RemotePlaySessionCoordinator.isPermittedCleanRoomDepthModel("depth-anything-v2-large-fp16", "CC-BY-NC-4.0"))
     assertFalse(RemotePlaySessionCoordinator.isPermittedCleanRoomDepthModel("depth-anything-v2-base-w8a16", "Apache-2.0"))
+    assertFalse(RemotePlaySessionCoordinator.isPermittedCleanRoomDepthModel("unknown-model", null))
+    assertFalse(RemotePlaySessionCoordinator.isPermittedCleanRoomDepthModel("unknown-model", "  "))
     val det = RemotePlaySessionCoordinator.FlagSecureBlackoutDetector(2)
     assertFalse(det.observeFrameLumaVariance(0f)); assertTrue(det.observeFrameLumaVariance(0f)); assertFalse(det.observeFrameLumaVariance(0.2f))
     val cfg = RemotePlaySessionConfig(avSyncOffsetMs = 133, paniniD = 2f, domeHorizontalFovDeg = 210f, parallaxDeg = 4f).normalized()

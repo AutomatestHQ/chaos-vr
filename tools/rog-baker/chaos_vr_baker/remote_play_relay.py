@@ -39,6 +39,9 @@ class RelayFramePacket:
 def pack_authenticated_relay_frame(pkt: RelayFramePacket, token: str) -> bytes:
   if not token or len(token.strip()) < 16 or pkt.audio_channels not in (0, 2, 6, 8):
     raise ValueError("Invalid session token or audio channel count")
+  total_len = HEADER_STRUCT.size + 12 + len(pkt.video_payload) + len(pkt.audio_pcm_f32le) + len(pkt.depth_u8_payload)
+  if total_len > MAX_CVRP_PACKET_BYTES:
+    raise ValueError("CVRP packet exceeds size cap")
   fl = (FLAG_HAS_VIDEO if pkt.video_payload else 0) | (FLAG_HAS_AUDIO_71 if pkt.audio_pcm_f32le else 0) | (FLAG_HAS_DEPTH_MAP if pkt.depth_u8_payload else 0)
   body = struct.pack("!III", len(pkt.video_payload), len(pkt.audio_pcm_f32le), len(pkt.depth_u8_payload)) + pkt.video_payload + pkt.audio_pcm_f32le + pkt.depth_u8_payload
   pre = struct.pack("!4sBBHIIHH", CVRP_MAGIC, CVRP_VERSION, fl, pkt.audio_channels, pkt.sequence & 0xFFFFFFFF, pkt.pts_ms & 0xFFFFFFFF, pkt.width, pkt.height)
@@ -71,8 +74,7 @@ def unpack_authenticated_relay_frame(raw: bytes, token: str) -> RelayFramePacket
     raise ValueError("CVRP header flags mismatch payload")
   if al and (ch == 0 or al % (ch * 4) != 0):
     raise ValueError("CVRP audio PCM length not aligned to channels*4")
-  b = bytes(body)
-  return RelayFramePacket(seq, pts, w, h, ch, b[12:12 + vl], b[12 + vl:12 + vl + al], b[12 + vl + al:])
+  return RelayFramePacket(seq, pts, w, h, ch, body[12:12 + vl].tobytes(), body[12 + vl:12 + vl + al].tobytes(), body[12 + vl + al:].tobytes())
 
 
 def plan_rog_companion_depth_relay(model_id: str = "depth-anything-v2-small-fp16", spdx_license: str = "Apache-2.0", *, allow_cpu_test: bool = False) -> dict[str, object]:
