@@ -434,6 +434,35 @@ class ReleaseScriptTest(unittest.TestCase):
                     rel.main(["--version", "1.20261228.5", "--known-drive-names", str(bad_obj)]),
                     2,
                 )
+            with redirect_stderr(io.StringIO()):
+                self.assertEqual(
+                    rel.main(["--version", "vv1.20261228.5"]),
+                    2,
+                )
+            fake_apk = Path(td) / "dummy.apk"
+            fake_apk.write_bytes(b"apk")
+            with self.assertRaises(ValueError):
+                rel.verify_apk_badging(
+                    fake_apk,
+                    "v1.20261228.5",
+                    100361005,
+                    baseline_version_code=100361004,
+                )
+            fake_aapt = Path(td) / "fake_aapt2.py"
+            fake_aapt.write_text(
+                "#!/usr/bin/env python3\n"
+                "print(\"package: name='org.automatest.chaosvr' versionCode='100361005' versionName='v1.20261228.5'\")\n",
+                encoding="utf-8",
+            )
+            fake_aapt.chmod(0o755)
+            with self.assertRaises(RuntimeError):
+                rel.verify_apk_badging(
+                    fake_apk,
+                    "1.20261228.5",
+                    100361005,
+                    baseline_version_code=100361004,
+                    aapt2_bin=fake_aapt,
+                )
 
 
 if __name__ == "__main__":

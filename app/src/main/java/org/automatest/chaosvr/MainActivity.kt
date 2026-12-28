@@ -504,6 +504,7 @@ class MainActivity : Activity() {
         handler.removeCallbacks(pendingSingleTapRunnable)
         pendingLongPressKeys.clear()
         consumedLongPressKeys.clear()
+        clearPendingScrub()
         if (::moviePlayer.isInitialized) {
             persistCurrentMovieResume()
             if (moviePlayer.isPlaying()) {
@@ -1368,7 +1369,7 @@ class MainActivity : Activity() {
             val displayPos = if (pending != null && nowNs < pendingScrubUntilNs) {
                 pending
             } else {
-                pendingScrubTargetMs = null
+                clearPendingScrub()
                 moviePlayer.positionMs()
             }
             hubOverlay.updateCinemaTimeline(displayPos, moviePlayer.durationMs())

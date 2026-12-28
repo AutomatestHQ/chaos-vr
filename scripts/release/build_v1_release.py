@@ -26,6 +26,7 @@ _BADGING_PKG_RE = re.compile(r"\bname='([^']+)'")
 _BADGING_VC_RE = re.compile(r"\bversionCode='(\d+)'")
 _BADGING_VN_RE = re.compile(r"\bversionName='([^']+)'")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_BARE_CALVER_RE = re.compile(r"^\d+\.\d{8}\.\d+$")
 _UPLOAD_VER_RE = re.compile(r"^[0-9][0-9A-Za-z._-]*$")
 
 
@@ -223,6 +224,8 @@ def verify_apk_badging(
 
     if isinstance(baseline_version_code, bool) or baseline_version_code < 0:
         raise ValueError(f"invalid baseline_version_code: {baseline_version_code!r}")
+    if not _BARE_CALVER_RE.fullmatch(expected_version_name):
+        raise ValueError(f"expected_version_name must be bare CalVer <MAJOR>.<YYYYMMDD>.<INDEX>: {expected_version_name!r}")
     parse_commit_version(expected_version_name)
     derived_code = version_to_android_code(expected_version_name)
     if isinstance(expected_version_code, bool) or expected_version_code != derived_code:
@@ -249,6 +252,10 @@ def verify_apk_badging(
     if actual_pkg != expected_package_name:
         raise RuntimeError(
             f"APK package name mismatch: aapt2={actual_pkg!r} != expected={expected_package_name!r}"
+        )
+    if not _BARE_CALVER_RE.fullmatch(actual_name):
+        raise RuntimeError(
+            f"APK versionName must be bare CalVer <MAJOR>.<YYYYMMDD>.<INDEX>: aapt2={actual_name!r}"
         )
     parse_commit_version(actual_name)
     if actual_name != expected_version_name:
@@ -506,6 +513,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.version is not None:
         version_str = args.version.strip().removeprefix("v")
+        if not _BARE_CALVER_RE.fullmatch(version_str):
+            print(
+                f"[RELEASE-FAIL] invalid CalVer --version (expected [v]<MAJOR>.<YYYYMMDD>.<INDEX>): {args.version!r}",
+                file=sys.stderr,
+            )
+            return 2
         try:
             parse_commit_version(version_str)
             version_code = version_to_android_code(version_str)

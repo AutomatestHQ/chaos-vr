@@ -105,9 +105,24 @@ def _atomic_move_no_overwrite(src: Path, dest: Path) -> None:
                 except OSError:
                     pass
             raise
-        src.unlink()
+        try:
+            src.unlink()
+        except BaseException:
+            if created_dest:
+                try:
+                    dest.unlink()
+                except OSError:
+                    pass
+            raise
         return
-    src.unlink()
+    try:
+        src.unlink()
+    except BaseException:
+        try:
+            dest.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def _family_dest_name(target: Path, item: Path, suffix_idx: int) -> str:
