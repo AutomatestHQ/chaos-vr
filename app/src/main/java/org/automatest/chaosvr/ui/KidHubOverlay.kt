@@ -39,6 +39,7 @@ class KidHubOverlay(
     private val onConnectCompanion: () -> Unit,
     private val onStreamMovie: (CompanionMediaItem) -> Unit,
     private val onDownloadMovie: (CompanionMediaItem) -> Unit,
+    private val onEnhanceMovie: (CompanionMediaItem) -> Unit = {},
     private val onSelectLocalMovie: (LocalMovieItem) -> Unit,
     private val onPickLocalMovie: () -> Unit,
     private val onCycleStereoMode: () -> Unit,
@@ -498,6 +499,10 @@ class KidHubOverlay(
                 val pct = downloadProgress[m.filename]
                 val dlLabel = if (pct != null && pct in 0..99) "$pct%" else if (pct == 100) "SAVED" else "DOWNLOAD"
                 row.addView(info)
+                if (!m.enhanced) {
+                    row.addView(makeSmallBtn("ENHANCE 3D", "#162033", "movie_enhance_${m.id}") { onEnhanceMovie(m) })
+                    row.addView(gap(5))
+                }
                 row.addView(makeSmallBtn("STREAM", "#3C8527", "movie_stream_${m.id}") { onStreamMovie(m) })
                 row.addView(gap(5))
                 row.addView(makeSmallBtn(dlLabel, "#162033", "movie_dl_${m.id}") { onDownloadMovie(m) })

@@ -25,7 +25,13 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def build_deterministic_baker_zip(baker_dir: Path, out_zip: Path, *, version: str | None = None) -> Path:
+def build_deterministic_baker_zip(
+    baker_dir: Path,
+    out_zip: Path,
+    *,
+    version: str | None = None,
+    release_meta: dict[str, object] | None = None,
+) -> Path:
     """Packs tools/rog-baker deterministically (sorted paths, fixed mtime, zero __pycache__/.pyc)."""
     import json
 
@@ -44,19 +50,13 @@ def build_deterministic_baker_zip(baker_dir: Path, out_zip: Path, *, version: st
             zi.compress_type = zipfile.ZIP_DEFLATED
             zi.external_attr = 0o644 << 16
             zf.writestr(zi, f.read_bytes())
-        if version:
-            meta_bytes = (
-                json.dumps(
-                    {
-                        "schema_version": 1,
-                        "version": version,
-                        "built_utc": "2026-01-01T00:00:00Z",
-                    },
-                    indent=2,
-                    sort_keys=True,
-                )
-                + "\n"
-            ).encode("utf-8")
+        if release_meta or version:
+            payload = dict(release_meta) if release_meta else {
+                "schema_version": 1,
+                "version": version,
+                "built_utc": "2026-01-01T00:00:00Z",
+            }
+            meta_bytes = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
             zi = zipfile.ZipInfo("RELEASE_META.json", date_time=FIXED_ZIP_DATE)
             zi.compress_type = zipfile.ZIP_DEFLATED
             zi.external_attr = 0o644 << 16
@@ -129,10 +129,21 @@ def _parse_apksigner_sha256(output: str) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Build & seal Chaos VR release APK + ROG Baker zip")
-    parser.add_argument("--version", default="1.0.1")
+    parser.add_argument("--version", default=None, help="Override commit-derived CalVer 1.<YYYYMMDD>.<INDEX>")
     parser.add_argument("--dist-dir", type=Path, default=ROOT / "dist")
     parser.add_argument("--skip-gradle", action="store_true")
     args = parser.parse_args(argv)
+
+    sys.path.insert(0, str(ROOT / "tools" / "rog-baker"))
+    from chaos_vr_baker.version_resolver import derive_from_git, version_to_android_code
+    if args.version:
+        version_str = args.version.lstrip("v")
+        version_code = version_to_android_code(version_str) if version_str.count(".") == 2 and len(version_str.split(".")[1]) == 8 else 4
+        release_meta = {"schema_version": 1, "version": version_str, "android_version_code": version_code}
+    else:
+        release_meta = derive_from_git(ROOT, major=1)
+        version_str = str(release_meta["version"])
+        version_code = int(release_meta["android_version_code"])
 
     secrets_dir = Path.home() / ".config/chaos-vr/.secrets"
     p12_path = Path(os.environ.get("SIGNING_P12_PATH", str(secrets_dir / "chaos-vr-release.p12")))
@@ -150,15 +161,22 @@ def main(argv: list[str] | None = None) -> int:
             old.unlink()
     dist_dir.mkdir(parents=True, exist_ok=True)
 
-    apk_name = f"chaos-vr-v{args.version}.apk"
-    zip_name = f"chaos-vr-rog-baker-v{args.version}.zip"
+    apk_name = f"chaos-vr-v{version_str}.apk"
+    zip_name = f"chaos-vr-rog-baker-v{version_str}.zip"
     unsigned_apk = ROOT / "app/build/outputs/apk/release/app-release-unsigned.apk"
     aligned_apk = dist_dir / f".aligned-{apk_name}"
     signed_apk = dist_dir / apk_name
 
     if not args.skip_gradle:
         subprocess.run(
-            ["./gradlew", "--no-daemon", "--max-workers=2", ":app:assembleRelease"],
+            [
+                "./gradlew",
+                "--no-daemon",
+                "--max-workers=2",
+                f"-PchaosVrVersionName={version_str}",
+                f"-PchaosVrVersionCode={version_code}",
+                ":app:assembleRelease",
+            ],
             cwd=ROOT,
             check=True,
         )
@@ -204,9 +222,11 @@ def main(argv: list[str] | None = None) -> int:
         check=True,
     )
 
-    build_deterministic_baker_zip(ROOT / "tools/rog-baker", dist_dir / zip_name, version=args.version)
-    sums_path = write_and_verify_sha256sums(dist_dir, [apk_name, zip_name])
-    print(f"PASS: Sealed release v{args.version} ready in {dist_dir}")
+    build_deterministic_baker_zip(ROOT / "tools/rog-baker", dist_dir / zip_name, version=version_str, release_meta=release_meta)
+    import json
+    (dist_dir / "RELEASE_META.json").write_text(json.dumps(release_meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    sums_path = write_and_verify_sha256sums(dist_dir, [apk_name, zip_name, "RELEASE_META.json"])
+    print(f"PASS: Sealed release v{version_str} (versionCode={version_code}) ready in {dist_dir}")
     print(f"CERT_SHA256={actual_fp}")
     print(sums_path.read_text(encoding="utf-8").strip())
     return 0

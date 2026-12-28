@@ -14,13 +14,16 @@ import socket
 import ssl
 import subprocess
 import threading
+import time
 import urllib.parse
+from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from .cvr3d_format import DEFAULT_MODEL_ID
 from .pipeline import bake_video_gpu
+from .version_resolver import resolve_runtime_version
 
 SUPPORTED_VIDEO_EXTS: frozenset[str] = frozenset({
     ".mp4", ".mkv", ".webm", ".m4v", ".mov", ".avi", ".ts", ".m2ts",
@@ -46,7 +49,185 @@ CONTENT_TYPES: dict[str, str] = {
 
 STREAM_CHUNK_BYTES = 256 * 1024
 DEFAULT_CERT_DIR = Path.home() / ".config" / "chaos-vr" / "companion-tls"
+TUNNEL_STATE_FILENAME = "cloudflared-tunnel.json"
 _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9._ -]+$")
+_TRYCLOUDFLARE_URL_RE = re.compile(
+    r"https://(?!api\.)[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)+\.trycloudflare\.com"
+)
+
+
+def compute_server_proof(token: str, spki_sha256: str, nonce: str, request_path: str) -> str:
+    """Compute constant-time HMAC-SHA256 server identity proof for WAN/tunnel transport."""
+    msg = f"chaos-vr-v1|{spki_sha256.strip().lower()}|{nonce}|{request_path}".encode("utf-8")
+    return hmac.new(token.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+
+
+def validate_tunnel_url(raw: str | None) -> str:
+    """Accept only clean https:// origin URLs without credentials or query strings."""
+    cleaned = (raw or "").strip().rstrip("/")
+    if not cleaned:
+        return ""
+    parsed = urllib.parse.urlsplit(cleaned)
+    if (
+        parsed.scheme.lower() != "https"
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError(f"Invalid HTTPS tunnel URL: {cleaned!r}")
+    return f"https://{parsed.netloc}"
+
+
+def read_tunnel_state(cert_dir: Path = DEFAULT_CERT_DIR) -> dict[str, str]:
+    path = cert_dir.expanduser().resolve() / TUNNEL_STATE_FILENAME
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_tunnel_state(cert_dir: Path, tunnel_url: str, mode: str) -> Path:
+    cdir = cert_dir.expanduser().resolve()
+    cdir.mkdir(parents=True, exist_ok=True)
+    os.chmod(cdir, 0o700)
+    path = cdir / TUNNEL_STATE_FILENAME
+    payload = {
+        "tunnel_url": tunnel_url,
+        "mode": mode,
+        "updated_utc": datetime.now(tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    os.chmod(path, 0o600)
+    return path
+
+
+def _read_owner_token_file(token_file: Path) -> str:
+    p = token_file.expanduser().resolve()
+    if not p.is_file():
+        raise FileNotFoundError(f"Cloudflared token file not found: {p}")
+    raw = p.read_text(encoding="utf-8").strip()
+    if len(raw) < 16:
+        raise ValueError(f"Cloudflared token file too short: {p}")
+    return raw
+
+
+class CloudflaredTunnelManager:
+    """Supervises outbound cloudflared Quick Tunnel or zero-argv Named Tunnel (CWE-214)."""
+
+    def __init__(
+        self,
+        local_port: int,
+        cert_dir: Path = DEFAULT_CERT_DIR,
+        *,
+        quick_tunnel: bool = False,
+        token_file: Path | None = None,
+        named_tunnel_url: str = "",
+        cloudflared_bin: str | None = None,
+    ) -> None:
+        self.local_port = local_port
+        self.cert_dir = cert_dir
+        self.quick_tunnel = quick_tunnel
+        self.token_file = token_file
+        self.named_tunnel_url = validate_tunnel_url(named_tunnel_url) if named_tunnel_url else ""
+        self.cloudflared_bin = cloudflared_bin or shutil.which("cloudflared") or "cloudflared"
+        self.tunnel_url = ""
+        self.mode = "disabled"
+        self._proc: subprocess.Popen[str] | None = None
+        self._stop_event = threading.Event()
+        self._lock = threading.Lock()
+        self._ready_event = threading.Event()
+
+    def build_command_and_env(self) -> tuple[list[str], dict[str, str], str]:
+        """Return (argv, env, mode) — never places tunnel tokens on argv."""
+        env = dict(os.environ)
+        env_tok = env.get("CHAOSVR_CLOUDFLARED_TOKEN", "").strip()
+        if self.token_file is not None or env_tok:
+            tok = _read_owner_token_file(self.token_file) if self.token_file is not None else env_tok
+            env["TUNNEL_TOKEN"] = tok
+            env.pop("CHAOSVR_CLOUDFLARED_TOKEN", None)
+            cmd = [self.cloudflared_bin, "tunnel", "--no-autoupdate", "run"]
+            return cmd, env, "named"
+        if self.quick_tunnel:
+            cmd = [
+                self.cloudflared_bin,
+                "tunnel",
+                "--no-autoupdate",
+                "--url",
+                f"https://127.0.0.1:{self.local_port}",
+                "--no-tls-verify",
+            ]
+            return cmd, env, "quick"
+        return [], env, "disabled"
+
+    def start(self, timeout_s: float = 25.0) -> str:
+        cmd, env, mode = self.build_command_and_env()
+        if mode == "disabled":
+            return ""
+        self.mode = mode
+        if mode == "named" and self.named_tunnel_url:
+            self.tunnel_url = self.named_tunnel_url
+            write_tunnel_state(self.cert_dir, self.tunnel_url, mode)
+            self._ready_event.set()
+        threading.Thread(
+            target=self._supervise,
+            args=(cmd, env, mode),
+            name="cloudflared-tunnel",
+            daemon=True,
+        ).start()
+        self._ready_event.wait(timeout=timeout_s)
+        return self.tunnel_url
+
+    def _supervise(self, cmd: list[str], env: dict[str, str], mode: str) -> None:
+        backoff = 2.0
+        while not self._stop_event.is_set():
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    bufsize=1,
+                )
+            except OSError:
+                self._ready_event.set()
+                return
+            with self._lock:
+                self._proc = proc
+            if proc.stdout is not None:
+                for line in proc.stdout:
+                    if mode == "quick":
+                        m = _TRYCLOUDFLARE_URL_RE.search(line)
+                        if m:
+                            found = m.group(0)
+                            if found != self.tunnel_url:
+                                self.tunnel_url = found
+                                write_tunnel_state(self.cert_dir, found, mode)
+                            self._ready_event.set()
+                    if self._stop_event.is_set():
+                        break
+            proc.wait()
+            if self._stop_event.is_set():
+                break
+            time.sleep(min(backoff, 15.0))
+            backoff *= 1.5
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        with self._lock:
+            proc = self._proc
+            self._proc = None
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
 
 
 def detect_stereo_mode(filename: str) -> str:
@@ -216,15 +397,24 @@ def ensure_auth_token(cert_dir: Path) -> str:
     return tok
 
 
-def build_pairing_uri(host: str, port: int, spki_sha256: str, token: str) -> str:
+def build_pairing_uri(
+    host: str,
+    port: int,
+    spki_sha256: str,
+    token: str,
+    tunnel_url: str = "",
+) -> str:
     """Build the QR/clipboard pairing URI consumed by Chaos VR Android."""
-    params = urllib.parse.urlencode({
+    fields = {
         "host": host,
         "port": str(port),
         "pin": spki_sha256,
         "token": token,
-    })
-    return f"chaosvr://pair?{params}"
+    }
+    clean_tunnel = validate_tunnel_url(tunnel_url) if tunnel_url else ""
+    if clean_tunnel:
+        fields["tunnel"] = clean_tunnel
+    return f"chaosvr://pair?{urllib.parse.urlencode(fields)}"
 
 
 def _sha256_file(path: Path) -> str:
@@ -397,12 +587,22 @@ def _make_handler(state: CompanionState) -> type[BaseHTTPRequestHandler]:
             candidate = header_tok or query_tok
             return bool(candidate) and hmac.compare_digest(candidate, state.token)
 
+        def _attach_server_proof(self, path_only: str) -> None:
+            nonce = self.headers.get("X-ChaosVR-Nonce", "").strip()
+            if nonce:
+                proof = compute_server_proof(state.token, state.spki_sha256, nonce, path_only)
+                self.send_header("X-ChaosVR-Server-Proof", proof)
+                self.send_header("X-ChaosVR-SPKI", state.spki_sha256)
+
         def _send_json(self, code: int, payload: dict[str, object]) -> None:
             raw = json.dumps(payload).encode("utf-8")
+            path_only = urllib.parse.urlsplit(self.path).path
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
             self.send_header("Cache-Control", "no-store")
+            if code < 400:
+                self._attach_server_proof(path_only)
             self.end_headers()
             if self.command != "HEAD":
                 self.wfile.write(raw)
@@ -449,10 +649,12 @@ def _make_handler(state: CompanionState) -> type[BaseHTTPRequestHandler]:
                 status = HTTPStatus.PARTIAL_CONTENT
 
             length = (end - start + 1) if file_size > 0 else 0
+            path_only = urllib.parse.urlsplit(self.path).path
             self.send_response(status)
             self.send_header("Content-Type", ctype)
             self.send_header("Accept-Ranges", "bytes")
             self.send_header("Content-Length", str(length))
+            self._attach_server_proof(path_only)
             if status == HTTPStatus.PARTIAL_CONTENT:
                 self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
             self.end_headers()
@@ -491,9 +693,13 @@ def _make_handler(state: CompanionState) -> type[BaseHTTPRequestHandler]:
                 return
             if parsed.path == "/api/v1/health":
                 cat = state.catalog()
+                ver_info = resolve_runtime_version(
+                    repo_root=Path(__file__).resolve().parents[3],
+                    release_meta_path=Path(__file__).resolve().parents[1] / "RELEASE_META.json",
+                )
                 self._send_json(HTTPStatus.OK, {
                     "status": "ok",
-                    "version": "1.1.0",
+                    "version": ver_info["version"],
                     "spki_sha256": state.spki_sha256,
                     "movies_count": len(cat["movies"]),
                     "experiences_count": len(cat["experiences"]),
@@ -557,8 +763,14 @@ class CompanionServer:
         self.port = int(self.httpd.server_address[1])
         self.primary_host = lan_ips[0] if lan_ips else "127.0.0.1"
 
-    def pairing_uri(self, advertise_host: str | None = None) -> str:
-        return build_pairing_uri(advertise_host or self.primary_host, self.port, self.spki_sha256, self.token)
+    def pairing_uri(self, advertise_host: str | None = None, tunnel_url: str = "") -> str:
+        return build_pairing_uri(
+            advertise_host or self.primary_host,
+            self.port,
+            self.spki_sha256,
+            self.token,
+            tunnel_url=tunnel_url,
+        )
 
     def serve_forever(self) -> None:
         self.httpd.serve_forever()

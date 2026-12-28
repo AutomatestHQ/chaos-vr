@@ -11,7 +11,12 @@ import subprocess
 import sys
 from pathlib import Path
 
-from .companion_server import CompanionServer, DEFAULT_CERT_DIR
+from .companion_server import (
+    CloudflaredTunnelManager,
+    CompanionServer,
+    DEFAULT_CERT_DIR,
+)
+from .version_resolver import resolve_runtime_version
 from .cvr3d_format import DEFAULT_MODEL_ID, MAX_PARALLAX_DEG, verify_cvr3d_sidecar, write_cvr3d_sidecar
 from .desktop_installer import install_desktop_launcher
 from .experiences import sync_experiences
@@ -142,6 +147,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--cert-dir", type=Path, default=DEFAULT_CERT_DIR)
+    parser.add_argument("--internet-tunnel", action="store_true", help="Expose companion over cloudflared HTTPS Quick Tunnel")
+    parser.add_argument("--cloudflared-token-file", type=Path, default=None, help="0600 file holding Cloudflare Named Tunnel token (zero-argv)")
+    parser.add_argument("--tunnel-url", default="", help="Public https:// URL for Named Cloudflare Tunnel")
     parser.add_argument("--sync-experiences", action="store_true", help="Download and enhance Top-10 VR rides")
     parser.add_argument("--experience-limit", type=int, default=10)
     parser.add_argument("--gui", action="store_true", help="Launch Chaos VR Companion desktop GUI")
@@ -173,19 +181,37 @@ def main(argv: list[str] | None = None) -> int:
             port=args.port,
             cert_dir=args.cert_dir,
         )
+        tunnel_mgr = CloudflaredTunnelManager(
+            local_port=server.port,
+            cert_dir=args.cert_dir,
+            quick_tunnel=args.internet_tunnel,
+            token_file=args.cloudflared_token_file,
+            named_tunnel_url=args.tunnel_url,
+        )
+        tunnel_url = tunnel_mgr.start(timeout_s=25.0)
+        ver_info = resolve_runtime_version(
+            repo_root=Path(__file__).resolve().parents[3],
+            release_meta_path=Path(__file__).resolve().parents[1] / "RELEASE_META.json",
+        )
         print(json.dumps({
             "status": "listening",
-            "version": "1.1.0",
+            "version": ver_info["version"],
             "host": args.host,
             "port": server.port,
             "movies_dir": str(args.movies_dir.expanduser().resolve()),
             "experiences_dir": str(args.experiences_dir.expanduser().resolve()),
             "spki_sha256": server.spki_sha256,
-            "pairing_uri": server.pairing_uri(),
+            "tunnel_mode": tunnel_mgr.mode,
+            "tunnel_url": tunnel_url,
+            "pairing_uri_redacted": f"chaosvr://pair?host={server.primary_host}&port={server.port}&pin={server.spki_sha256}&token=<REDACTED>"
+            + (f"&tunnel={tunnel_url}" if tunnel_url else ""),
         }, indent=2), flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:
+            pass
+        finally:
+            tunnel_mgr.stop()
             server.shutdown()
         return 0
 

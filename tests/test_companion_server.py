@@ -18,10 +18,14 @@ if str(BAKER_ROOT) not in sys.path:
     sys.path.insert(0, str(BAKER_ROOT))
 
 from chaos_vr_baker.companion_server import (
+    CloudflaredTunnelManager,
     SUPPORTED_VIDEO_EXTS,
     CompanionServer,
+    build_pairing_uri,
+    compute_server_proof,
     detect_stereo_mode,
     ensure_pinned_tls_cert,
+    validate_tunnel_url,
 )
 from chaos_vr_baker.experiences import TOP_10_EXPERIENCES, sync_experiences
 
@@ -95,12 +99,18 @@ class CompanionServerTest(unittest.TestCase):
                 self.assertEqual(ctx_401.exception.code, 401)
 
                 headers = {"X-ChaosVR-Token": server.token}
-                # 2. Health endpoint
-                req = urllib.request.Request(f"{base}/api/v1/health", headers=headers)
+                # 2. Health endpoint + mutual server identity proof header
+                nonce = "a1b2c3d4e5f60708a1b2c3d4e5f60708"
+                req = urllib.request.Request(
+                    f"{base}/api/v1/health",
+                    headers={**headers, "X-ChaosVR-Nonce": nonce},
+                )
                 with urllib.request.urlopen(req, context=client_ctx, timeout=5) as resp:
                     self.assertEqual(resp.status, 200)
+                    expected_proof = compute_server_proof(server.token, pin_hex, nonce, "/api/v1/health")
+                    self.assertEqual(resp.headers["X-ChaosVR-Server-Proof"], expected_proof)
+                    self.assertEqual(resp.headers["X-ChaosVR-SPKI"], pin_hex)
                     health = json.loads(resp.read().decode("utf-8"))
-                    self.assertEqual(health["version"], "1.1.0")
                     self.assertEqual(health["spki_sha256"], pin_hex)
                     self.assertEqual(health["movies_count"], 1)
                     self.assertEqual(health["experiences_count"], 1)
@@ -128,6 +138,23 @@ class CompanionServerTest(unittest.TestCase):
                 with self.assertRaises(urllib.error.HTTPError) as ctx_trav:
                     urllib.request.urlopen(t_req, context=client_ctx, timeout=5)
                 self.assertIn(ctx_trav.exception.code, (400, 403, 404))
+
+                # 6. Dual LAN + Internet tunnel pairing URI + zero-argv TUNNEL_TOKEN
+                uri = build_pairing_uri("192.168.100.25", 8765, pin_hex, server.token, tunnel_url="https://demo-ride.trycloudflare.com/")
+                self.assertIn("tunnel=https%3A%2F%2Fdemo-ride.trycloudflare.com", uri)
+                with self.assertRaises(ValueError):
+                    validate_tunnel_url("http://insecure.example.com")
+                tok_file = root / "cf.token"
+                tok_file.write_text("eyJh-secret-tunnel-token-123456789", encoding="utf-8")
+                mgr = CloudflaredTunnelManager(8765, cert_dir=cert_dir, token_file=tok_file, named_tunnel_url="https://vr.example.com")
+                argv, env, mode = mgr.build_command_and_env()
+                self.assertEqual(mode, "named")
+                self.assertEqual(env["TUNNEL_TOKEN"], "eyJh-secret-tunnel-token-123456789")
+                self.assertFalse(any("eyJh-secret" in arg for arg in argv))
+                q_mgr = CloudflaredTunnelManager(8765, cert_dir=cert_dir, quick_tunnel=True)
+                q_argv, _, q_mode = q_mgr.build_command_and_env()
+                self.assertEqual(q_mode, "quick")
+                self.assertIn("--url", q_argv)
             finally:
                 server.shutdown()
 

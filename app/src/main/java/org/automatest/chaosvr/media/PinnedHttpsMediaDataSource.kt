@@ -25,7 +25,7 @@ class PinnedHttpsMediaDataSource(
 
     override fun getSize(): Long {
         if (totalSize > 0L) return totalSize
-        val conn = client.openPinnedConnection(streamPath, method = "HEAD")
+        val (conn, _) = client.openAuthenticatedConnection(streamPath, method = "HEAD")
         return try {
             val len = conn.contentLengthLong
             if (len > 0L) totalSize = len
@@ -63,7 +63,7 @@ class PinnedHttpsMediaDataSource(
         cache[chunkIdx]?.let { return it }
         val start = chunkIdx * chunkSize
         val end = if (fileLen > 0L) min(start + chunkSize - 1, fileLen - 1) else (start + chunkSize - 1)
-        val conn = client.openPinnedConnection(streamPath, rangeHeader = "bytes=$start-$end")
+        val (conn, _) = client.openAuthenticatedConnection(streamPath, rangeHeader = "bytes=$start-$end")
         return try {
             val code = conn.responseCode
             if (code != 206 && code != 200) return null

@@ -13,8 +13,8 @@ android {
         applicationId = "org.automatest.chaosvr"
         minSdk = 29
         targetSdk = 35
-        versionCode = 4
-        versionName = "1.1.0"
+        versionCode = (project.findProperty("chaosVrVersionCode") as String?)?.toIntOrNull() ?: 4
+        versionName = (project.findProperty("chaosVrVersionName") as String?)?.takeIf { it.isNotBlank() } ?: "1.1.0"
 
         externalNativeBuild {
             cmake {
