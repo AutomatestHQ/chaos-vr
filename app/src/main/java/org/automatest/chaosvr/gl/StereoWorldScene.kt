@@ -386,49 +386,88 @@ object StereoWorldScene {
             }
         }
 
-        // Cobble entry path leading straight to the Bastion gate
+        // Detailed cobblestone entry path with stone edging curbs
         for (pz in -1..2) {
-            m.addBox(0f, 0.25f, pz.toFloat(), 2.2f, 0.22f, 0.95f, stone, 0f)
+            m.addBox(-0.68f, 0.24f, pz.toFloat(), 0.92f, 0.22f, 0.44f, stone, 0f)
+            m.addBox(0.68f, 0.24f, pz.toFloat() - 0.24f, 0.92f, 0.22f, 0.44f, stoneDark, 0f)
+            m.addBox(0f, 0.25f, pz.toFloat() + 0.24f, 0.78f, 0.23f, 0.42f, stone, 0f)
+            m.addBox(-1.26f, 0.30f, pz.toFloat(), 0.24f, 0.32f, 0.94f, stoneDark, 0f)
+            m.addBox(1.26f, 0.30f, pz.toFloat(), 0.24f, 0.32f, 0.94f, stoneDark, 0f)
+        }
+        // Glowing warm iron lanterns flanking the courtyard path
+        val iron = Rgb(0.20f, 0.23f, 0.28f)
+        val warmLantern = Rgb(1.0f, 0.85f, 0.45f)
+        for (side in listOf(-1.65f, 1.65f)) {
+            for (lz in listOf(-0.2f, 1.8f)) {
+                m.addBox(side, 0.95f, lz, 0.14f, 1.6f, 0.14f, iron, 0f)
+                m.addBox(side * 0.88f, 1.72f, lz, 0.46f, 0.10f, 0.14f, iron, 0f)
+                m.addBox(side * 0.78f, 1.48f, lz, 0.26f, 0.34f, 0.26f, warmLantern, 0.96f)
+                m.addPyramid(side * 0.78f, 1.65f, lz, 0.20f, 0.14f, iron, 0f)
+            }
         }
 
-        // Bastion Fortress walls + battlements + corner towers
+        // Bastion Fortress walls + stepped battlements + side/back crenellations + corner crystal spires
         val baseY = 0.6f
         for (x in -3..3) {
             if (x == 0) continue // gate opening
             m.addBox(x.toFloat(), baseY + 1.0f, -1.5f, 0.98f, 2.0f, 0.85f, stone, 0f)
-            if (x % 2 != 0) m.addBox(x.toFloat(), baseY + 2.2f, -1.5f, 0.65f, 0.45f, 0.9f, stoneDark, 0f)
+            m.addBox(x.toFloat(), baseY + 2.06f, -1.5f, 1.02f, 0.18f, 0.96f, stoneDark, 0f)
+            if (x % 2 != 0) m.addBox(x.toFloat(), baseY + 2.38f, -1.5f, 0.62f, 0.48f, 0.9f, stoneDark, 0f)
         }
-        // Back wall & side towers
+        // Side parapet walls with stepped battlements
+        for (sx in listOf(-3.2f, 3.2f)) {
+            for (z in listOf(-2.7f, -3.8f, -4.9f)) {
+                m.addBox(sx, baseY + 1.1f, z, 0.85f, 2.2f, 1.06f, stoneDark, 0f)
+                m.addBox(sx, baseY + 2.42f, z, 0.94f, 0.42f, 0.52f, stone, 0f)
+            }
+        }
+        // Back wall with stepped battlements
         m.addBox(0f, baseY + 1.4f, -6.2f, 6.6f, 2.8f, 0.9f, stoneDark, 0f)
+        for (bx in -2..2) {
+            m.addBox(bx * 1.1f, baseY + 3.02f, -6.2f, 0.62f, 0.48f, 0.94f, stone, 0f)
+        }
         val towerCoords = listOf(-3.2f to -1.6f, 3.2f to -1.6f, -3.2f to -6.0f, 3.2f to -6.0f)
         for ((tx, tz) in towerCoords) {
             m.addBox(tx, baseY + 2.1f, tz, 1.6f, 4.2f, 1.6f, stone, 0f)
-            m.addBox(tx, baseY + 4.4f, tz, 1.9f, 0.45f, 1.9f, stoneDark, 0f)
-            m.addPyramid(tx, baseY + 4.65f, tz, 1.15f, 1.4f, Rgb(0.24f, 0.52f, 0.16f), 0f)
+            m.addBox(tx, baseY + 4.4f, tz, 1.95f, 0.45f, 1.95f, stoneDark, 0f)
+            // Corner battlements around each tower rim
+            for (ox in listOf(-0.74f, 0.74f)) {
+                for (oz in listOf(-0.74f, 0.74f)) {
+                    m.addBox(tx + ox, baseY + 4.82f, tz + oz, 0.42f, 0.42f, 0.42f, stone, 0f)
+                }
+            }
+            m.addPyramid(tx, baseY + 4.65f, tz, 1.15f, 1.35f, Rgb(0.24f, 0.52f, 0.16f), 0f)
+            // Crystal spire crowning each corner tower
+            m.addOctahedron(tx, baseY + 6.32f, tz, 0.28f, 0.62f, emerald, 0.92f)
             // Glowing emerald torch slit on front face
             m.addBox(tx, baseY + 2.8f, tz + 0.82f, 0.34f, 0.62f, 0.12f, emerald, 0.95f)
         }
 
-        // Gate arch + glowing emerald crest
-        m.addBox(0f, baseY + 2.4f, -1.5f, 2.2f, 0.65f, 1.0f, stoneDark, 0f)
-        m.addBox(0f, baseY + 2.95f, -1.5f, 0.7f, 0.7f, 0.7f, emerald, 1.0f)
+        // Gatehouse arch with flanking stone columns + keystone + glowing emerald crest
+        m.addBox(-0.88f, baseY + 1.35f, -1.16f, 0.44f, 2.7f, 0.44f, stone, 0f)
+        m.addBox(0.88f, baseY + 1.35f, -1.16f, 0.44f, 2.7f, 0.44f, stone, 0f)
+        m.addBox(0f, baseY + 2.4f, -1.5f, 2.3f, 0.65f, 1.05f, stoneDark, 0f)
+        m.addBox(0f, baseY + 2.55f, -0.98f, 0.52f, 0.72f, 0.24f, gold, 0.38f)
+        m.addBox(0f, baseY + 3.05f, -1.5f, 0.72f, 0.72f, 0.72f, emerald, 1.0f)
 
         // Central Beacon Pedestal & soaring vertical light beam
         m.addBox(0f, baseY + 0.4f, -3.9f, 2.6f, 0.8f, 2.6f, stoneDark, 0f)
         m.addBox(0f, baseY + 1.0f, -3.9f, 1.6f, 0.5f, 1.6f, gold, 0.35f)
         m.addBox(0f, baseY + 10.5f, -3.9f, 0.24f, 18.0f, 0.24f, emerald, 1.0f)
 
-        // Stylized blocky pine trees around perimeter
+        // Multi-tiered stylized pine trees with tapered trunks and 4 foliage tiers
         val trees = listOf(
             Triple(-5.4f, 0.2f, -2.0f), Triple(5.2f, 0.2f, -2.4f),
             Triple(-5.2f, 0.2f, -5.6f), Triple(5.5f, 0.2f, -5.2f),
             Triple(-4.4f, 0.1f, 1.6f), Triple(4.6f, 0.1f, 1.3f),
         )
         for ((tx, ty, tz) in trees) {
-            m.addBox(tx, ty + 0.9f, tz, 0.52f, 1.8f, 0.52f, wood, 0f)
-            m.addBox(tx, ty + 2.1f, tz, 2.0f, 0.85f, 2.0f, leafA, 0f)
-            m.addBox(tx, ty + 2.9f, tz, 1.45f, 0.8f, 1.45f, leafB, 0f)
-            m.addBox(tx, ty + 3.55f, tz, 0.85f, 0.65f, 0.85f, leafA, 0.06f)
+            m.addBox(tx, ty + 0.45f, tz, 0.66f, 0.9f, 0.66f, wood, 0f)
+            m.addBox(tx, ty + 1.25f, tz, 0.46f, 0.9f, 0.46f, wood, 0f)
+            m.addBox(tx, ty + 1.95f, tz, 2.15f, 0.72f, 2.15f, leafA, 0f)
+            m.addBox(tx, ty + 2.62f, tz, 1.68f, 0.68f, 1.68f, leafB, 0f)
+            m.addBox(tx, ty + 3.22f, tz, 1.18f, 0.60f, 1.18f, leafA, 0.04f)
+            m.addBox(tx, ty + 3.74f, tz, 0.68f, 0.54f, 0.68f, leafB, 0.08f)
         }
 
         // Cute scattered wildflower blocks
@@ -495,37 +534,61 @@ object StereoWorldScene {
 
     private fun buildObsidianCinema(m: MeshBuilder, dyn: MutableList<DynamicProp>) {
         val floor = Rgb(0.08f, 0.11f, 0.18f)
-        val seat = Rgb(0.22f, 0.26f, 0.36f)
+        val riserCol = Rgb(0.11f, 0.15f, 0.23f)
+        val cushion = Rgb(0.24f, 0.29f, 0.40f)
+        val armrest = Rgb(0.16f, 0.21f, 0.30f)
         val frame = Rgb(0.14f, 0.19f, 0.28f)
+        val acoustic = Rgb(0.12f, 0.16f, 0.24f)
         val emerald = Rgb(0.29f, 0.87f, 0.20f)
         val screenGlow = Rgb(0.24f, 0.62f, 0.48f)
         val warmLamp = Rgb(0.98f, 0.82f, 0.48f)
 
         m.addBox(0f, -0.2f, -2f, 24f, 0.4f, 26f, floor, 0f)
-        // Curved stepped theater seating behind viewer
+        // Curved stage apron deck beneath the screen
+        m.addBox(0f, 0.22f, -9.2f, 14.5f, 0.5f, 3.0f, riserCol, 0f)
+        m.addBox(0f, 0.48f, -7.72f, 14.2f, 0.08f, 0.14f, emerald, 0.82f)
+
+        // Raked stadium seating rows (4 stepped risers with individual cushioned seats & armrests)
         for (row in 0..3) {
-            val z = 2.6f + row * 1.8f
-            val y = row * 0.45f
-            m.addBox(0f, y, z, 14f, 0.45f, 1.4f, seat, 0f)
-            m.addBox(-6.6f, y + 0.5f, z, 0.28f, 0.3f, 0.28f, emerald, 0.85f)
-            m.addBox(6.6f, y + 0.5f, z, 0.28f, 0.3f, 0.28f, emerald, 0.85f)
+            val z = 2.6f + row * 1.85f
+            val y = row * 0.48f
+            m.addBox(0f, y, z, 14.4f, 0.48f, 1.55f, riserCol, 0f)
+            // Continuous glowing emerald aisle guide light strips on left & right stairs
+            m.addBox(-6.9f, y + 0.26f, z, 0.14f, 0.06f, 1.52f, emerald, 0.90f)
+            m.addBox(6.9f, y + 0.26f, z, 0.14f, 0.06f, 1.52f, emerald, 0.90f)
+            for (sx in listOf(-4.8f, -3.2f, -1.6f, 0.0f, 1.6f, 3.2f, 4.8f)) {
+                m.addBox(sx, y + 0.44f, z - 0.12f, 1.18f, 0.34f, 0.82f, cushion, 0f)
+                m.addBox(sx, y + 0.92f, z + 0.30f, 1.18f, 0.86f, 0.24f, cushion, 0f)
+                m.addBox(sx - 0.62f, y + 0.62f, z - 0.04f, 0.14f, 0.32f, 0.72f, armrest, 0f)
+                m.addBox(sx + 0.62f, y + 0.62f, z - 0.04f, 0.14f, 0.32f, 0.72f, armrest, 0f)
+            }
         }
 
-        // Grand curved cinema screen built from 9 angled panels
+        // Grand curved cinema screen built from 9 angled panels + proscenium arch valance & beveled pillars
         for (i in -4..4) {
             val ang = i * 0.105f
             val px = sin(ang) * 14f
             val pz = -10.5f + (1f - cos(ang)) * 14f
             val panelColor = if (i % 2 == 0) screenGlow else Rgb(0.20f, 0.48f, 0.72f)
             m.addBox(px, 3.8f, pz, 1.72f, 5.4f, 0.25f, panelColor, 0.82f)
-            m.addBox(px, 6.7f, pz, 1.8f, 0.4f, 0.45f, frame, 0f)
-            m.addBox(px, 0.9f, pz, 1.8f, 0.4f, 0.45f, frame, 0f)
+            m.addBox(px, 6.7f, pz, 1.84f, 0.44f, 0.52f, frame, 0f)
+            m.addBox(px, 7.25f, pz + 0.14f, 1.92f, 0.68f, 0.68f, riserCol, 0f)
+            m.addBox(px, 0.9f, pz, 1.84f, 0.44f, 0.52f, frame, 0f)
         }
-        // Theater side columns with warm glowing wall sconces
+        // Beveled proscenium arch side pillars framing the curved screen
+        for (s in listOf(-6.8f, 6.8f)) {
+            m.addBox(s, 3.9f, -8.5f, 1.05f, 7.8f, 1.15f, riserCol, 0f)
+            m.addBox(s * 0.91f, 3.9f, -8.1f, 0.22f, 6.6f, 0.22f, emerald, 0.72f)
+        }
+        // Theater side columns with warm sconces + fluted acoustic wall panels between bays
         for (s in listOf(-8.5f, 8.5f)) {
             for (z in listOf(-6f, -1f, 4f)) {
-                m.addBox(s, 4.0f, z, 0.8f, 8.0f, 0.8f, frame, 0f)
+                m.addBox(s, 4.0f, z, 0.85f, 8.0f, 0.85f, frame, 0f)
                 m.addBox(s * 0.92f, 4.2f, z, 0.35f, 1.4f, 0.35f, warmLamp, 0.9f)
+            }
+            for (bz in listOf(-4.2f, -2.8f, 0.8f, 2.2f)) {
+                m.addBox(s * 0.98f, 3.8f, bz, 0.28f, 6.4f, 0.65f, acoustic, 0f)
+                m.addBox(s * 0.95f, 3.8f, bz, 0.12f, 5.8f, 0.22f, riserCol, 0f)
             }
         }
         val reel = MeshBuilder().apply {
@@ -1010,7 +1073,9 @@ object StereoWorldScene {
                 val c1 = cos(a1); val s1 = sin(a1)
                 val x0 = cx + c0 * radius; val z0 = cz + s0 * radius
                 val x1 = cx + c1 * radius; val z1 = cz + s1 * radius
-                val nx = (c0 + c1) * 0.5f; val nz = (s0 + s1) * 0.5f
+                val rnx = (c0 + c1) * 0.5f; val rnz = (s0 + s1) * 0.5f
+                val nLen = sqrt(rnx * rnx + rnz * rnz).coerceAtLeast(1e-5f)
+                val nx = rnx / nLen; val nz = rnz / nLen
                 addQuad(x0, y0, z0, x1, y0, z1, x1, y1, z1, x0, y1, z0, nx, 0f, nz, c, emissive)
                 addTri(cx, y1, cz, x1, y1, z1, x0, y1, z0, 0f, 1f, 0f, c, emissive)
             }

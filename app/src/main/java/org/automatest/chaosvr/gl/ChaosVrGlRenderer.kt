@@ -521,6 +521,12 @@ class ChaosVrGlRenderer(
         GLES30.glUniform3f(GLES30.glGetUniformLocation(worldProgram, "uFogColor"), theme.fogColor.r, theme.fogColor.g, theme.fogColor.b)
         GLES30.glUniform1f(GLES30.glGetUniformLocation(worldProgram, "uFogDensity"), theme.fogDensity)
         GLES30.glUniform3f(GLES30.glGetUniformLocation(worldProgram, "uCamPos"), camPos[0], camPos[1], camPos[2])
+        val screenBounce = if (currentScene.theme.slug == CINEMA_WORLD_SLUG && !cinemaImmersiveFullscreen) {
+            0.38f + 0.14f * sin(timeS * 1.8f)
+        } else {
+            0.0f
+        }
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(worldProgram, "uScreenBounce"), screenBounce)
         val mvpLoc = GLES30.glGetUniformLocation(worldProgram, "uMvp")
         val modelLoc = GLES30.glGetUniformLocation(worldProgram, "uModel")
         val pulseLoc = GLES30.glGetUniformLocation(worldProgram, "uPulse")
@@ -1236,6 +1242,7 @@ uniform vec3 uFogColor;
 uniform float uFogDensity;
 uniform vec3 uCamPos;
 uniform float uPulse;
+uniform float uScreenBounce;
 
 out vec4 outColor;
 
@@ -1246,14 +1253,28 @@ void main() {
 
     float ndl = max(dot(n, l), 0.0);
     float hemi = n.y * 0.5 + 0.5;
-    vec3 ambient = mix(uGroundBounce, uSkyAmbient, hemi) * 0.62;
+    vec3 ambient = mix(uGroundBounce, uSkyAmbient, hemi) * 0.64;
     vec3 diffuse = uSunColor * ndl * 0.78;
-    vec3 halfV = normalize(l + v);
-    float spec = pow(max(dot(n, halfV), 0.0), 22.0) * 0.16;
-    float rim = pow(1.0 - max(dot(n, v), 0.0), 3.0) * 0.18;
 
-    vec3 lit = vColor * (ambient + diffuse) + uSunColor * (spec + rim);
-    vec3 glow = vColor * vEmissive * (1.05 * uPulse);
+    float fresnel = pow(1.0 - max(dot(n, v), 0.0), 3.0);
+    float isCrystal = max(step(0.25, vEmissive), step(0.18, vColor.g - vColor.r * 0.75));
+    vec3 halfV = normalize(l + v);
+    float shininess = mix(22.0, 48.0, isCrystal);
+    float specStrength = mix(0.18, 0.42, isCrystal);
+    float spec = pow(max(dot(n, halfV), 0.0), shininess) * specStrength;
+    vec3 coolRim = vec3(0.42, 0.72, 0.96) * fresnel * mix(0.20, 0.38, isCrystal);
+    vec3 sunRim = uSunColor * fresnel * 0.14;
+
+    // Soft directional screen-bounce glow inside Obsidian Cinema hall (zero when Full-3D hides hall).
+    vec3 toScreen = vec3(0.0, 3.8, -10.0) - vWorldPos;
+    float sDist = length(toScreen);
+    vec3 sDir = toScreen / max(sDist, 0.1);
+    float sAtten = 1.0 / (1.0 + 0.012 * sDist * sDist);
+    float sNdl = max(dot(n, sDir), 0.18);
+    vec3 bounceCol = vec3(0.24, 0.84, 0.58) * (uScreenBounce * sAtten * sNdl);
+
+    vec3 lit = vColor * (ambient + diffuse + bounceCol) + uSunColor * spec + coolRim + sunRim;
+    vec3 glow = vColor * vEmissive * (1.08 * uPulse) + coolRim * (0.28 * vEmissive);
     vec3 shaded = mix(lit, glow, clamp(vEmissive, 0.0, 1.0));
 
     float dist = length(uCamPos - vWorldPos);
