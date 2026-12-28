@@ -87,11 +87,9 @@ void main() {
     }
 
     vec3 rgb = texture(uColorTex, sampleUv).rgb * clamp(uLumaScale, 0.0, 1.0) * feather;
-    float vig = 1.0;
-    if (uVignetteFov < 99.5) {
-        float radial = length(vUv - vec2(0.5)) * 2.0;
-        float vigLimit = clamp(uVignetteFov / 100.0, 0.55, 1.0);
-        vig = 1.0 - smoothstep(vigLimit - 0.08, vigLimit + 0.04, radial);
-    }
+    float radial = length(vUv - vec2(0.5)) * 2.0;
+    float vigLimit = clamp(uVignetteFov / 100.0, 0.55, 1.0);
+    float rawVig = 1.0 - smoothstep(vigLimit - 0.08, vigLimit + 0.04, radial);
+    float vig = mix(1.0, rawVig, smoothstep(100.0, 96.0, uVignetteFov));
     fragColor = vec4(rgb * vig, 1.0);
 }

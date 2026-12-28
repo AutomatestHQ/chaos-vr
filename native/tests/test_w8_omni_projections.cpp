@@ -78,5 +78,14 @@ int main() {
     CVR_CHECK(std::isfinite(limiter.filterLuma(1.01, std::nanf(""))));
     CVR_CHECK(limiter.filterLuma(0.0, 0.2f) == 0.2f && limiter.activeTransitionsInWindow() == 0);
 
+    // Real 120 Hz 6 Hz triangle ramp (0.090/frame) must NOT bypass last_dir_ == 0.
+    WcagFlashLimiter ramp_limiter;
+    for (int f = 0; f < 120; ++f) {
+        const int phase = f % 20;
+        const float tri = (phase < 10) ? (0.05f + 0.09f * phase) : (0.95f - 0.09f * (phase - 10));
+        ramp_limiter.filterLuma(f / 120.0, tri);
+    }
+    CVR_CHECK(ramp_limiter.activeTransitionsInWindow() <= 4);
+
     return cvr_test::summary("w8_omni_projections");
 }

@@ -75,7 +75,7 @@ inline Vec2f sampleEac3x2Mono(Vec3f ray, int face_px = 1024) {
             lx = rx / d;
             ly = -ry / d;
         } else {
-            // Back (+Z): row 1, col 1 (rotated 90 deg: (u=-x, v=-y) -> (lx=+y, ly=-x))
+            // Back (+Z): row 1, col 1 (rotated 90 deg: unfolded (u=+x, v=+y) -> (lx=+y, ly=-x))
             row = 1; col = 1;
             lx = ry / d;
             ly = -rx / d;
@@ -251,14 +251,24 @@ public:
         const float delta = clamped - anchor_luma_;
         const int dir = (delta > 0.0f) ? 1 : (delta < 0.0f ? -1 : 0);
         if (last_dir_ == 0) {
-            if (std::fabs(delta) >= kFlashDeltaThreshold && std::min(clamped, anchor_luma_) < kFlashDarkBaselineMax) {
-                last_dir_ = dir;
+            if (std::fabs(delta) >= kFlashDeltaThreshold) {
+                if (std::min(clamped, anchor_luma_) < kFlashDarkBaselineMax) {
+                    last_dir_ = dir;
+                }
+                anchor_luma_ = clamped;
+            } else if (std::min(clamped, anchor_luma_) >= kFlashDarkBaselineMax) {
+                anchor_luma_ = clamped;
             }
-            anchor_luma_ = clamped;
             last_luma_ = clamped;
             return clamped;
         }
         if (dir == last_dir_) {
+            if (transition_times_.size() >= 4) {
+                // While rate-limited, freeze anchor so alternating drops/clamps cannot creep.
+                last_luma_ = std::clamp(clamped, std::max(0.0f, anchor_luma_ - kSafeExcursionCap),
+                                        std::min(1.0f, anchor_luma_ + kSafeExcursionCap));
+                return last_luma_;
+            }
             anchor_luma_ = (dir > 0) ? std::max(anchor_luma_, clamped) : std::min(anchor_luma_, clamped);
             last_luma_ = clamped;
             return clamped;

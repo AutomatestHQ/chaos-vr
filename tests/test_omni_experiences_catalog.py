@@ -45,6 +45,7 @@ class OmniExperiencesCatalogTests(unittest.TestCase):
         self.assertEqual(classify_stream_projection({"youtube_eac": True, "stereo_mode": "TB"}), "VR360_EAC_OU")
         self.assertEqual(classify_stream_projection({"youtube_eac": "false", "stereo_mode": "OUTDOOR"}), "FLAT_2D")
         self.assertEqual(classify_stream_projection({"view_count": "N/A"}), "FLAT_2D")
+        self.assertEqual(classify_stream_projection({"view_count": float("inf"), "spherical_projection": "peace_360"}), "FLAT_2D")
 
     def test_detects_vr180_fisheye_and_mv_hevc(self) -> None:
         self.assertEqual(classify_stream_projection({"spherical_projection": "equidistant_fisheye"}), "VR180_FISHEYE_SBS")

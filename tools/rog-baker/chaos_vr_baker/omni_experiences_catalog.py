@@ -119,14 +119,14 @@ def classify_stream_projection(ffprobe_meta: dict[str, object]) -> str:
     codec_tag = str(ffprobe_meta.get("codec_tag_string") or "").strip().lower()
     try:
         view_count = int(ffprobe_meta.get("view_count") or 1)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
         view_count = 1
     stereo_hint = str(ffprobe_meta.get("stereo_mode") or "").strip().upper()
 
     if view_count >= 2 or ffprobe_meta.get("has_vexu_box") is True:
         return "MV_HEVC_SPATIAL"
     if (
-        "eac" in side_data
+        re.search(r"\beac\b", side_data) is not None
         or "equi-angular" in side_data
         or "equiangular" in side_data
         or codec_tag == "eac3_mesh"
@@ -152,14 +152,17 @@ def build_preconform_ffmpeg_argv(
     safe_in = _validate_media_path(input_path, "input_path")
     safe_out = _validate_media_path(output_path, "output_path")
     # Strict LGPL-2.1+ encoder choice: NVENC or VAAPI HEVC (no GPL encoders).
+    hw_prefix = [] if use_nvenc else ["-vaapi_device", "/dev/dri/renderD128"]
     vcodec = ["hevc_nvenc", "-preset", "p4", "-cq", "22"] if use_nvenc else ["hevc_vaapi", "-qp", "22"]
     audio_args = ["-an"] if strip_audio else ["-c:a", "aac", "-b:a", "192k"]
 
     if detected_projection == "MV_HEVC_SPATIAL":
+        fc = "[0:v:view:0][0:v:view:1]hstack=inputs=2[vout]" if use_nvenc else "[0:v:view:0][0:v:view:1]hstack=inputs=2,format=nv12,hwupload[vout]"
         return [
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "warning",
+            *hw_prefix,
             "-i", safe_in,
-            "-filter_complex", "[0:v:view:0][0:v:view:1]hstack=inputs=2[vout]",
+            "-filter_complex", fc,
             "-map", "[vout]",
             *([] if strip_audio else ["-map", "0:a?"]),
             "-c:v", *vcodec, "-tag:v", "hvc1",
@@ -173,8 +176,10 @@ def build_preconform_ffmpeg_argv(
         vf_chain.append("v360=eac:equirect:in_stereo=tb:out_stereo=tb:interp=lanczos")
     elif detected_projection == "VR180_FISHEYE_SBS":
         vf_chain.append("v360=dfisheye:equirect:ih_fov=180:iv_fov=180:h_fov=180:in_stereo=sbs:out_stereo=sbs:interp=lanczos")
+    if not use_nvenc:
+        vf_chain.extend(["format=nv12", "hwupload"])
 
-    argv = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "warning", "-i", safe_in]
+    argv = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "warning", *hw_prefix, "-i", safe_in]
     if vf_chain:
         argv += ["-vf", ",".join(vf_chain)]
     argv += ["-c:v", *vcodec, "-tag:v", "hvc1", *audio_args, "-movflags", "+faststart", safe_out]
