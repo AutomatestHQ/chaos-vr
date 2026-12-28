@@ -8,6 +8,12 @@ import android.net.Uri
 import android.view.Surface
 import org.automatest.chaosvr.gl.ImuSensorDriver
 import java.io.File
+import java.util.concurrent.Executor
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Pure-JVM thread-safe playback coordinator guarding surface attachment, pending-play queuing
@@ -107,6 +113,53 @@ class CinemaPlaybackCoordinator<S, R> {
         true
     }
 
+    /**
+     * Dispatches [task] onto [executor] off the calling thread, executing it only if [token] is
+     * still the active generation; otherwise runs [onSkipped].
+     */
+    fun dispatchIfCurrent(
+        executor: Executor,
+        token: Long,
+        task: () -> Unit,
+        onSkipped: () -> Unit = {},
+    ) {
+        executor.execute {
+            if (isCurrent(token)) {
+                task()
+            } else {
+                onSkipped()
+            }
+        }
+    }
+
+    /**
+     * Runs multi-channel surround extractor/decoder startup strictly off the calling thread.
+     * Invokes [onAttached] only if [startSurround] succeeds and [token] is still current;
+     * invokes [onStaleStop] if [startSurround] succeeded after [token] was superseded/invalidated.
+     */
+    fun dispatchSurroundAttach(
+        executor: Executor,
+        token: Long,
+        startSurround: () -> Boolean,
+        onAttached: () -> Unit,
+        onStaleStop: () -> Unit,
+    ) {
+        executor.execute {
+            if (!isCurrent(token)) return@execute
+            val started = try {
+                startSurround()
+            } catch (_: Throwable) {
+                false
+            }
+            if (!started) return@execute
+            if (isCurrent(token)) {
+                onAttached()
+            } else {
+                onStaleStop()
+            }
+        }
+    }
+
     companion object {
         fun clampSeekTarget(targetMs: Long, durationMs: Long): Long {
             val nonNegative = targetMs.coerceAtLeast(0L)
@@ -163,6 +216,11 @@ class CinemaMoviePlayer(
     private val surroundDecoder = SurroundAudioDecoder(context, imuDriver)
     private val coordinator = CinemaPlaybackCoordinator<Surface, PendingRequest>()
     private val playerLock = Any()
+    private val surroundStateLock = Any()
+    private var surroundOwnerGen: Long = 0L
+
+    private val streamExecutor = newDaemonPool("chaosvr-stream-open", maxThreads = 2)
+    private val surroundExecutor = newDaemonPool("chaosvr-surround-init", maxThreads = 1)
 
     private var mediaPlayer: MediaPlayer? = null
     private var activeVideoSource: MediaDataSource? = null
@@ -194,14 +252,12 @@ class CinemaMoviePlayer(
             when (val req = queued.request) {
                 is PendingRequest.Local -> openLocalWithGeneration(attached, queued.generation, req)
                 is PendingRequest.Stream -> {
-                    // Dispatch queued stream setup off the GL thread to avoid blocking rendering on HEAD I/O.
-                    Thread(
-                        { openStreamWithGeneration(attached, queued.generation, req) },
-                        "chaosvr-stream-open",
-                    ).apply {
-                        isDaemon = true
-                        start()
-                    }
+                    // Dispatch queued stream setup strictly off the GL/UI thread (never do HEAD/Range I/O on main/GL thread).
+                    coordinator.dispatchIfCurrent(
+                        executor = streamExecutor,
+                        token = queued.generation,
+                        task = { openStreamWithGeneration(attached, queued.generation, req) },
+                    )
                 }
             }
             return
@@ -296,7 +352,13 @@ class CinemaMoviePlayer(
             is CinemaPlaybackCoordinator.OpenDecision.Queued -> return true
             is CinemaPlaybackCoordinator.OpenDecision.Ready -> decision
         }
-        return openStreamWithGeneration(ready.surface, ready.generation, req)
+        // Always dispatch MediaDataSource setup off the calling thread to prevent NetworkOnMainThreadException.
+        coordinator.dispatchIfCurrent(
+            executor = streamExecutor,
+            token = ready.generation,
+            task = { openStreamWithGeneration(ready.surface, ready.generation, req) },
+        )
+        return true
     }
 
     private fun openStreamWithGeneration(
@@ -324,6 +386,12 @@ class CinemaMoviePlayer(
             val streamAudio = audioDs
             mp = MediaPlayer()
             mp.setDataSource(videoDs)
+            if (!coordinator.isCurrent(gen)) {
+                safeReleaseMediaPlayer(mp)
+                safeCloseDataSource(videoDs)
+                safeCloseDataSource(audioDs)
+                return false
+            }
             configurePlayer(mp, surface, gen, req.title, req.startPositionMs) { resumeMs ->
                 surroundDecoder.looping = coordinator.looping
                 surroundDecoder.startStream(streamAudio, initialSeekMs = resumeMs)
@@ -429,23 +497,14 @@ class CinemaMoviePlayer(
                 0L
             }
             val resumeMs = CinemaPlaybackCoordinator.resolveResumeStartMs(startPositionMs, durMs)
-            val hrtfStarted = try {
-                startSurround(resumeMs)
-            } catch (_: Throwable) {
-                false
-            }
             if (!coordinator.markPrepared(gen, title)) {
-                if (hrtfStarted) surroundDecoder.stop()
                 safeReleaseMediaPlayer(prepared)
                 return@setOnPreparedListener
             }
             try {
-                if (hrtfStarted) {
-                    prepared.setVolume(0f, 0f)
-                } else {
-                    // Fallback volume attenuation (~ -18 dB safe floor) when codec unavailable.
-                    prepared.setVolume(0.12f, 0.12f)
-                }
+                // Start immediately at safe fallback volume (~ -18 dB) on the main thread;
+                // never block OnPreparedListener with network MediaExtractor.setDataSource() I/O.
+                prepared.setVolume(0.12f, 0.12f)
                 prepared.isLooping = coordinator.looping
                 if (resumeMs > 0L) {
                     try {
@@ -455,12 +514,55 @@ class CinemaMoviePlayer(
                     }
                 }
                 prepared.start()
-                onStateChanged(true, title, surroundDecoder.channelCount())
+                onStateChanged(true, title, 0)
             } catch (_: Throwable) {
                 if (releaseIfCurrent(gen)) {
                     onStateChanged(false, null, 0)
                 }
+                return@setOnPreparedListener
             }
+
+            // Attach multi-channel HRTF surround asynchronously on background daemon thread.
+            coordinator.dispatchSurroundAttach(
+                executor = surroundExecutor,
+                token = gen,
+                startSurround = {
+                    synchronized(surroundStateLock) {
+                        if (!coordinator.isCurrent(gen)) return@dispatchSurroundAttach false
+                        surroundOwnerGen = gen
+                    }
+                    startSurround(resumeMs)
+                },
+                onAttached = {
+                    var attachedPlaying: Boolean? = null
+                    synchronized(playerLock) {
+                        if (coordinator.isCurrent(gen) && mediaPlayer === prepared) {
+                            try {
+                                val curPos = prepared.currentPosition.toLong().coerceAtLeast(0L)
+                                if (curPos > resumeMs + 300L) {
+                                    surroundDecoder.seekToMs(curPos)
+                                }
+                                val playingNow = prepared.isPlaying
+                                if (!playingNow) {
+                                    surroundDecoder.setPaused(true)
+                                }
+                                prepared.setVolume(0f, 0f)
+                                attachedPlaying = playingNow
+                            } catch (_: Throwable) {
+                            }
+                        }
+                    }
+                    val playingState = attachedPlaying
+                    if (playingState != null) {
+                        onStateChanged(playingState, title, surroundDecoder.channelCount())
+                    } else {
+                        stopSurroundIfOwner(gen)
+                    }
+                },
+                onStaleStop = {
+                    stopSurroundIfOwner(gen)
+                },
+            )
         }
     }
 
@@ -550,7 +652,24 @@ class CinemaMoviePlayer(
         return true
     }
 
+    private fun stopSurroundIfOwner(gen: Long) {
+        val shouldStop = synchronized(surroundStateLock) {
+            if (surroundOwnerGen == gen) {
+                surroundOwnerGen = 0L
+                true
+            } else {
+                false
+            }
+        }
+        if (shouldStop) {
+            surroundDecoder.stop()
+        }
+    }
+
     private fun releaseResourcesOnly() {
+        synchronized(surroundStateLock) {
+            surroundOwnerGen = 0L
+        }
         surroundDecoder.stop()
         val displaced = synchronized(playerLock) {
             val prev = DisplacedResources(mediaPlayer, activeVideoSource, activeAudioSource)
@@ -579,6 +698,25 @@ class CinemaMoviePlayer(
         try {
             ds.close()
         } catch (_: Throwable) {
+        }
+    }
+
+    companion object {
+        private fun newDaemonPool(prefix: String, maxThreads: Int): ThreadPoolExecutor {
+            val seq = AtomicInteger(1)
+            val factory = ThreadFactory { runnable ->
+                Thread(runnable, "$prefix-${seq.getAndIncrement()}").apply { isDaemon = true }
+            }
+            return ThreadPoolExecutor(
+                maxThreads,
+                maxThreads,
+                15L,
+                TimeUnit.SECONDS,
+                LinkedBlockingQueue(),
+                factory,
+            ).apply {
+                allowCoreThreadTimeOut(true)
+            }
         }
     }
 }
