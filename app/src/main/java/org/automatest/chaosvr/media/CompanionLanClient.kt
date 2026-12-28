@@ -18,6 +18,7 @@ import javax.crypto.spec.SecretKeySpec
 import javax.net.ssl.HostnameVerifier
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLException
 import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLPeerUnverifiedException
 import javax.net.ssl.TrustManagerFactory
@@ -28,10 +29,13 @@ data class CompanionPairingConfig(
     val spkiPinHex: String,
     val token: String,
     val tunnelUrl: String? = null,
+    val relayUrl: String? = null,
 ) {
     fun baseUrl(): String = "https://$host:$port"
 
     fun normalizedTunnelUrl(): String? = validateTunnelUrl(tunnelUrl)
+
+    fun normalizedRelayUrl(): String? = validateTunnelUrl(relayUrl)
 
     /**
      * Returns the user-facing endpoint label: prefers the saved Internet tunnel hostname
@@ -50,9 +54,10 @@ data class CompanionPairingConfig(
         val h = URLEncoder.encode(host, "UTF-8")
         val p = URLEncoder.encode(spkiPinHex.lowercase(), "UTF-8")
         val t = URLEncoder.encode(token, "UTF-8")
-        val base = "chaosvr://pair?host=$h&port=$port&pin=$p&token=$t"
-        val cleanTunnel = normalizedTunnelUrl() ?: return base
-        return "$base&tunnel=${URLEncoder.encode(cleanTunnel, "UTF-8")}"
+        val sb = StringBuilder("chaosvr://pair?host=$h&port=$port&pin=$p&token=$t")
+        normalizedTunnelUrl()?.let { sb.append("&tunnel=").append(URLEncoder.encode(it, "UTF-8")) }
+        normalizedRelayUrl()?.let { sb.append("&relay=").append(URLEncoder.encode(it, "UTF-8")) }
+        return sb.toString()
     }
 
     companion object {
@@ -60,13 +65,16 @@ data class CompanionPairingConfig(
             val cleaned = raw?.trim()?.trimEnd('/') ?: return null
             if (cleaned.isEmpty()) return null
             if (!cleaned.startsWith("https://", ignoreCase = true)) return null
+            if ('?' in cleaned || '#' in cleaned) return null
             return try {
                 val u = URL(cleaned)
                 if (!u.protocol.equals("https", ignoreCase = true)) return null
-                if (u.host.isNullOrBlank() || !u.userInfo.isNullOrEmpty()) return null
+                if (u.host.isNullOrBlank() || u.userInfo != null) return null
+                if (!u.path.isNullOrEmpty()) return null
                 if (!u.query.isNullOrEmpty() || !u.ref.isNullOrEmpty()) return null
+                if (u.port != -1 && u.port !in 1..65535) return null
                 val portSuffix = if (u.port > 0 && u.port != 443) ":${u.port}" else ""
-                "https://${u.host}$portSuffix"
+                "https://${u.host.lowercase()}$portSuffix"
             } catch (_: Throwable) {
                 null
             }
@@ -91,10 +99,13 @@ data class CompanionPairingConfig(
             val rawTunnel = params["tunnel"]?.trim()
             if (rawTunnel != null && rawTunnel.isNotEmpty() && validateTunnelUrl(rawTunnel) == null) return null
             val cleanTunnel = validateTunnelUrl(rawTunnel)
+            val rawRelay = params["relay"]?.trim()
+            if (rawRelay != null && rawRelay.isNotEmpty() && validateTunnelUrl(rawRelay) == null) return null
+            val cleanRelay = validateTunnelUrl(rawRelay)
             if (host.isEmpty() || port !in 1..65535) return null
             if (pin.length != 64 || !pin.all { it in '0'..'9' || it in 'a'..'f' }) return null
             if (token.length < 16) return null
-            return CompanionPairingConfig(host, port, pin, token, cleanTunnel)
+            return CompanionPairingConfig(host, port, pin, token, cleanTunnel, cleanRelay)
         }
     }
 }
@@ -353,6 +364,52 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
             recordLanFailure(clockMs())
             lastFailoverDiagnostic = "Internet->LAN $tunnelFailureTag ${redactedErrorTag(err)}"
             throw err
+        }
+    }
+
+    data class CatalogRecoveryResult(
+        val catalog: CompanionCatalog,
+        val updatedConfig: CompanionPairingConfig? = null,
+        val updatedClient: CompanionLanClient? = null,
+    )
+
+    internal fun shouldPollBeaconOnError(err: Throwable): Boolean =
+        err is IOException && err !is SSLException && !isTlsSecurityFailure(err)
+
+    fun fetchCatalogWithBeaconRecovery(
+        maxRetries: Int = 2,
+        beaconLookup: (CompanionPairingConfig) -> EncryptedRendezvousBeacon.BeaconPayload? = { cfg ->
+            EncryptedRendezvousBeacon.pollLatestBeacon(
+                token = cfg.token,
+                spkiPinHex = cfg.spkiPinHex,
+                currentTunnelUrl = cfg.normalizedTunnelUrl(),
+                relayUrl = cfg.normalizedRelayUrl() ?: EncryptedRendezvousBeacon.DEFAULT_RELAY_URL,
+            )
+        },
+        clientBuilder: (CompanionPairingConfig) -> CompanionLanClient = { cfg ->
+            CompanionLanClient(cfg)
+        },
+    ): CatalogRecoveryResult {
+        try {
+            return CatalogRecoveryResult(fetchCatalog(maxRetries = maxRetries))
+        } catch (err: Throwable) {
+            if (!shouldPollBeaconOnError(err)) throw err
+            val beacon = try {
+                beaconLookup(config)
+            } catch (_: Throwable) {
+                null
+            } ?: throw err
+            val currentTunnel = config.normalizedTunnelUrl()
+            val newTunnel = CompanionPairingConfig.validateTunnelUrl(beacon.url) ?: throw err
+            if (newTunnel == currentTunnel) throw err
+            val updatedCfg = config.copy(tunnelUrl = newTunnel)
+            val retryClient = clientBuilder(updatedCfg)
+            val retryCatalog = retryClient.fetchCatalog(maxRetries = 1)
+            return CatalogRecoveryResult(
+                catalog = retryCatalog,
+                updatedConfig = updatedCfg,
+                updatedClient = retryClient,
+            )
         }
     }
 
@@ -745,30 +802,36 @@ internal class MiniJson private constructor(private val s: String) {
         while (i < s.length && s[i] in " \t\r\n") i++
     }
 
-    private fun parseValue(): Any? {
+    private fun expectLiteral(lit: String) {
+        if (!s.startsWith(lit, i)) throw IllegalArgumentException("Invalid JSON literal")
+        i += lit.length
+    }
+
+    private fun parseValue(depth: Int = 0): Any? {
+        if (depth > MAX_DEPTH) throw IllegalArgumentException("JSON nesting depth exceeded")
         skipWs()
-        if (i >= s.length) return null
+        if (i >= s.length) throw IllegalArgumentException("Unexpected end of JSON")
         return when (s[i]) {
-            '{' -> parseObject()
-            '[' -> parseArray()
+            '{' -> parseObject(depth + 1)
+            '[' -> parseArray(depth + 1)
             '"' -> parseString()
             't' -> {
-                i += 4
+                expectLiteral("true")
                 true
             }
             'f' -> {
-                i += 5
+                expectLiteral("false")
                 false
             }
             'n' -> {
-                i += 4
+                expectLiteral("null")
                 null
             }
             else -> parseNumber()
         }
     }
 
-    private fun parseObject(): Map<String, Any?> {
+    private fun parseObject(depth: Int): Map<String, Any?> {
         val map = LinkedHashMap<String, Any?>()
         i++ // '{'
         skipWs()
@@ -778,22 +841,27 @@ internal class MiniJson private constructor(private val s: String) {
         }
         while (i < s.length) {
             skipWs()
+            if (i >= s.length || s[i] != '"') throw IllegalArgumentException("Expected JSON object key")
             val key = parseString()
             skipWs()
-            if (i < s.length && s[i] == ':') i++
-            map[key] = parseValue()
+            if (i >= s.length || s[i] != ':') throw IllegalArgumentException("Expected ':' in JSON object")
+            i++
+            map[key] = parseValue(depth)
             skipWs()
             if (i < s.length && s[i] == ',') {
                 i++
                 continue
             }
-            if (i < s.length && s[i] == '}') i++
-            break
+            if (i < s.length && s[i] == '}') {
+                i++
+                return map
+            }
+            throw IllegalArgumentException("Unterminated JSON object")
         }
-        return map
+        throw IllegalArgumentException("Unterminated JSON object")
     }
 
-    private fun parseArray(): List<Any?> {
+    private fun parseArray(depth: Int): List<Any?> {
         val list = ArrayList<Any?>()
         i++ // '['
         skipWs()
@@ -802,24 +870,31 @@ internal class MiniJson private constructor(private val s: String) {
             return list
         }
         while (i < s.length) {
-            list += parseValue()
+            list += parseValue(depth)
             skipWs()
             if (i < s.length && s[i] == ',') {
                 i++
                 continue
             }
-            if (i < s.length && s[i] == ']') i++
-            break
+            if (i < s.length && s[i] == ']') {
+                i++
+                return list
+            }
+            throw IllegalArgumentException("Unterminated JSON array")
         }
-        return list
+        throw IllegalArgumentException("Unterminated JSON array")
     }
 
     private fun parseString(): String {
         val sb = StringBuilder()
         i++ // '"'
+        var closed = false
         while (i < s.length) {
             val c = s[i++]
-            if (c == '"') break
+            if (c == '"') {
+                closed = true
+                break
+            }
             if (c == '\\' && i < s.length) {
                 when (val esc = s[i++]) {
                     '"', '\\', '/' -> sb.append(esc)
@@ -829,41 +904,67 @@ internal class MiniJson private constructor(private val s: String) {
                     'r' -> sb.append('\r')
                     't' -> sb.append('\t')
                     'u' -> {
-                        if (i + 4 <= s.length) {
-                            sb.append(s.substring(i, i + 4).toInt(16).toChar())
-                            i += 4
+                        if (i + 4 > s.length) throw IllegalArgumentException("Truncated unicode escape")
+                        val hex = s.substring(i, i + 4)
+                        if (!hex.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) {
+                            throw IllegalArgumentException("Invalid unicode escape")
                         }
+                        sb.append(hex.toInt(16).toChar())
+                        i += 4
                     }
-                    else -> sb.append(esc)
+                    else -> throw IllegalArgumentException("Invalid JSON escape")
                 }
             } else {
+                if (c.code < 0x20) throw IllegalArgumentException("Unescaped control character in JSON string")
                 sb.append(c)
             }
         }
+        if (!closed) throw IllegalArgumentException("Unterminated JSON string")
         return sb.toString()
     }
 
     private fun parseNumber(): Number {
         val start = i
         if (i < s.length && s[i] == '-') i++
-        while (i < s.length && s[i].isDigit()) i++
+        val digitsStart = i
+        if (i < s.length && s[i] == '0') {
+            i++
+            if (i < s.length && s[i].isDigit()) throw IllegalArgumentException("Leading zero in JSON number")
+        } else {
+            while (i < s.length && s[i].isDigit()) i++
+        }
+        if (i == digitsStart) throw IllegalArgumentException("Invalid JSON number")
         var isFloat = false
         if (i < s.length && s[i] == '.') {
             isFloat = true
             i++
+            val fracStart = i
             while (i < s.length && s[i].isDigit()) i++
+            if (i == fracStart) throw IllegalArgumentException("Invalid JSON fraction")
         }
         if (i < s.length && (s[i] == 'e' || s[i] == 'E')) {
             isFloat = true
             i++
             if (i < s.length && (s[i] == '+' || s[i] == '-')) i++
+            val expStart = i
             while (i < s.length && s[i].isDigit()) i++
+            if (i == expStart) throw IllegalArgumentException("Invalid JSON exponent")
         }
         val tok = s.substring(start, i)
         return if (isFloat) tok.toDouble() else tok.toLong()
     }
 
     companion object {
-        fun parse(raw: String): Any? = MiniJson(raw).parseValue()
+        private const val MAX_DEPTH = 32
+
+        fun parse(raw: String): Any? {
+            val parser = MiniJson(raw)
+            val value = parser.parseValue()
+            parser.skipWs()
+            if (parser.i != parser.s.length) {
+                throw IllegalArgumentException("Trailing characters after JSON value")
+            }
+            return value
+        }
     }
 }

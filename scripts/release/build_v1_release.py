@@ -13,6 +13,8 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+OWNER_COMPANION_ASSET_REL = Path("app/src/main/assets/owner-companion.uri")
+DEFAULT_COMPANION_TLS_DIR = Path.home() / ".config/chaos-vr/companion-tls"
 FIXED_ZIP_DATE = (2026, 1, 1, 0, 0, 0)
 SKIP_PARTS = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", "dist", "build"})
 
@@ -101,13 +103,17 @@ def write_and_verify_sha256sums(dist_dir: Path, artifact_names: list[str]) -> Pa
     return sums_path
 
 
-def verify_apk_contents(apk_path: Path) -> None:
+def verify_apk_contents(apk_path: Path, *, require_owner_companion: bool = False) -> None:
     with zipfile.ZipFile(apk_path, "r") as zf:
         names = set(zf.namelist())
     required = {"lib/arm64-v8a/libchaosvr.so", "assets/cas/cas_manifest.json"}
+    if require_owner_companion:
+        required.add("assets/owner-companion.uri")
     missing = sorted(required - names)
     if missing:
         raise RuntimeError(f"APK missing required entries: {missing}")
+    if not require_owner_companion and "assets/owner-companion.uri" in names:
+        raise RuntimeError("public APK must not contain assets/owner-companion.uri")
 
 
 def _build_tools_sort_key(dirname: str) -> tuple[tuple[int, ...], int, str, tuple[int, ...], str]:
@@ -173,14 +179,110 @@ def _parse_apksigner_sha256(output: str) -> str:
     raise RuntimeError("could not parse certificate SHA-256 digest from apksigner output")
 
 
+def stage_owner_companion_asset(
+    repo_root: Path,
+    tls_dir: Path,
+    *,
+    host: str | None = None,
+    port: int = 8765,
+) -> tuple[Path, list[Path]]:
+    """Write a temporary 0600 owner-companion.uri asset for local sealed APK builds."""
+    if isinstance(port, bool) or not (1 <= int(port) <= 65535):
+        raise ValueError(f"invalid --companion-port: {port}")
+    cdir = tls_dir.expanduser().resolve()
+    pin_path = cdir / "spki.sha256"
+    token_path = cdir / "token.hex"
+    if not pin_path.is_file() or not token_path.is_file():
+        raise FileNotFoundError(f"missing companion TLS pairing files in {cdir}")
+    pin_hex = pin_path.read_text(encoding="utf-8").strip().lower()
+    if len(pin_hex) != 64 or not all(ch in "0123456789abcdef" for ch in pin_hex):
+        raise ValueError("companion spki.sha256 must contain 64 lowercase hex characters")
+    token = token_path.read_text(encoding="utf-8").strip()
+    if len(token) < 16:
+        raise ValueError("companion token.hex must be at least 16 characters")
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools" / "rog-baker"))
+    from chaos_vr_baker.companion_server import (
+        build_pairing_uri,
+        detect_local_lan_ips,
+        read_tunnel_state,
+        validate_tunnel_url,
+    )
+
+    eff_host = (host or "").strip()
+    if not eff_host:
+        lan_ips = detect_local_lan_ips()
+        eff_host = lan_ips[0] if lan_ips else "127.0.0.1"
+    saved = read_tunnel_state(cdir)
+    raw_tunnel = str(saved.get("tunnel_url", "")).strip()
+    tunnel_url = ""
+    if raw_tunnel:
+        try:
+            tunnel_url = validate_tunnel_url(raw_tunnel)
+        except ValueError:
+            tunnel_url = ""
+
+    uri = build_pairing_uri(eff_host, int(port), pin_hex, token, tunnel_url=tunnel_url)
+    asset_path = repo_root / OWNER_COMPANION_ASSET_REL
+    created_dirs: list[Path] = []
+    cur = asset_path.parent
+    while not cur.exists() and cur != repo_root:
+        created_dirs.append(cur)
+        cur = cur.parent
+    asset_path.parent.mkdir(parents=True, exist_ok=True)
+    if os.path.lexists(asset_path):
+        if asset_path.is_dir() and not asset_path.is_symlink():
+            raise IsADirectoryError(f"unexpected directory at {asset_path}")
+        asset_path.unlink()
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd: int | None = None
+    fd_owned = False
+    try:
+        fd = os.open(str(asset_path), flags, 0o600)
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fd_owned = True
+            fh.write((uri + "\n").encode("utf-8"))
+            fh.flush()
+            os.fsync(fh.fileno())
+    except BaseException:
+        if fd is not None and not fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        asset_path.unlink(missing_ok=True)
+        for d in created_dirs:
+            try:
+                d.rmdir()
+            except OSError:
+                break
+        raise
+    return asset_path, created_dirs
+
+
+def _cleanup_owner_companion_asset(asset_path: Path | None, created_dirs: list[Path]) -> None:
+    if asset_path is not None:
+        asset_path.unlink(missing_ok=True)
+    for d in created_dirs:
+        try:
+            d.rmdir()
+        except OSError:
+            break
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Build & seal Chaos VR release APK + ROG Baker zip")
     parser.add_argument("--version", default=None, help="Override commit-derived CalVer 1.<YYYYMMDD>.<INDEX>")
     parser.add_argument("--dist-dir", type=Path, default=ROOT / "dist")
     parser.add_argument("--skip-gradle", action="store_true")
+    parser.add_argument("--seal-owner-companion", action="store_true", help="Bundle temporary 0600 owner-companion.uri into the release APK")
+    parser.add_argument("--companion-tls-dir", type=Path, default=DEFAULT_COMPANION_TLS_DIR, help="Directory containing spki.sha256 and token.hex")
+    parser.add_argument("--companion-host", default=None, help="LAN host/IP for sealed owner pairing URI")
+    parser.add_argument("--companion-port", type=int, default=8765, help="Companion TLS port for sealed owner pairing URI")
     args = parser.parse_args(argv)
 
-    sys.path.insert(0, str(ROOT / "tools" / "rog-baker"))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools" / "rog-baker"))
     from chaos_vr_baker.version_resolver import derive_from_git, version_to_android_code
     if args.version:
         version_str = args.version.lstrip("v")
@@ -190,6 +292,14 @@ def main(argv: list[str] | None = None) -> int:
         release_meta = derive_from_git(ROOT, major=1)
         version_str = str(release_meta["version"])
         version_code = int(release_meta["android_version_code"])
+
+    if args.seal_owner_companion and args.skip_gradle:
+        print("[RELEASE-FAIL] --seal-owner-companion cannot be combined with --skip-gradle", file=sys.stderr)
+        return 2
+    existing_asset = ROOT / OWNER_COMPANION_ASSET_REL
+    if not args.seal_owner_companion and os.path.lexists(existing_asset):
+        print(f"[RELEASE-FAIL] leftover owner pairing asset blocks public build: {existing_asset}", file=sys.stderr)
+        return 2
 
     secrets_dir = Path.home() / ".config/chaos-vr/.secrets"
     p12_path = Path(os.environ.get("SIGNING_P12_PATH", str(secrets_dir / "chaos-vr-release.p12")))
@@ -213,19 +323,31 @@ def main(argv: list[str] | None = None) -> int:
     aligned_apk = dist_dir / f".aligned-{apk_name}"
     signed_apk = dist_dir / apk_name
 
-    if not args.skip_gradle:
-        subprocess.run(
-            [
-                "./gradlew",
-                "--no-daemon",
-                "--max-workers=2",
-                f"-PchaosVrVersionName={version_str}",
-                f"-PchaosVrVersionCode={version_code}",
-                ":app:assembleRelease",
-            ],
-            cwd=ROOT,
-            check=True,
-        )
+    sealed_asset: Path | None = None
+    created_asset_dirs: list[Path] = []
+    try:
+        if args.seal_owner_companion:
+            sealed_asset, created_asset_dirs = stage_owner_companion_asset(
+                ROOT,
+                args.companion_tls_dir,
+                host=args.companion_host,
+                port=args.companion_port,
+            )
+        if not args.skip_gradle:
+            subprocess.run(
+                [
+                    "./gradlew",
+                    "--no-daemon",
+                    "--max-workers=2",
+                    f"-PchaosVrVersionName={version_str}",
+                    f"-PchaosVrVersionCode={version_code}",
+                    ":app:assembleRelease",
+                ],
+                cwd=ROOT,
+                check=True,
+            )
+    finally:
+        _cleanup_owner_companion_asset(sealed_asset, created_asset_dirs)
     if not unsigned_apk.is_file():
         print(f"[RELEASE-FAIL] missing unsigned APK: {unsigned_apk}", file=sys.stderr)
         return 2
@@ -262,7 +384,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[RELEASE-FAIL] cert SHA-256 mismatch: {actual_fp} != {expected_fp}", file=sys.stderr)
         return 3
 
-    verify_apk_contents(signed_apk)
+    verify_apk_contents(signed_apk, require_owner_companion=args.seal_owner_companion)
     subprocess.run(
         [sys.executable, str(ROOT / "scripts/ci/check_lgpl_ffmpeg_audit.py"), "--apk", str(signed_apk)],
         check=True,
