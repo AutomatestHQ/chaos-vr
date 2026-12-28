@@ -122,6 +122,18 @@ class CinemaPlaybackCoordinator<S, R> {
             }
             return clampSeekTarget(rawTarget, durationMs)
         }
+
+        fun resolveResumeStartMs(
+            savedPositionMs: Long,
+            durationMs: Long,
+            completionMarginMs: Long = CinemaPreferencesState.RESUME_COMPLETION_THRESHOLD_MS,
+        ): Long {
+            if (savedPositionMs <= 0L) return 0L
+            if (durationMs > 0L && (durationMs - savedPositionMs) <= completionMarginMs.coerceAtLeast(0L)) {
+                return 0L
+            }
+            return clampSeekTarget(savedPositionMs, durationMs)
+        }
     }
 }
 
@@ -135,8 +147,17 @@ class CinemaMoviePlayer(
     private val onStateChanged: (playing: Boolean, title: String?, channels: Int) -> Unit,
 ) {
     private sealed class PendingRequest {
-        data class Local(val file: File?, val uri: Uri?, val title: String) : PendingRequest()
-        data class Stream(val dataSourceFactory: () -> MediaDataSource, val title: String) : PendingRequest()
+        data class Local(
+            val file: File?,
+            val uri: Uri?,
+            val title: String,
+            val startPositionMs: Long = 0L,
+        ) : PendingRequest()
+        data class Stream(
+            val dataSourceFactory: () -> MediaDataSource,
+            val title: String,
+            val startPositionMs: Long = 0L,
+        ) : PendingRequest()
     }
 
     private val surroundDecoder = SurroundAudioDecoder(context, imuDriver)
@@ -152,6 +173,7 @@ class CinemaMoviePlayer(
     @Volatile var onCompletion: ((title: String?) -> Unit)? = null
     @Volatile var onVideoSizeChanged: ((width: Int, height: Int) -> Unit)? = null
     @Volatile var onBufferingChanged: ((buffering: Boolean) -> Unit)? = null
+    @Volatile var onResumeApplied: ((title: String, positionMs: Long) -> Unit)? = null
 
     var looping: Boolean
         get() = coordinator.looping
@@ -196,11 +218,16 @@ class CinemaMoviePlayer(
         surroundDecoder.roomPresetIndex = presetIndex.coerceIn(0, 2)
     }
 
-    fun openAndPlay(file: File? = null, uri: Uri? = null, title: String): Boolean {
+    fun openAndPlay(
+        file: File? = null,
+        uri: Uri? = null,
+        title: String,
+        startPositionMs: Long = 0L,
+    ): Boolean {
         val hasLocalFile = file != null && file.isFile
         if (!hasLocalFile && uri == null) return false
 
-        val req = PendingRequest.Local(file, uri, title)
+        val req = PendingRequest.Local(file, uri, title, startPositionMs.coerceAtLeast(0L))
         val decision = coordinator.beginOpenOrQueue(req)
         // Release prior resources AFTER advancing generation so stale listeners cannot restart playback.
         releaseResourcesOnly()
@@ -228,7 +255,7 @@ class CinemaMoviePlayer(
                 hasLocalFile -> mp.setDataSource(requireNotNull(req.file).absolutePath)
                 req.uri != null -> mp.setDataSource(context, req.uri)
             }
-            configurePlayer(mp, surface, gen, req.title) {
+            configurePlayer(mp, surface, gen, req.title, req.startPositionMs) {
                 surroundDecoder.looping = coordinator.looping
                 surroundDecoder.start(req.file, req.uri)
             }
@@ -256,8 +283,12 @@ class CinemaMoviePlayer(
      * Streams video and multi-channel surround audio directly over a pinned TLSv1.3 MediaDataSource,
      * sharing one SharedRangeChunkStore across video and audio extractors when available.
      */
-    fun openAndPlayStream(dataSourceFactory: () -> MediaDataSource, title: String): Boolean {
-        val req = PendingRequest.Stream(dataSourceFactory, title)
+    fun openAndPlayStream(
+        dataSourceFactory: () -> MediaDataSource,
+        title: String,
+        startPositionMs: Long = 0L,
+    ): Boolean {
+        val req = PendingRequest.Stream(dataSourceFactory, title, startPositionMs.coerceAtLeast(0L))
         val decision = coordinator.beginOpenOrQueue(req)
         // Release prior resources AFTER advancing generation so stale listeners cannot restart playback.
         releaseResourcesOnly()
@@ -293,7 +324,7 @@ class CinemaMoviePlayer(
             val streamAudio = audioDs
             mp = MediaPlayer()
             mp.setDataSource(videoDs)
-            configurePlayer(mp, surface, gen, req.title) {
+            configurePlayer(mp, surface, gen, req.title, req.startPositionMs) {
                 surroundDecoder.looping = coordinator.looping
                 surroundDecoder.startStream(streamAudio)
             }
@@ -352,6 +383,7 @@ class CinemaMoviePlayer(
         surface: Surface,
         gen: Long,
         title: String,
+        startPositionMs: Long,
         startSurround: () -> Boolean,
     ) {
         mp.setSurface(surface)
@@ -409,6 +441,22 @@ class CinemaMoviePlayer(
                     prepared.setVolume(0.12f, 0.12f)
                 }
                 prepared.isLooping = coordinator.looping
+                val durMs = try {
+                    prepared.duration.toLong().coerceAtLeast(0L)
+                } catch (_: Throwable) {
+                    0L
+                }
+                val resumeMs = CinemaPlaybackCoordinator.resolveResumeStartMs(startPositionMs, durMs)
+                if (resumeMs > 0L) {
+                    try {
+                        prepared.seekTo(resumeMs, MediaPlayer.SEEK_CLOSEST_SYNC)
+                        if (hrtfStarted) {
+                            surroundDecoder.seekToMs(resumeMs)
+                        }
+                        onResumeApplied?.invoke(title, resumeMs)
+                    } catch (_: Throwable) {
+                    }
+                }
                 prepared.start()
                 onStateChanged(true, title, surroundDecoder.channelCount())
             } catch (_: Throwable) {

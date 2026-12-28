@@ -1,4 +1,4 @@
-# Chaos VR ROG Companion Baker (`v1.0.2`)
+# Chaos VR ROG Companion Baker
 
 Offline workstation CLI converting 2D movies into **`3840x1080` Full-SBS `hevc_nvenc` `.mp4` videos** (with SGSR sharpening upscale, optional `minterpolate` 60 fps frame filling, preserved 5.1/7.1 surround audio, and signed `.cvr3d` sidecars using strictly Apache-2.0 **`depth-anything-v2-small`**) plus verified phone-storage transfer via ADB or private Google Drive.
 

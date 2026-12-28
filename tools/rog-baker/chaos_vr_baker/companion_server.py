@@ -22,7 +22,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from .cvr3d_format import DEFAULT_MODEL_ID
-from .pipeline import bake_video_gpu
 from .version_resolver import resolve_baker_version
 
 SUPPORTED_VIDEO_EXTS: frozenset[str] = frozenset({
@@ -741,24 +740,40 @@ class CompanionState:
             self._enhance_jobs[job_key] = job
 
         def _worker() -> None:
-            sbs_out = target.with_name(f"{target.stem}.sbs.mp4")
             try:
-                bake_video_gpu(
-                    input_path=target,
-                    sbs_out_path=sbs_out,
-                    parallax_deg=1.0,
-                    backend="auto",
-                    upscale="sgsr",
-                    interpolate_fps=60.0,
-                    device="auto",
-                    preserve_surround=True,
+                from .library_manager import ChaosVrLibraryManager, DEFAULT_KEY_FILE
+
+                key_file = (
+                    self.cert_dir.expanduser().resolve() / "baker-hmac.key"
+                    if self.cert_dir.expanduser().resolve() != DEFAULT_CERT_DIR.expanduser().resolve()
+                    else DEFAULT_KEY_FILE
                 )
-                with self._lock:
-                    self._enhance_jobs[job_key] = {
-                        "job": job_key,
-                        "status": "done",
-                        "output": sbs_out.name,
-                    }
+                mgr = ChaosVrLibraryManager(
+                    movies_dir=self.movies_dir,
+                    experiences_dir=self.experiences_dir,
+                    key_file=key_file,
+                )
+                if kind == "movies":
+                    result = mgr.preprocess_movie(target.name)
+                    sbs_path = Path(str(result["sbs_out"]))
+                    sidecar_path = Path(str(result["sidecar_out"]))
+                    with self._lock:
+                        self._enhance_jobs[job_key] = {
+                            "job": job_key,
+                            "status": "done",
+                            "output": sbs_path.name,
+                            "sidecar": sidecar_path.name,
+                            "meta": sbs_path.with_suffix(".meta.json").name,
+                        }
+                else:
+                    meta = mgr.enhance_existing_experience(target.name)
+                    with self._lock:
+                        self._enhance_jobs[job_key] = {
+                            "job": job_key,
+                            "status": "done",
+                            "output": str(meta.get("filename", target.name)),
+                            "meta": target.with_suffix(".meta.json").name,
+                        }
             except Exception as exc:
                 with self._lock:
                     self._enhance_jobs[job_key] = {
@@ -778,11 +793,10 @@ def _make_handler(state: CompanionState) -> type[BaseHTTPRequestHandler]:
         def log_message(self, format: str, *args: object) -> None:
             return
 
-        def _is_authorized(self, query: dict[str, list[str]]) -> bool:
+        def _is_authorized(self) -> bool:
+            # Header-only token authentication (CWE-598: never accept bearer tokens in URL queries).
             header_tok = self.headers.get("X-ChaosVR-Token", "").strip()
-            query_tok = (query.get("token") or [""])[0].strip()
-            candidate = header_tok or query_tok
-            return bool(candidate) and hmac.compare_digest(candidate, state.token)
+            return bool(header_tok) and hmac.compare_digest(header_tok, state.token)
 
         def _attach_server_proof(self, path_only: str) -> None:
             nonce = self.headers.get("X-ChaosVR-Nonce", "").strip()
@@ -878,8 +892,7 @@ def _make_handler(state: CompanionState) -> type[BaseHTTPRequestHandler]:
 
         def do_HEAD(self) -> None:
             parsed = urllib.parse.urlsplit(self.path)
-            query = urllib.parse.parse_qs(parsed.query)
-            if not self._is_authorized(query):
+            if not self._is_authorized():
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
                 return
             parts = [p for p in parsed.path.split("/") if p]
@@ -890,8 +903,7 @@ def _make_handler(state: CompanionState) -> type[BaseHTTPRequestHandler]:
 
         def do_GET(self) -> None:
             parsed = urllib.parse.urlsplit(self.path)
-            query = urllib.parse.parse_qs(parsed.query)
-            if not self._is_authorized(query):
+            if not self._is_authorized():
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
                 return
             if parsed.path == "/api/v1/health":
@@ -924,8 +936,7 @@ def _make_handler(state: CompanionState) -> type[BaseHTTPRequestHandler]:
 
         def do_POST(self) -> None:
             parsed = urllib.parse.urlsplit(self.path)
-            query = urllib.parse.parse_qs(parsed.query)
-            if not self._is_authorized(query):
+            if not self._is_authorized():
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
                 return
             parts = [p for p in parsed.path.split("/") if p]

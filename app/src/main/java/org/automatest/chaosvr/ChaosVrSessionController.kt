@@ -94,11 +94,17 @@ class ChaosVrSessionController {
         private set
     var preparedLocalMovies: Set<String> = emptySet()
         private set
+    var cinemaResumePositionsMs: Map<String, Long> = emptyMap()
+        private set
+    var cinemaActiveMediaKey: String? = null
+        private set
     var cinemaNowPlaying: String? = null
         private set
     var cinemaPlaying: Boolean = false
         private set
     var cinemaChannels: Int = 0
+        private set
+    var selectedBuildVoxelKind: VoxelKind? = null
         private set
 
     fun selectWorld(slug: String) {
@@ -270,11 +276,25 @@ class ChaosVrSessionController {
         companionCatalog = catalog
     }
 
-    fun currentVoxelKind(): VoxelKind = when (activeSlot) {
+    fun currentVoxelKind(): VoxelKind = selectedBuildVoxelKind ?: when (activeSlot) {
         BastionSlot.WALL -> VoxelKind.STONE
         BastionSlot.EMERALD_BEACON -> VoxelKind.EMERALD_BEACON
         BastionSlot.PICK -> VoxelKind.TIMBER
     }
+
+    fun selectBuildVoxelKind(kind: VoxelKind?) {
+        selectedBuildVoxelKind = kind?.takeIf { it != VoxelKind.AIR }
+    }
+
+    fun undoVoxelAction(): Boolean = voxelGrid.undo()
+
+    fun resetVoxelFort() {
+        voxelGrid.resetFort()
+    }
+
+    fun snapshotVoxelGrid(): String = voxelGrid.serialize()
+
+    fun restoreVoxelGrid(raw: String?): Boolean = voxelGrid.deserialize(raw)
 
     fun mineVoxel(hit: VoxelHit): Boolean {
         val ok = voxelGrid.mineBlock(hit.blockX, hit.blockY, hit.blockZ)
@@ -396,12 +416,32 @@ class ChaosVrSessionController {
         return preparedLocalMovies.contains(norm)
     }
 
+    fun setActiveCinemaMediaKey(mediaKey: String?) {
+        cinemaActiveMediaKey = CinemaPreferencesState.normalizeKey(mediaKey)
+    }
+
+    fun recordCinemaResumePosition(mediaKey: String?, positionMs: Long, durationMs: Long = 0L) {
+        cinemaResumePositionsMs = CinemaPreferencesState(resumePositionsMs = cinemaResumePositionsMs)
+            .withResumePosition(mediaKey, positionMs, durationMs)
+            .resumePositionsMs
+    }
+
+    fun clearCinemaResumePosition(mediaKey: String?) {
+        cinemaResumePositionsMs = CinemaPreferencesState(resumePositionsMs = cinemaResumePositionsMs)
+            .withoutResumePosition(mediaKey)
+            .resumePositionsMs
+    }
+
+    fun resumePositionFor(mediaKey: String?): Long =
+        CinemaPreferencesState(resumePositionsMs = cinemaResumePositionsMs).resumePositionFor(mediaKey)
+
     fun snapshotCinemaPreferences(): CinemaPreferencesState = CinemaPreferencesState(
         immersiveFullscreen = cinemaImmersiveFullscreen,
         sgsrEnabled = cinemaSgsrEnabled,
         interpEnabled = cinemaInterpEnabled,
         surroundPreset = cinemaSurroundPreset,
         preparedLocalFiles = preparedLocalMovies,
+        resumePositionsMs = cinemaResumePositionsMs,
     ).normalized()
 
     fun applyCinemaPreferences(prefs: CinemaPreferencesState) {
@@ -411,6 +451,7 @@ class ChaosVrSessionController {
         cinemaInterpEnabled = norm.interpEnabled
         cinemaSurroundPreset = norm.surroundPreset
         preparedLocalMovies = norm.preparedLocalFiles
+        cinemaResumePositionsMs = norm.resumePositionsMs
     }
 
     fun setCinemaStereoMode(mode: CinemaStereoMode) {

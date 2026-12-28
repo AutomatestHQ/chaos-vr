@@ -133,6 +133,104 @@ class LibraryManagerAndGuiTest(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             app._push_selected_movie()
 
+    def test_import_movie_uses_atomic_part_and_cleans_up_on_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            movies = root / "Movies"
+            exps = root / "Experiences"
+            src = root / "family_movie.mp4"
+            src.write_bytes(b"ATOMIC_MP4_BYTES")
+            mgr = ChaosVrLibraryManager(movies_dir=movies, experiences_dir=exps, archive_dir=root / "Archive")
+
+            observed_replace: list[tuple[str, str]] = []
+            real_replace = __import__("os").replace
+
+            def _spy_replace(src_p: str, dst_p: str) -> None:
+                observed_replace.append((src_p, dst_p))
+                self.assertTrue(Path(src_p).name.startswith("."))
+                self.assertTrue(Path(src_p).name.endswith(".import.part"))
+                self.assertTrue(Path(src_p).is_file())
+                real_replace(src_p, dst_p)
+
+            with mock.patch("chaos_vr_baker.library_manager.os.replace", side_effect=_spy_replace):
+                res = mgr.import_movie(src)
+            self.assertEqual(res["filename"], "family_movie.mp4")
+            self.assertEqual(len(observed_replace), 1)
+            self.assertEqual(list(movies.glob("*.import.part")), [])
+
+            # Error during replace must leave zero stray .import.part files and no partial target.
+            src2 = root / "broken.mp4"
+            src2.write_bytes(b"DATA")
+            with mock.patch("chaos_vr_baker.library_manager.os.replace", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    mgr.import_movie(src2)
+            self.assertFalse((movies / "broken.mp4").exists())
+            self.assertEqual(list(movies.glob("*.import.part")), [])
+
+    def test_verify_tunnel_health_and_structured_error_feedback(self) -> None:
+        import ssl
+        import threading
+        from chaos_vr_baker.companion_server import (
+            CompanionServer,
+            ensure_pinned_tls_cert,
+            write_tunnel_state,
+        )
+        from chaos_vr_baker.desktop_gui import format_action_error, verify_tunnel_health
+
+        # Structured error feedback classification + redaction
+        err_missing = format_action_error("push movie", FileNotFoundError("Preprocess movie first"))
+        self.assertEqual(err_missing["category"], "MISSING_FILE")
+        self.assertIn("[MISSING_FILE]", err_missing["display"])
+
+        err_pipe = format_action_error("preprocess clip", RuntimeError("ffmpeg nvenc token=secret1234567890 failed"))
+        self.assertEqual(err_pipe["category"], "PIPELINE_ERROR")
+        self.assertNotIn("secret1234567890", err_pipe["display"])
+        self.assertIn("<REDACTED>", err_pipe["display"])
+
+        err_val = format_action_error("import", ValueError("Unsupported video extension"))
+        self.assertEqual(err_val["category"], "INVALID_INPUT")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cert_dir = root / "tls"
+            movies_dir = root / "movies"
+            exp_dir = root / "experiences"
+            movies_dir.mkdir()
+            exp_dir.mkdir()
+
+            # 1. No tunnel configured -> OFF
+            res_off = verify_tunnel_health(cert_dir)
+            self.assertFalse(res_off["ok"])
+            self.assertEqual(res_off["state"], "OFF")
+
+            # 2. DNS failure -> DNS_ERROR
+            write_tunnel_state(cert_dir, "https://nonexistent.invalid", "named", ready=True)
+            with mock.patch("chaos_vr_baker.desktop_gui.socket.getaddrinfo", side_effect=OSError("NXDOMAIN")):
+                res_dns = verify_tunnel_health(cert_dir)
+            self.assertFalse(res_dns["ok"])
+            self.assertEqual(res_dns["state"], "DNS_ERROR")
+            self.assertFalse(res_dns["dns_ok"])
+
+            # 3. Live healthy HTTPS verification against pinned CompanionServer (with server proof)
+            cert_path, _, _ = ensure_pinned_tls_cert(cert_dir, san_ips=["127.0.0.1"])
+            (movies_dir / "demo.mp4").write_bytes(b"MP4")
+            server = CompanionServer(movies_dir, exp_dir, host="127.0.0.1", port=0, cert_dir=cert_dir)
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                write_tunnel_state(cert_dir, f"https://127.0.0.1:{server.port}", "quick", ready=True)
+                client_ctx = ssl.create_default_context(cafile=str(cert_path))
+                client_ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+                res_ok = verify_tunnel_health(cert_dir, ssl_context=client_ctx, timeout_s=5.0)
+                self.assertTrue(res_ok["ok"], f"Expected healthy tunnel, got {res_ok}")
+                self.assertEqual(res_ok["state"], "HEALTHY")
+                self.assertTrue(res_ok["dns_ok"])
+                self.assertTrue(res_ok["https_ok"])
+                self.assertNotIn(server.token, str(res_ok["detail"]))
+                self.assertIn("1 movies", str(res_ok["detail"]))
+            finally:
+                server.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

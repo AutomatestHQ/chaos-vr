@@ -125,6 +125,12 @@ object NativeBridge {
         return out
     }
 
+    fun resetHrtfSession() {
+        if (loaded) {
+            nativeResetHrtfSession()
+        }
+    }
+
     @JvmStatic
     private external fun nativeGetVersion(): String
 
@@ -148,4 +154,7 @@ object NativeBridge {
         qw: Float,
         roomPreset: Int,
     ): FloatArray
+
+    @JvmStatic
+    private external fun nativeResetHrtfSession()
 }

@@ -117,4 +117,87 @@ class CardooInputRouterTest {
         assertEquals(0f, CardooInputRouter.computeFeedbackCueAlpha(1400L), 1e-4f)
         assertEquals(0f, CardooInputRouter.computeFeedbackCueAlpha(2000L), 1e-4f)
     }
+
+    @Test
+    fun routesHandsFreeSeekAndPlayPauseCommandsAndPeripheralCueShapes() {
+        assertEquals(15_000L, CardooInputRouter.SEEK_STEP_MS)
+
+        // CINEMA & EXPERIENCE seek/play-pause keys
+        assertEquals(
+            CardooInputRouter.CardooCommand.SeekForward,
+            CardooInputRouter.routeKeyDown(ChaosPillar.CINEMA, CardooInputRouter.KEY_MEDIA_FAST_FORWARD),
+        )
+        assertEquals(
+            CardooInputRouter.CardooCommand.SeekForward,
+            CardooInputRouter.routeKeyDown(ChaosPillar.EXPERIENCE, CardooInputRouter.KEY_DPAD_RIGHT),
+        )
+        assertEquals(
+            CardooInputRouter.CardooCommand.SeekBackward,
+            CardooInputRouter.routeKeyDown(ChaosPillar.CINEMA, CardooInputRouter.KEY_MEDIA_REWIND),
+        )
+        assertEquals(
+            CardooInputRouter.CardooCommand.SeekBackward,
+            CardooInputRouter.routeKeyDown(ChaosPillar.EXPERIENCE, CardooInputRouter.KEY_DPAD_LEFT),
+        )
+        assertEquals(
+            CardooInputRouter.CardooCommand.TogglePlayPause,
+            CardooInputRouter.routeKeyDown(ChaosPillar.CINEMA, CardooInputRouter.KEY_MEDIA_PLAY),
+        )
+        assertEquals(
+            CardooInputRouter.CardooCommand.TogglePlayPause,
+            CardooInputRouter.routeKeyDown(ChaosPillar.CINEMA, CardooInputRouter.KEY_MEDIA_PAUSE),
+        )
+        assertEquals(
+            CardooInputRouter.CardooCommand.TogglePlayPause,
+            CardooInputRouter.routeKeyDown(ChaosPillar.EXPERIENCE, CardooInputRouter.KEY_SPACE),
+        )
+        // LOOK pillar ignores cinema seek/play keys
+        assertEquals(
+            CardooInputRouter.CardooCommand.None,
+            CardooInputRouter.routeKeyDown(ChaosPillar.LOOK, CardooInputRouter.KEY_MEDIA_FAST_FORWARD),
+        )
+        assertEquals(
+            CardooInputRouter.CardooCommand.None,
+            CardooInputRouter.routeKeyDown(ChaosPillar.LOOK, CardooInputRouter.KEY_MEDIA_REWIND),
+        )
+        assertEquals(
+            CardooInputRouter.CardooCommand.None,
+            CardooInputRouter.routeKeyDown(ChaosPillar.LOOK, CardooInputRouter.KEY_MEDIA_PLAY),
+        )
+
+        // Long-press hands-free seek & play/pause fallback for 3-button headsets
+        assertEquals(
+            CardooInputRouter.CardooCommand.SeekForward,
+            CardooInputRouter.routeKeyLongPress(ChaosPillar.CINEMA, CardooInputRouter.KEY_VOLUME_UP),
+        )
+        assertEquals(
+            CardooInputRouter.CardooCommand.SeekBackward,
+            CardooInputRouter.routeKeyLongPress(ChaosPillar.CINEMA, CardooInputRouter.KEY_VOLUME_DOWN),
+        )
+        assertEquals(
+            CardooInputRouter.CardooCommand.TogglePlayPause,
+            CardooInputRouter.routeKeyLongPress(ChaosPillar.EXPERIENCE, CardooInputRouter.KEY_MEDIA_PLAY_PAUSE),
+        )
+        assertEquals(
+            CardooInputRouter.CardooCommand.None,
+            CardooInputRouter.routeKeyLongPress(ChaosPillar.LOOK, CardooInputRouter.KEY_VOLUME_UP),
+        )
+        assertEquals(
+            CardooInputRouter.CardooCommand.None,
+            CardooInputRouter.routeKeyLongPress(ChaosPillar.CINEMA, 999),
+        )
+
+        // Peripheral cue shapes & labels cover all kinds
+        assertEquals(CardooInputRouter.CUE_SHAPE_RIGHT_ARC, CardooInputRouter.feedbackCueShape(CardooInputRouter.FeedbackCueKind.SEEK_FORWARD))
+        assertEquals(CardooInputRouter.CUE_SHAPE_LEFT_ARC, CardooInputRouter.feedbackCueShape(CardooInputRouter.FeedbackCueKind.SEEK_BACKWARD))
+        assertEquals(CardooInputRouter.CUE_SHAPE_DUAL_BARS, CardooInputRouter.feedbackCueShape(CardooInputRouter.FeedbackCueKind.PLAY_PAUSE))
+        assertEquals(CardooInputRouter.CUE_SHAPE_RING, CardooInputRouter.feedbackCueShape(CardooInputRouter.FeedbackCueKind.RESUME))
+        assertEquals("+15s", CardooInputRouter.feedbackCueLabel(CardooInputRouter.FeedbackCueKind.SEEK_FORWARD))
+        assertEquals("-15s", CardooInputRouter.feedbackCueLabel(CardooInputRouter.FeedbackCueKind.SEEK_BACKWARD))
+        assertEquals("PLAY / PAUSE", CardooInputRouter.feedbackCueLabel(CardooInputRouter.FeedbackCueKind.PLAY_PAUSE))
+        assertEquals("RESUMED", CardooInputRouter.feedbackCueLabel(CardooInputRouter.FeedbackCueKind.RESUME))
+        for (kind in CardooInputRouter.FeedbackCueKind.values()) {
+            assertTrue(CardooInputRouter.feedbackCueLabel(kind).isNotBlank())
+        }
+    }
 }

@@ -194,6 +194,7 @@ class SurroundAudioDecoder(
         val headQuat = FloatArray(4)
         var inputDone = false
         var trackPaused = false
+        NativeBridge.resetHrtfSession()
 
         try {
             while (running.get()) {
@@ -221,6 +222,7 @@ class SurroundAudioDecoder(
                     seekTargetUs = -1L
                     extractor.seekTo(reqSeek, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
                     codec.flush()
+                    NativeBridge.resetHrtfSession()
                     inputDone = false
                 }
                 if (!inputDone) {
@@ -280,6 +282,7 @@ class SurroundAudioDecoder(
                         if (looping) {
                             extractor.seekTo(0L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
                             codec.flush()
+                            NativeBridge.resetHrtfSession()
                             inputDone = false
                         } else {
                             running.set(false)

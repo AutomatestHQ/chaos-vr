@@ -20,6 +20,8 @@ public:
                                    double stream_volume_gain01 = 1.0);
 
     void processInPlace(std::vector<StereoFrame>& pcm);
+    void reset();
+    double currentGain() const { return smoothed_gain_; }
     double estimateSplDba(const std::vector<StereoFrame>& pcm) const;
     double maxAllowedRms() const;
 
@@ -29,6 +31,8 @@ private:
     double stream_volume_gain01_ = 1.0;
     // Reference full-scale 0 dBFS RMS assumed to drive 1 mW into 32 ohm at 100 dB/mW unless calibrated.
     double full_scale_spl_dba_ = 100.0;
+    // Persistent gain-reduction envelope across consecutive ~21ms audio blocks.
+    double smoothed_gain_ = 1.0;
 };
 
 }  // namespace chaosvr

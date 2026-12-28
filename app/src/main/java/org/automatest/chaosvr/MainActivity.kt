@@ -45,6 +45,7 @@ import org.automatest.chaosvr.ui.RestSanctuaryOverlay
 import org.automatest.chaosvr.ui.SafeRetroAudioEngine
 import org.automatest.chaosvr.ui.TouchShieldRingView
 import org.automatest.chaosvr.worlds.BastionSlot
+import org.automatest.chaosvr.worlds.VoxelSandboxGrid
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -83,6 +84,7 @@ class MainActivity : Activity() {
     private var vrButtonDownMs = 0L
     private var lastVrTapUpMs = 0L
     private var vrWalkTriggered = false
+    private var resumePersistTicks = 0
 
     private val pendingSingleTapRunnable = Runnable {
         if (session.isVrMode && !session.parentDrawerOpen) {
@@ -139,6 +141,19 @@ class MainActivity : Activity() {
                     hubOverlay.selectWorld(session.activeWorld)
                 }
             }
+            val activeKey = session.cinemaActiveMediaKey
+            if (activeKey != null && ::moviePlayer.isInitialized && moviePlayer.isPlaying()) {
+                val posMs = moviePlayer.positionMs()
+                val durMs = moviePlayer.durationMs()
+                val prevResume = session.resumePositionFor(activeKey)
+                session.recordCinemaResumePosition(activeKey, posMs, durMs)
+                resumePersistTicks++
+                val cleared = prevResume > 0L && session.resumePositionFor(activeKey) == 0L
+                if (cleared || resumePersistTicks >= 5) {
+                    resumePersistTicks = 0
+                    saveCinemaPreferences()
+                }
+            }
             syncOverlays()
             handler.postDelayed(this, 1000L)
         }
@@ -158,6 +173,14 @@ class MainActivity : Activity() {
         }.apply {
             onVideoSizeChanged = { width, height ->
                 renderer.requestVideoFboResize(width, height)
+            }
+            onCompletion = { _ ->
+                session.clearCinemaResumePosition(session.cinemaActiveMediaKey)
+                saveCinemaPreferences()
+                runOnUiThread { syncHubData() }
+            }
+            onResumeApplied = { _, _ ->
+                renderer.triggerFeedbackCue(CardooInputRouter.FeedbackCueKind.RESUME)
             }
         }
         renderer = ChaosVrGlRenderer(
@@ -267,6 +290,22 @@ class MainActivity : Activity() {
                 saveCinemaPreferences()
                 syncHubData()
             },
+            onSeekCinema = { deltaMs ->
+                if (moviePlayer.seekBy(deltaMs)) {
+                    persistCurrentMovieResume()
+                    renderer.triggerFeedbackCue(
+                        if (deltaMs >= 0L) CardooInputRouter.FeedbackCueKind.SEEK_FORWARD
+                        else CardooInputRouter.FeedbackCueKind.SEEK_BACKWARD,
+                    )
+                    syncHubData()
+                }
+            },
+            onTogglePlayPauseCinema = {
+                moviePlayer.togglePlayPause()
+                persistCurrentMovieResume()
+                renderer.triggerFeedbackCue(CardooInputRouter.FeedbackCueKind.PLAY_PAUSE)
+                syncHubData()
+            },
             onPlayVr = { enterVrModeForActivePillar() },
             onToggleExplore = { audioEngine.playWorldSwitch() },
             onRecenter = {
@@ -284,6 +323,7 @@ class MainActivity : Activity() {
         parentDrawer = ParentDrawerView(
             context = this,
             onExitVr = {
+                persistCurrentMovieResume()
                 if (moviePlayer.isPlaying()) moviePlayer.togglePlayPause()
                 session.closeDiegeticMenu()
                 renderer.diegeticMenuOpen = false
@@ -306,6 +346,7 @@ class MainActivity : Activity() {
                 syncParentDrawer()
             },
             onTriggerRest = {
+                persistCurrentMovieResume()
                 if (moviePlayer.isPlaying()) moviePlayer.togglePlayPause()
                 session.triggerRestBreak()
                 renderer.requestWorldSwitch(session.activeWorld)
@@ -345,9 +386,13 @@ class MainActivity : Activity() {
         handler.removeCallbacks(holdTickRunnable)
         handler.removeCallbacks(clearAbortFlashRunnable)
         handler.removeCallbacks(pendingSingleTapRunnable)
-        if (::moviePlayer.isInitialized && moviePlayer.isPlaying()) {
-            moviePlayer.togglePlayPause()
+        if (::moviePlayer.isInitialized) {
+            persistCurrentMovieResume()
+            if (moviePlayer.isPlaying()) {
+                moviePlayer.togglePlayPause()
+            }
         }
+        saveVoxelGrid()
         glView.onPause()
         imuDriver.stop()
         super.onPause()
@@ -367,11 +412,17 @@ class MainActivity : Activity() {
         if (requestCode == REQ_PICK_MOVIE && resultCode == RESULT_OK) {
             val uri: Uri = data?.data ?: return
             val name = resolveDisplayName(uri)
+            persistCurrentMovieResume()
             session.selectPillar(ChaosPillar.CINEMA)
             session.setCinemaStereoMode(CinemaLibraryManager.detectStereoMode(name))
+            session.setActiveCinemaMediaKey(name)
             syncCinemaParamsToRenderer()
             moviePlayer.setRoomPreset(session.cinemaSurroundPreset)
-            moviePlayer.openAndPlay(uri = uri, title = name)
+            moviePlayer.openAndPlay(
+                uri = uri,
+                title = name,
+                startPositionMs = session.resumePositionFor(name),
+            )
             syncHubData()
         }
     }
@@ -403,6 +454,7 @@ class MainActivity : Activity() {
             CardooInputRouter.CardooCommand.BuildOrWalkPulse -> {
                 val hit = renderer.gazedVoxelHit
                 if (hit != null && session.buildVoxel(hit)) {
+                    saveVoxelGrid()
                     audioEngine.playBlockPlace()
                 } else {
                     imuDriver.walkForwardPulse(0.75f)
@@ -445,6 +497,29 @@ class MainActivity : Activity() {
             CardooInputRouter.CardooCommand.Recenter -> {
                 imuDriver.recenter()
                 renderer.triggerFeedbackCue(CardooInputRouter.FeedbackCueKind.RECENTER)
+                audioEngine.playWorldSwitch()
+                true
+            }
+            CardooInputRouter.CardooCommand.SeekForward -> {
+                if (moviePlayer.seekBy(CardooInputRouter.SEEK_STEP_MS)) {
+                    persistCurrentMovieResume()
+                }
+                renderer.triggerFeedbackCue(CardooInputRouter.FeedbackCueKind.SEEK_FORWARD)
+                audioEngine.playWorldSwitch()
+                true
+            }
+            CardooInputRouter.CardooCommand.SeekBackward -> {
+                if (moviePlayer.seekBy(-CardooInputRouter.SEEK_STEP_MS)) {
+                    persistCurrentMovieResume()
+                }
+                renderer.triggerFeedbackCue(CardooInputRouter.FeedbackCueKind.SEEK_BACKWARD)
+                audioEngine.playWorldSwitch()
+                true
+            }
+            CardooInputRouter.CardooCommand.TogglePlayPause -> {
+                moviePlayer.togglePlayPause()
+                persistCurrentMovieResume()
+                renderer.triggerFeedbackCue(CardooInputRouter.FeedbackCueKind.PLAY_PAUSE)
                 audioEngine.playWorldSwitch()
                 true
             }
@@ -545,12 +620,23 @@ class MainActivity : Activity() {
         val action = session.onCardooSingleTap(renderer.gazedVoxelHit, spriteHit)
         renderer.diegeticMenuOpen = session.diegeticMenuOpen
         when {
-            action == "DISSOLVE_SPRITE" || action == "MINE_VOXEL" -> audioEngine.playSpritePop()
-            action == "BUILD_VOXEL" || action == "PLACE_WALL" -> audioEngine.playBlockPlace()
+            action == "DISSOLVE_SPRITE" || action == "MINE_VOXEL" -> {
+                if (action == "MINE_VOXEL") saveVoxelGrid()
+                audioEngine.playSpritePop()
+            }
+            action == "BUILD_VOXEL" || action == "PLACE_WALL" -> {
+                if (action == "BUILD_VOXEL") saveVoxelGrid()
+                audioEngine.playBlockPlace()
+            }
             action == "LIGHT_BEACON" -> audioEngine.playBeaconChime()
-            action == "TOGGLE_PLAY_PAUSE" -> moviePlayer.togglePlayPause()
+            action == "TOGGLE_PLAY_PAUSE" -> {
+                moviePlayer.togglePlayPause()
+                persistCurrentMovieResume()
+                renderer.triggerFeedbackCue(CardooInputRouter.FeedbackCueKind.PLAY_PAUSE)
+            }
             action == "NEXT_ITEM" -> cycleNextExperienceOrMovie()
             action == "EXIT_VR" -> {
+                persistCurrentMovieResume()
                 if (moviePlayer.isPlaying()) moviePlayer.togglePlayPause()
                 renderer.vrStereoMode = false
                 syncOverlays()
@@ -582,7 +668,10 @@ class MainActivity : Activity() {
     private fun dispatchCardooDoubleTap() {
         val action = session.onCardooDoubleTap(renderer.gazedVoxelHit)
         when {
-            action == "BUILD_VOXEL" -> audioEngine.playBlockPlace()
+            action == "BUILD_VOXEL" -> {
+                saveVoxelGrid()
+                audioEngine.playBlockPlace()
+            }
             action == "CINEMA_FULL_3D" -> {
                 syncCinemaParamsToRenderer()
                 renderer.triggerFeedbackCue(CardooInputRouter.FeedbackCueKind.CINEMA_FULL_3D)
@@ -659,12 +748,15 @@ class MainActivity : Activity() {
 
     private fun playCompanionStream(item: CompanionMediaItem) {
         val client = companionClient ?: return
+        persistCurrentMovieResume()
         session.setCinemaStereoMode(item.stereoMode)
+        session.setActiveCinemaMediaKey(item.filename)
         syncCinemaParamsToRenderer()
         moviePlayer.setRoomPreset(session.cinemaSurroundPreset)
         moviePlayer.openAndPlayStream(
             dataSourceFactory = { PinnedHttpsMediaDataSource(client, item.streamPath, item.sizeBytes) },
             title = item.title,
+            startPositionMs = session.resumePositionFor(item.filename),
         )
     }
 
@@ -758,9 +850,15 @@ class MainActivity : Activity() {
 
     private fun loadCinemaPreferences() {
         val prefs = getSharedPreferences(CinemaPreferencesState.PREFS_NAME, Context.MODE_PRIVATE)
-        val raw = prefs.getString(CinemaPreferencesState.PREF_KEY_CINEMA_STATE, null) ?: return
-        session.applyCinemaPreferences(CinemaPreferencesState.deserialize(raw))
-        moviePlayer.setRoomPreset(session.cinemaSurroundPreset)
+        val raw = prefs.getString(CinemaPreferencesState.PREF_KEY_CINEMA_STATE, null)
+        if (raw != null) {
+            session.applyCinemaPreferences(CinemaPreferencesState.deserialize(raw))
+            moviePlayer.setRoomPreset(session.cinemaSurroundPreset)
+        }
+        val rawVoxel = prefs.getString(VoxelSandboxGrid.PREF_KEY_VOXEL_GRID, null)
+        if (rawVoxel != null) {
+            session.restoreVoxelGrid(rawVoxel)
+        }
     }
 
     private fun saveCinemaPreferences() {
@@ -768,6 +866,24 @@ class MainActivity : Activity() {
         prefs.edit()
             .putString(CinemaPreferencesState.PREF_KEY_CINEMA_STATE, session.snapshotCinemaPreferences().serialize())
             .apply()
+    }
+
+    private fun saveVoxelGrid() {
+        val prefs = getSharedPreferences(CinemaPreferencesState.PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit()
+            .putString(VoxelSandboxGrid.PREF_KEY_VOXEL_GRID, session.snapshotVoxelGrid())
+            .apply()
+    }
+
+    private fun persistCurrentMovieResume() {
+        val key = session.cinemaActiveMediaKey ?: return
+        if (!::moviePlayer.isInitialized) return
+        val posMs = moviePlayer.positionMs()
+        val durMs = moviePlayer.durationMs()
+        if (posMs > 0L || (durMs > 0L && durMs - posMs <= CinemaPreferencesState.RESUME_COMPLETION_THRESHOLD_MS)) {
+            session.recordCinemaResumePosition(key, posMs, durMs)
+            saveCinemaPreferences()
+        }
     }
 
     private fun moviesDir(): File = getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: File(filesDir, "Movies")
@@ -874,6 +990,7 @@ class MainActivity : Activity() {
             surroundLabel = session.cinemaSurroundLabel(),
             downloadProgress = downloadProgress,
             preparedLocalMovies = session.preparedLocalMovies,
+            resumePositionsMs = session.cinemaResumePositionsMs,
         )
     }
 
@@ -892,10 +1009,16 @@ class MainActivity : Activity() {
     }
 
     private fun playLocalMovie(item: LocalMovieItem) {
+        persistCurrentMovieResume()
         session.setCinemaStereoMode(item.detectedStereoMode)
+        session.setActiveCinemaMediaKey(item.videoFile.name)
         syncCinemaParamsToRenderer()
         moviePlayer.setRoomPreset(session.cinemaSurroundPreset)
-        moviePlayer.openAndPlay(file = item.videoFile, title = item.title)
+        moviePlayer.openAndPlay(
+            file = item.videoFile,
+            title = item.title,
+            startPositionMs = session.resumePositionFor(item.videoFile.name),
+        )
     }
 
     private fun resolveDisplayName(uri: Uri): String = try {

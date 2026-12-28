@@ -8,13 +8,22 @@ package org.automatest.chaosvr.media
  */
 object CardooInputRouter {
     // Android KeyEvent integer codes (pure constants so JVM unit tests run without Robolectric).
+    const val KEY_DPAD_LEFT = 21
+    const val KEY_DPAD_RIGHT = 22
+    const val KEY_DPAD_CENTER = 23
     const val KEY_VOLUME_UP = 24
     const val KEY_VOLUME_DOWN = 25
+    const val KEY_SPACE = 62
     const val KEY_HEADSETHOOK = 79
     const val KEY_MEDIA_PLAY_PAUSE = 85
     const val KEY_MEDIA_NEXT = 87
     const val KEY_MEDIA_PREVIOUS = 88
-    const val KEY_DPAD_CENTER = 23
+    const val KEY_MEDIA_REWIND = 89
+    const val KEY_MEDIA_FAST_FORWARD = 90
+    const val KEY_MEDIA_PLAY = 126
+    const val KEY_MEDIA_PAUSE = 127
+
+    const val SEEK_STEP_MS = 15_000L
 
     const val DIEGETIC_SLOT_LOOK = 0
     const val DIEGETIC_SLOT_EXPERIENCE = 1
@@ -30,6 +39,11 @@ object CardooInputRouter {
     const val DEFAULT_CONTACT_BOUNCE_MS = 35L
     const val FEEDBACK_CUE_DURATION_MS = 1_400L
 
+    const val CUE_SHAPE_RING = 0
+    const val CUE_SHAPE_RIGHT_ARC = 1
+    const val CUE_SHAPE_LEFT_ARC = 2
+    const val CUE_SHAPE_DUAL_BARS = 3
+
     enum class FeedbackCueKind {
         MODE_SWITCH,
         CINEMA_FULL_3D,
@@ -37,6 +51,10 @@ object CardooInputRouter {
         STEREO_CYCLE,
         RECENTER,
         TOOL_CYCLE,
+        SEEK_FORWARD,
+        SEEK_BACKWARD,
+        PLAY_PAUSE,
+        RESUME,
     }
 
     sealed class CardooCommand {
@@ -49,6 +67,9 @@ object CardooInputRouter {
         object CycleHotbar : CardooCommand()
         object BuildOrWalkPulse : CardooCommand()
         object Recenter : CardooCommand()
+        object SeekForward : CardooCommand()
+        object SeekBackward : CardooCommand()
+        object TogglePlayPause : CardooCommand()
     }
 
     /**
@@ -144,7 +165,49 @@ object CardooInputRouter {
             ChaosPillar.CINEMA -> CardooCommand.CycleStereoMode
             ChaosPillar.EXPERIENCE -> CardooCommand.PrevItemOrSurround
         }
+        KEY_MEDIA_FAST_FORWARD, KEY_DPAD_RIGHT -> when (pillar) {
+            ChaosPillar.CINEMA, ChaosPillar.EXPERIENCE -> CardooCommand.SeekForward
+            ChaosPillar.LOOK -> CardooCommand.None
+        }
+        KEY_MEDIA_REWIND, KEY_DPAD_LEFT -> when (pillar) {
+            ChaosPillar.CINEMA, ChaosPillar.EXPERIENCE -> CardooCommand.SeekBackward
+            ChaosPillar.LOOK -> CardooCommand.None
+        }
+        KEY_MEDIA_PLAY, KEY_MEDIA_PAUSE, KEY_SPACE -> when (pillar) {
+            ChaosPillar.CINEMA, ChaosPillar.EXPERIENCE -> CardooCommand.TogglePlayPause
+            ChaosPillar.LOOK -> CardooCommand.None
+        }
         else -> CardooCommand.None
+    }
+
+    fun routeKeyLongPress(pillar: ChaosPillar, keyCode: Int): CardooCommand {
+        if (pillar == ChaosPillar.LOOK) return CardooCommand.None
+        return when (keyCode) {
+            KEY_VOLUME_UP, KEY_MEDIA_NEXT, KEY_MEDIA_FAST_FORWARD, KEY_DPAD_RIGHT -> CardooCommand.SeekForward
+            KEY_VOLUME_DOWN, KEY_MEDIA_PREVIOUS, KEY_MEDIA_REWIND, KEY_DPAD_LEFT -> CardooCommand.SeekBackward
+            KEY_MEDIA_PLAY_PAUSE, KEY_HEADSETHOOK, KEY_MEDIA_PLAY, KEY_MEDIA_PAUSE -> CardooCommand.TogglePlayPause
+            else -> CardooCommand.None
+        }
+    }
+
+    fun feedbackCueShape(kind: FeedbackCueKind): Int = when (kind) {
+        FeedbackCueKind.SEEK_FORWARD -> CUE_SHAPE_RIGHT_ARC
+        FeedbackCueKind.SEEK_BACKWARD -> CUE_SHAPE_LEFT_ARC
+        FeedbackCueKind.PLAY_PAUSE -> CUE_SHAPE_DUAL_BARS
+        else -> CUE_SHAPE_RING
+    }
+
+    fun feedbackCueLabel(kind: FeedbackCueKind): String = when (kind) {
+        FeedbackCueKind.MODE_SWITCH -> "MODE"
+        FeedbackCueKind.CINEMA_FULL_3D -> "FULL 3D"
+        FeedbackCueKind.CINEMA_HALL -> "HALL VIEW"
+        FeedbackCueKind.STEREO_CYCLE -> "3D FORMAT"
+        FeedbackCueKind.RECENTER -> "RECENTER"
+        FeedbackCueKind.TOOL_CYCLE -> "TOOL"
+        FeedbackCueKind.SEEK_FORWARD -> "+15s"
+        FeedbackCueKind.SEEK_BACKWARD -> "-15s"
+        FeedbackCueKind.PLAY_PAUSE -> "PLAY / PAUSE"
+        FeedbackCueKind.RESUME -> "RESUMED"
     }
 
     fun isMediumHoldDiegeticToggle(heldMs: Long): Boolean =

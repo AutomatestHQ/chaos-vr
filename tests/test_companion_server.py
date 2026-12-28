@@ -108,6 +108,29 @@ class CompanionServerTest(unittest.TestCase):
                     urllib.request.urlopen(f"{base}/api/v1/health", context=client_ctx, timeout=5)
                 self.assertEqual(ctx_401.exception.code, 401)
 
+                # 1b. Query-string token auth MUST be rejected (N7b / CWE-598: header-only auth)
+                with self.assertRaises(urllib.error.HTTPError) as ctx_q_get:
+                    urllib.request.urlopen(
+                        f"{base}/api/v1/health?token={server.token}",
+                        context=client_ctx,
+                        timeout=5,
+                    )
+                self.assertEqual(ctx_q_get.exception.code, 401)
+                head_q = urllib.request.Request(
+                    f"{base}/api/v1/media/movies/space_movie.hsbs.mp4?token={server.token}",
+                    method="HEAD",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_q_head:
+                    urllib.request.urlopen(head_q, context=client_ctx, timeout=5)
+                self.assertEqual(ctx_q_head.exception.code, 401)
+                post_q = urllib.request.Request(
+                    f"{base}/api/v1/enhance/movies/space_movie.hsbs.mp4?token={server.token}",
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_q_post:
+                    urllib.request.urlopen(post_q, context=client_ctx, timeout=5)
+                self.assertEqual(ctx_q_post.exception.code, 401)
+
                 headers = {"X-ChaosVR-Token": server.token}
                 # 2. Health endpoint + mutual server identity proof header
                 nonce = "a1b2c3d4e5f60708a1b2c3d4e5f60708"
@@ -274,6 +297,54 @@ class CompanionServerTest(unittest.TestCase):
                 inst.wfile.write.side_effect = err
                 self.assertFalse(inst._write_bytes(b"chunk"))
                 self.assertTrue(inst.close_connection)
+
+    def test_enqueue_enhance_emits_cvr3d_and_meta_json_via_preprocess_movie(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            movies_dir = root / "movies"
+            exp_dir = root / "experiences"
+            movies_dir.mkdir()
+            exp_dir.mkdir()
+            src = movies_dir / "space_trip.mp4"
+            src.write_bytes(b"RAWVIDEO")
+
+            state = CompanionState(movies_dir, exp_dir, "a" * 64, "b" * 32, cert_dir=root / "tls")
+
+            def _fake_bake(**kwargs):
+                sbs_out = Path(kwargs["sbs_out_path"])
+                sbs_out.write_bytes(b"FULLSBSMP4")
+                return b"DEPTHPAYLOAD"
+
+            spawned: list[threading.Thread] = []
+            real_thread = threading.Thread
+
+            def _track_thread(*args, **kwargs):
+                t = real_thread(*args, **kwargs)
+                spawned.append(t)
+                return t
+
+            fake_probe = {"width": 3840, "height": 1080, "fps": 60.0, "audio_channels": 6}
+            with mock.patch("chaos_vr_baker.companion_server.threading.Thread", side_effect=_track_thread), \
+                 mock.patch("chaos_vr_baker.library_manager.bake_video_gpu", side_effect=_fake_bake), \
+                 mock.patch("chaos_vr_baker.library_manager._probe_media", return_value=fake_probe):
+                receipt = state.enqueue_enhance("movies", src)
+                self.assertEqual(receipt["status"], "running")
+                self.assertEqual(len(spawned), 1)
+                spawned[0].join(timeout=5.0)
+                self.assertFalse(spawned[0].is_alive())
+
+            job = dict(state._enhance_jobs.get("movies/space_trip.mp4", {}))
+            self.assertEqual(job.get("status"), "done", f"Enhance job failed: {job}")
+            self.assertEqual(job.get("output"), "space_trip.sbs.mp4")
+            self.assertEqual(job.get("sidecar"), "space_trip.sbs.cvr3d")
+            self.assertEqual(job.get("meta"), "space_trip.sbs.meta.json")
+            self.assertTrue((movies_dir / "space_trip.sbs.mp4").is_file())
+            self.assertTrue((movies_dir / "space_trip.sbs.cvr3d").is_file())
+            self.assertTrue((movies_dir / "space_trip.sbs.meta.json").is_file())
+            meta = json.loads((movies_dir / "space_trip.sbs.meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["stereo_mode"], "FULL_SBS")
+            self.assertTrue(meta["enhanced"])
+            self.assertEqual(meta["audio_channels"], 6)
 
 
 if __name__ == "__main__":

@@ -110,6 +110,15 @@ class CinemaMoviePlayerStateTest {
         assertTrue(coord.looping)
         coord.looping = false
         assertFalse(coord.looping)
+
+        // Resume start position resolution: ignores <=0 and positions within 5s completion margin.
+        assertEquals(0L, CinemaPlaybackCoordinator.resolveResumeStartMs(0L, 120_000L))
+        assertEquals(0L, CinemaPlaybackCoordinator.resolveResumeStartMs(-100L, 120_000L))
+        assertEquals(45_000L, CinemaPlaybackCoordinator.resolveResumeStartMs(45_000L, 120_000L))
+        assertEquals(0L, CinemaPlaybackCoordinator.resolveResumeStartMs(115_000L, 120_000L))
+        assertEquals(0L, CinemaPlaybackCoordinator.resolveResumeStartMs(119_500L, 120_000L))
+        assertEquals(114_999L, CinemaPlaybackCoordinator.resolveResumeStartMs(114_999L, 120_000L))
+        assertEquals(45_000L, CinemaPlaybackCoordinator.resolveResumeStartMs(45_000L, 0L))
     }
 
     @Test

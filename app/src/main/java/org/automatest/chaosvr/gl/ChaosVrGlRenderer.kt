@@ -151,6 +151,7 @@ class ChaosVrGlRenderer(
     @Volatile private var walkVignetteStartNs = 0L
     @Volatile private var feedbackCueStartNs = 0L
     @Volatile private var feedbackCueRgb = floatArrayOf(0.29f, 0.87f, 0.20f)
+    @Volatile private var feedbackCueShape = CardooInputRouter.CUE_SHAPE_RING
     @Volatile var enableOpticalPrewarp: Boolean = true
 
     data class PlayerBlockSpec(val x: Float, val y: Float, val z: Float, val color: Rgb, val emissive: Float)
@@ -186,14 +187,19 @@ class ChaosVrGlRenderer(
         feedbackCueRgb = when (kind) {
             CardooInputRouter.FeedbackCueKind.MODE_SWITCH,
             CardooInputRouter.FeedbackCueKind.CINEMA_FULL_3D,
+            CardooInputRouter.FeedbackCueKind.SEEK_FORWARD,
+            CardooInputRouter.FeedbackCueKind.RESUME,
             -> floatArrayOf(0.29f, 0.87f, 0.20f)
             CardooInputRouter.FeedbackCueKind.CINEMA_HALL,
             CardooInputRouter.FeedbackCueKind.RECENTER,
+            CardooInputRouter.FeedbackCueKind.SEEK_BACKWARD,
             -> floatArrayOf(0.32f, 0.78f, 0.74f)
             CardooInputRouter.FeedbackCueKind.STEREO_CYCLE,
             CardooInputRouter.FeedbackCueKind.TOOL_CYCLE,
-            -> floatArrayOf(0.98f, 0.82f, 0.30f)
+            CardooInputRouter.FeedbackCueKind.PLAY_PAUSE,
+            -> floatArrayOf(0.80f, 0.84f, 0.88f)
         }
+        feedbackCueShape = CardooInputRouter.feedbackCueShape(kind)
         feedbackCueStartNs = System.nanoTime()
     }
 
@@ -1082,6 +1088,7 @@ class ChaosVrGlRenderer(
         GLES30.glUniform1i(GLES30.glGetUniformLocation(hudProgram, "uMode"), 2)
         GLES30.glUniform1f(GLES30.glGetUniformLocation(hudProgram, "uHot"), alpha)
         GLES30.glUniform3f(GLES30.glGetUniformLocation(hudProgram, "uCueColor"), c[0], c[1], c[2])
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(hudProgram, "uCueShape"), feedbackCueShape)
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, hudVbo)
         GLES30.glEnableVertexAttribArray(0)
         GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 8, 0)
@@ -1387,6 +1394,7 @@ in vec2 vUv;
 uniform int uMode;
 uniform float uHot;
 uniform vec3 uCueColor;
+uniform int uCueShape;
 out vec4 outColor;
 
 void main() {
@@ -1396,11 +1404,19 @@ void main() {
     }
     vec2 p = vUv * 2.0 - 1.0;
     if (uMode == 2) {
-        // Pure-GL peripheral confirmation pulse (outer lens ring 0.78..0.98, zero center clutter)
+        // Pure-GL peripheral confirmation pulse (outer lens ring 0.76..0.98, zero center clutter)
         float r = length(p);
         float band = smoothstep(0.76, 0.88, r) * (1.0 - smoothstep(0.95, 1.04, r));
         float glow = smoothstep(0.72, 0.96, r) * 0.35;
-        float alpha = clamp((band * 0.85 + glow) * uHot, 0.0, 0.88);
+        float shapeMask = 1.0;
+        if (uCueShape == 1) {
+            shapeMask = smoothstep(0.15, 0.45, p.x);
+        } else if (uCueShape == 2) {
+            shapeMask = smoothstep(0.15, 0.45, -p.x);
+        } else if (uCueShape == 3) {
+            shapeMask = smoothstep(0.55, 0.35, abs(p.x)) * smoothstep(0.68, 0.82, abs(p.y));
+        }
+        float alpha = clamp((band * 0.85 + glow) * shapeMask * uHot, 0.0, 0.88);
         outColor = vec4(uCueColor, alpha);
         return;
     }
