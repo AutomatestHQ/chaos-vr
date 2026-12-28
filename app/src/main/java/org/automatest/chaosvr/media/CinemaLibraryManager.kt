@@ -78,6 +78,22 @@ object CinemaLibraryManager {
 
     fun scanExperiencesDir(experiencesDir: File?): List<LocalMovieItem> = scanVideoDir(experiencesDir)
 
+    /**
+     * Deletes abandoned `*.part` partial download files left behind by interrupted transfers.
+     * Returns the number of `.part` files removed.
+     */
+    fun cleanupStalePartFiles(dir: File?): Int {
+        if (dir == null || !dir.isDirectory) return 0
+        val files = dir.listFiles() ?: return 0
+        var removed = 0
+        for (file in files) {
+            if (file.isFile && file.name.endsWith(".part", ignoreCase = true) && file.delete()) {
+                removed++
+            }
+        }
+        return removed
+    }
+
     private fun scanVideoDir(dir: File?): List<LocalMovieItem> {
         if (dir == null || !dir.isDirectory) return emptyList()
         val files = dir.listFiles() ?: return emptyList()

@@ -149,6 +149,9 @@ class KidHubOverlay(
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#FFFFFF"))
             gravity = Gravity.CENTER
+            maxLines = 2
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            maxWidth = (360f * density).toInt()
             visibility = GONE
             setPadding((12f * density).toInt(), (6f * density).toInt(), (12f * density).toInt(), (6f * density).toInt())
             background = roundCard(Color.argb(220, 15, 23, 42), "#4ADE32", 14f, 1.5f)
@@ -584,12 +587,28 @@ class KidHubOverlay(
         surroundBtn.text = "SURROUND: $surroundLabel"
     }
 
-    fun showHint(message: String) {
-        hintBanner.text = message
+    fun showHint(message: String, onRetry: (() -> Unit)? = null) {
+        if (onRetry != null) {
+            hintBanner.text = "$message  [TAP TO RETRY]"
+            // Caliber v2.0 / ADR-007 WCAG 2.2 SC 1.4.11: #C4162A alert framed with #FFFFFF (17.85:1 vs #0F172A).
+            hintBanner.background = roundCard(Color.parseColor("#C4162A"), "#FFFFFF", 14f, 2f)
+            hintBanner.isClickable = true
+            hintBanner.setOnClickListener {
+                hideHint()
+                onRetry()
+            }
+        } else {
+            hintBanner.text = message
+            hintBanner.background = roundCard(Color.argb(220, 15, 23, 42), "#4ADE32", 14f, 1.5f)
+            hintBanner.isClickable = false
+            hintBanner.setOnClickListener(null)
+        }
         hintBanner.visibility = VISIBLE
     }
 
     fun hideHint() {
+        hintBanner.isClickable = false
+        hintBanner.setOnClickListener(null)
         hintBanner.visibility = GONE
     }
 

@@ -274,4 +274,68 @@ class PinnedHttpsMediaDataSourceTest {
         assertEquals(0, store.activeHandles())
         assertEquals(-1L, videoView.getSize())
     }
+
+    @Test
+    fun pinnedDataSourceProbesHeadSizeAndFetchesHttpRangesOverClientWithRetry() {
+        val pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        val token = "abcdef0123456789abcdef0123456789"
+        val payload = ByteArray(4096) { i -> (i % 199).toByte() }
+        val headCalls = AtomicInteger(0)
+        val getCalls = AtomicInteger(0)
+
+        val cfg = CompanionPairingConfig("192.168.100.25", 8765, pin, token)
+        val client = CompanionLanClient(cfg).apply {
+            sleepFn = {}
+            connectionFactory = { url ->
+                object : FakeHttpsURLConnection(url, statusCode = 200, bodyBytes = payload) {
+                    override fun getResponseCode(): Int = when (requestMethod) {
+                        "HEAD" -> if (headCalls.incrementAndGet() == 1) 503 else 200
+                        else -> if (getCalls.incrementAndGet() == 1) 502 else 206
+                    }
+
+                    override fun getContentLengthLong(): Long = payload.size.toLong()
+
+                    override fun getInputStream() = run {
+                        val range = sentHeaders["Range"].orEmpty().removePrefix("bytes=")
+                        val parts = range.split("-")
+                        val start = parts.getOrNull(0)?.toIntOrNull() ?: 0
+                        val end = parts.getOrNull(1)?.toIntOrNull()?.coerceAtMost(payload.lastIndex) ?: payload.lastIndex
+                        payload.copyOfRange(start, end + 1).inputStream()
+                    }
+                }
+            }
+        }
+
+        val ds = PinnedHttpsMediaDataSource(
+            client = client,
+            streamPath = "/api/v1/media/movies/demo.mp4",
+            knownSizeBytes = -1L,
+            maxRetries = 2,
+            sleepFn = {},
+        )
+        assertEquals(4096L, ds.getSize())
+        assertEquals(2, headCalls.get())
+
+        val buf = ByteArray(32)
+        assertEquals(0, ds.readAt(0L, buf, 0, 0))
+        assertEquals(32, ds.readAt(128L, buf, 0, 32))
+        assertArrayEquals(payload.copyOfRange(128, 160), buf)
+        assertEquals(2, getCalls.get())
+        ds.close()
+
+        // Non-200/206 HEAD & Range responses cleanly return -1.
+        val notFoundClient = CompanionLanClient(cfg).apply {
+            connectionFactory = { url -> FakeHttpsURLConnection(url, statusCode = 404) }
+        }
+        val missingDs = PinnedHttpsMediaDataSource(
+            client = notFoundClient,
+            streamPath = "/api/v1/media/movies/missing.mp4",
+            knownSizeBytes = -1L,
+            maxRetries = 0,
+            sleepFn = {},
+        )
+        assertEquals(-1L, missingDs.getSize())
+        assertEquals(-1, missingDs.readAt(0L, buf, 0, 16))
+        missingDs.close()
+    }
 }
