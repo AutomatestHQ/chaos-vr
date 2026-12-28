@@ -235,6 +235,8 @@ class KidHubOverlay(
             textSize = 11.5f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#FFFFFF"))
+            setPadding((12f * density).toInt(), (6f * density).toInt(), (12f * density).toInt(), (6f * density).toInt())
+            background = roundCard(Color.argb(215, 15, 23, 42), "#4ADE32", 14f, 1.5f)
         }
         val expConnect = makePill("CONNECT COMPANION", "#162033", "#4ADE32", "#FFFFFF", "companion_connect_btn") {
             onConnectCompanion()
