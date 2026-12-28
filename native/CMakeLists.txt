@@ -29,6 +29,7 @@ add_library(chaosvr_core STATIC
     src/hrtf_session.cpp
     src/touch_shield.cpp
     src/acoustic_limiter.cpp
+    src/remote_play_pipeline.cpp
 )
 
 target_include_directories(chaosvr_core PUBLIC
@@ -85,4 +86,9 @@ if(CHAOSVR_BUILD_TESTS AND NOT ANDROID)
     target_link_libraries(test_w6_safety PRIVATE chaosvr_core)
     target_include_directories(test_w6_safety PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     add_test(NAME w6_safety COMMAND test_w6_safety)
+
+    add_executable(test_w7_remote_play tests/test_w7_remote_play.cpp)
+    target_link_libraries(test_w7_remote_play PRIVATE chaosvr_core)
+    target_include_directories(test_w7_remote_play PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    add_test(NAME w7_remote_play COMMAND test_w7_remote_play)
 endif()
