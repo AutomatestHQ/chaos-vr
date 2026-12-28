@@ -194,7 +194,7 @@ class MainActivity : Activity() {
                     if (isFinishing || isDestroyed || !::hubOverlay.isInitialized) return@runOnUiThread
                     if (playbackEpoch.get() != errorEpoch) return@runOnUiThread
                     handlePlaybackFailure(
-                        title = session.cinemaNowPlaying ?: lastPlaybackTitle,
+                        title = lastPlaybackTitle ?: session.cinemaNowPlaying,
                         reasonTag = ChaosVrSessionController.mediaErrorTag(what, extra),
                     )
                 }
@@ -901,6 +901,9 @@ class MainActivity : Activity() {
 
     private fun handlePlaybackFailure(title: String?, reasonTag: String) {
         val displayTitle = title ?: lastPlaybackTitle ?: session.cinemaNowPlaying
+        if (::moviePlayer.isInitialized) {
+            moviePlayer.release()
+        }
         session.recoverFromPlaybackError()
         renderer.cinemaPlayingVideo = false
         renderer.diegeticMenuOpen = false

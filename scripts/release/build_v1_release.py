@@ -110,40 +110,56 @@ def verify_apk_contents(apk_path: Path) -> None:
         raise RuntimeError(f"APK missing required entries: {missing}")
 
 
-def _build_tools_sort_key(dirname: str) -> tuple[tuple[int, ...], int, tuple[int, ...], str]:
+def _build_tools_sort_key(dirname: str) -> tuple[tuple[int, ...], int, str, tuple[int, ...], str]:
     base, sep, suffix = dirname.partition("-")
     raw_parts = base.split(".")
     if not base or not all(p.isdigit() for p in raw_parts):
-        return ((), 0, (), dirname)
+        return ((), 0, "", (), dirname)
     parts = tuple(int(p) for p in raw_parts)
     is_stable = 1 if not sep else 0
-    suffix_nums = tuple(int(tok) for tok in suffix.replace(".", "-").split("-") if tok.isdigit())
-    if not suffix_nums and suffix:
-        digits = "".join(ch if ch.isdigit() else " " for ch in suffix).split()
-        suffix_nums = tuple(int(d) for d in digits)
-    return (parts, is_stable, suffix_nums, dirname)
+    label = "".join(ch for ch in suffix.lower() if ch.isalpha())
+    digits = "".join(ch if ch.isdigit() else " " for ch in suffix).split()
+    suffix_nums = tuple(int(d) for d in digits)
+    return (parts, is_stable, label, suffix_nums, dirname)
 
 
 def _is_executable_tool(path: Path) -> bool:
     return path.is_file() and os.access(path, os.X_OK)
 
 
+def _sdk_root_candidates() -> list[Path]:
+    env_roots = [
+        raw.strip()
+        for raw in (os.environ.get("ANDROID_HOME"), os.environ.get("ANDROID_SDK_ROOT"))
+        if raw and raw.strip()
+    ]
+    raw_roots = env_roots if env_roots else [str(Path.home() / "Android/Sdk")]
+    roots: list[Path] = []
+    seen: set[Path] = set()
+    for raw in raw_roots:
+        p = Path(raw)
+        if p not in seen:
+            seen.add(p)
+            roots.append(p)
+    return roots
+
+
 def _find_build_tool(name: str) -> Path:
-    sdk_root = Path(os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or Path.home() / "Android/Sdk")
-    preferred = sdk_root / "build-tools" / "35.0.0" / name
-    if _is_executable_tool(preferred):
-        return preferred
-    build_tools_root = sdk_root / "build-tools"
-    if build_tools_root.is_dir():
-        candidates = sorted(
-            (d for d in build_tools_root.iterdir() if d.is_dir()),
-            key=lambda d: _build_tools_sort_key(d.name),
-            reverse=True,
-        )
-        for ver_dir in candidates:
-            tool = ver_dir / name
-            if _is_executable_tool(tool):
-                return tool
+    for sdk_root in _sdk_root_candidates():
+        preferred = sdk_root / "build-tools" / "35.0.0" / name
+        if _is_executable_tool(preferred):
+            return preferred
+        build_tools_root = sdk_root / "build-tools"
+        if build_tools_root.is_dir():
+            candidates = sorted(
+                (d for d in build_tools_root.iterdir() if d.is_dir()),
+                key=lambda d: _build_tools_sort_key(d.name),
+                reverse=True,
+            )
+            for ver_dir in candidates:
+                tool = ver_dir / name
+                if _is_executable_tool(tool):
+                    return tool
     found = shutil.which(name)
     if found:
         return Path(found)

@@ -471,7 +471,8 @@ class CompanionLanClientTest {
             assertFalse(File(dir, "mismatch.mp4").exists())
             assertTrue(dir.listFiles().orEmpty().none { it.name.endsWith(".part") })
 
-            // 7. Malformed non-empty SHA-256 metadata fails closed with SecurityException, and .part filename is rejected.
+            // 7. Malformed non-empty SHA-256 metadata (short or non-hex) fails closed with SecurityException,
+            //    oversized stream aborts early, and .part filename is rejected.
             var caughtBadMeta = false
             try {
                 client.downloadFile(itemWithSha.copy(filename = "badmeta.mp4", sha256 = "short"), dir) {}
@@ -479,6 +480,33 @@ class CompanionLanClientTest {
                 caughtBadMeta = true
             }
             assertTrue(caughtBadMeta)
+
+            var caughtNonHexSha = false
+            try {
+                client.downloadFile(itemWithSha.copy(filename = "nonhex.mp4", sha256 = "z".repeat(64)), dir) {}
+            } catch (_: SecurityException) {
+                caughtNonHexSha = true
+            }
+            assertTrue(caughtNonHexSha)
+
+            val oversizedPayload = ByteArray(8192) { 7 }
+            nextConn = { url ->
+                FakeHttpsURLConnection(
+                    url,
+                    statusCode = 200,
+                    bodyBytes = oversizedPayload,
+                    declaredContentLength = -1L,
+                )
+            }
+            var caughtOversized = false
+            try {
+                client.downloadFile(itemWithSha.copy(filename = "oversized.mp4", sha256 = "", sizeBytes = 4096L), dir) {}
+            } catch (_: IOException) {
+                caughtOversized = true
+            }
+            assertTrue(caughtOversized)
+            assertFalse(File(dir, "oversized.mp4").exists())
+            assertTrue(dir.listFiles().orEmpty().none { it.name.endsWith(".part") })
 
             var caughtPartName = false
             try {
@@ -501,6 +529,75 @@ class CompanionLanClientTest {
         } finally {
             dir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun tunnelTlsHandshakeFailureAnd5xxDoNotPoisonPreferTunnelOrRetry() {
+        val clock = AtomicLong(1_000L)
+        val lanCalls = AtomicInteger(0)
+        var lanError: Throwable? = IOException("lan down")
+        var tunnelStatus = 503
+        var tunnelError: Throwable? = null
+        var tunnelProof: Pair<String, String>? = null
+
+        val client = CompanionLanClient(dualConfig()).apply {
+            clockMs = { clock.get() }
+            connectionFactory = { url ->
+                if (url.host == "192.168.100.25") {
+                    lanCalls.incrementAndGet()
+                    FakeHttpsURLConnection(url, statusCode = 200, connectError = lanError)
+                } else {
+                    FakeHttpsURLConnection(
+                        url,
+                        statusCode = tunnelStatus,
+                        connectError = tunnelError,
+                        autoProof = tunnelProof,
+                    )
+                }
+            }
+        }
+
+        // 1. LAN down + Tunnel 503 returns 503 conn WITHOUT pinning preferTunnel = true.
+        val (c503, usedTunnel) = client.openAuthenticatedConnection("/api/v1/catalog")
+        assertTrue(usedTunnel)
+        assertFalse(client.isUsingTunnel())
+        assertEquals("LAN->Internet [IOException] [Http503]", client.lastFailoverDiagnostic)
+        c503.disconnect()
+
+        // 2. Establish healthy Tunnel, then verify SSLHandshakeException fails closed without LAN fallback.
+        tunnelStatus = 200
+        tunnelProof = token to pin
+        val (cOk, _) = client.openAuthenticatedConnection("/api/v1/catalog")
+        assertTrue(client.isUsingTunnel())
+        cOk.disconnect()
+        val lanBefore = lanCalls.get()
+
+        lanError = null
+        tunnelProof = null
+        tunnelError = javax.net.ssl.SSLHandshakeException("cert mismatch")
+        clock.set(2_000L)
+        var caughtSsl = false
+        try {
+            client.openAuthenticatedConnection("/api/v1/catalog")
+        } catch (_: javax.net.ssl.SSLHandshakeException) {
+            caughtSsl = true
+        }
+        assertTrue(caughtSsl)
+        assertEquals(lanBefore, lanCalls.get())
+
+        // 3. withTransientRetry must fail closed immediately on SSLHandshakeException (0 retries).
+        var retryCalls = 0
+        var retryCaught = false
+        try {
+            CompanionLanClient.withTransientRetry(maxRetries = 2, sleepFn = { throw AssertionError("must not sleep") }) {
+                retryCalls++
+                throw javax.net.ssl.SSLHandshakeException("pin mismatch")
+            }
+        } catch (_: javax.net.ssl.SSLHandshakeException) {
+            retryCaught = true
+        }
+        assertTrue(retryCaught)
+        assertEquals(1, retryCalls)
     }
 
     @Test

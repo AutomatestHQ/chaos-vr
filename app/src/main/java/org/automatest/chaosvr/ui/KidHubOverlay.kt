@@ -149,6 +149,9 @@ class KidHubOverlay(
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#FFFFFF"))
             gravity = Gravity.CENTER
+            maxLines = 2
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            maxWidth = (360f * density).toInt()
             visibility = GONE
             setPadding((12f * density).toInt(), (6f * density).toInt(), (12f * density).toInt(), (6f * density).toInt())
             background = roundCard(Color.argb(220, 15, 23, 42), "#4ADE32", 14f, 1.5f)

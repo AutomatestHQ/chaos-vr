@@ -18,6 +18,8 @@ import javax.crypto.spec.SecretKeySpec
 import javax.net.ssl.HostnameVerifier
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLHandshakeException
+import javax.net.ssl.SSLPeerUnverifiedException
 import javax.net.ssl.TrustManagerFactory
 
 data class CompanionPairingConfig(
@@ -277,17 +279,25 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
                 lanConn.disconnect()
                 throw sec
             } catch (err: Throwable) {
+                // LAN transport or foreign-WiFi SPKI mismatch falls over to Tunnel, which still
+                // fails closed on TLS cert + constant-time X-ChaosVR-Server-Proof HMAC verification.
                 lanConn.disconnect()
                 lanFailureTag = redactedErrorTag(err)
             }
-            val (tConn, _) = try {
+            val (tConn, tCode) = try {
                 openTunnelVerifiedOrThrow(tunnelBase, path, pathOnly, method, rangeHeader)
-            } catch (sec: SecurityException) {
-                resetToLanPreferred()
-                throw sec
+            } catch (err: Throwable) {
+                if (isTlsSecurityFailure(err)) {
+                    resetToLanPreferred()
+                }
+                throw err
             }
-            recordLanFailure(clockMs())
-            lastFailoverDiagnostic = "LAN->Internet $lanFailureTag"
+            if (tCode !in 500..599) {
+                recordLanFailure(clockMs())
+                lastFailoverDiagnostic = "LAN->Internet $lanFailureTag"
+            } else {
+                lastFailoverDiagnostic = "LAN->Internet $lanFailureTag [Http$tCode]"
+            }
             return tConn to true
         }
 
@@ -299,10 +309,11 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
             }
             tunnelFailureTag = "[Http$code]"
             tConn.disconnect()
-        } catch (sec: SecurityException) {
-            // Fail closed on tunnel SPKI / HMAC proof violation without falling back silently.
-            throw sec
         } catch (err: Throwable) {
+            // Fail closed on tunnel TLS identity or SPKI/HMAC proof violations without falling back.
+            if (isTlsSecurityFailure(err)) {
+                throw err
+            }
             tunnelFailureTag = redactedErrorTag(err)
         }
 
@@ -376,7 +387,9 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
         ) {
             "Invalid download filename"
         }
-        if (item.sha256.isNotBlank() && item.sha256.length != 64) {
+        if (item.sha256.isNotBlank() &&
+            (item.sha256.length != 64 || !item.sha256.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' })
+        ) {
             throw SecurityException("Invalid SHA-256 metadata for $safeName")
         }
         val destFile = File(destDir, safeName)
@@ -415,9 +428,12 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
                     while (true) {
                         val n = input.read(buf)
                         if (n <= 0) break
+                        written += n
+                        if (total > 0L && written > total) {
+                            throw IOException("Oversized download for $safeName: exceeded $total bytes")
+                        }
                         out.write(buf, 0, n)
                         md.update(buf, 0, n)
-                        written += n
                         if (total > 0L) {
                             val pct = ((written * 100L) / total).toInt().coerceIn(0, 100)
                             if (pct != lastPct) {
@@ -515,9 +531,12 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
             }
         }
 
+        internal fun isTlsSecurityFailure(err: Throwable): Boolean =
+            err is SecurityException || err is SSLHandshakeException || err is SSLPeerUnverifiedException
+
         /**
          * Retries transient I/O / 5xx failures up to maxRetries with bounded backoff while
-         * failing closed immediately on SecurityException (SPKI / HMAC proof mismatch).
+         * failing closed immediately on SecurityException / TLS handshake or peer verification errors.
          */
         internal fun <T> withTransientRetry(
             maxRetries: Int = 2,
@@ -529,10 +548,8 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
             while (true) {
                 try {
                     return block(attempt)
-                } catch (sec: SecurityException) {
-                    throw sec
                 } catch (err: Throwable) {
-                    if (attempt >= safeRetries) throw err
+                    if (isTlsSecurityFailure(err) || attempt >= safeRetries) throw err
                     val delayMs = DEFAULT_RETRY_BACKOFF_MS.getOrElse(attempt) { DEFAULT_RETRY_BACKOFF_MS.last() }
                     sleepFn(delayMs)
                     attempt++

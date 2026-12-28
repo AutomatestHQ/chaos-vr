@@ -100,7 +100,7 @@ class ReleaseScriptTest(unittest.TestCase):
                     (d / "zipalign").unlink()
                 self.assertEqual(rel._find_build_tool("zipalign"), Path("/usr/bin/zipalign"))
 
-            with mock.patch.dict(os.environ, {"ANDROID_HOME": str(sdk)}, clear=False), \
+            with mock.patch.dict(os.environ, {"ANDROID_HOME": str(sdk), "ANDROID_SDK_ROOT": ""}, clear=False), \
                  mock.patch.object(rel.shutil, "which", return_value=None):
                 with self.assertRaises(FileNotFoundError):
                     rel._find_build_tool("zipalign")
