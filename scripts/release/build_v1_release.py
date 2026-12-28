@@ -110,17 +110,28 @@ def verify_apk_contents(apk_path: Path) -> None:
         raise RuntimeError(f"APK missing required entries: {missing}")
 
 
-def _build_tools_sort_key(dirname: str) -> tuple[tuple[int, ...], int, str]:
-    base, sep, _ = dirname.partition("-")
-    parts = tuple(int(p) for p in base.split(".") if p.isdigit())
+def _build_tools_sort_key(dirname: str) -> tuple[tuple[int, ...], int, tuple[int, ...], str]:
+    base, sep, suffix = dirname.partition("-")
+    raw_parts = base.split(".")
+    if not base or not all(p.isdigit() for p in raw_parts):
+        return ((), 0, (), dirname)
+    parts = tuple(int(p) for p in raw_parts)
     is_stable = 1 if not sep else 0
-    return (parts, is_stable, dirname)
+    suffix_nums = tuple(int(tok) for tok in suffix.replace(".", "-").split("-") if tok.isdigit())
+    if not suffix_nums and suffix:
+        digits = "".join(ch if ch.isdigit() else " " for ch in suffix).split()
+        suffix_nums = tuple(int(d) for d in digits)
+    return (parts, is_stable, suffix_nums, dirname)
+
+
+def _is_executable_tool(path: Path) -> bool:
+    return path.is_file() and os.access(path, os.X_OK)
 
 
 def _find_build_tool(name: str) -> Path:
     sdk_root = Path(os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or Path.home() / "Android/Sdk")
     preferred = sdk_root / "build-tools" / "35.0.0" / name
-    if preferred.is_file():
+    if _is_executable_tool(preferred):
         return preferred
     build_tools_root = sdk_root / "build-tools"
     if build_tools_root.is_dir():
@@ -131,7 +142,7 @@ def _find_build_tool(name: str) -> Path:
         )
         for ver_dir in candidates:
             tool = ver_dir / name
-            if tool.is_file():
+            if _is_executable_tool(tool):
                 return tool
     found = shutil.which(name)
     if found:

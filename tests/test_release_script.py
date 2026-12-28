@@ -71,22 +71,32 @@ class ReleaseScriptTest(unittest.TestCase):
             sdk = Path(td) / "sdk"
             bt34 = sdk / "build-tools" / "34.0.0"
             bt35 = sdk / "build-tools" / "35.0.0"
-            bt36_rc = sdk / "build-tools" / "36.0.0-rc1"
+            bt36_rc2 = sdk / "build-tools" / "36.0.0-rc2"
+            bt36_rc10 = sdk / "build-tools" / "36.0.0-rc10"
             bt36 = sdk / "build-tools" / "36.0.0"
             bt37_empty = sdk / "build-tools" / "37.0.0"
-            for d in (bt34, bt35, bt36_rc, bt36, bt37_empty):
+            bt_bad = sdk / "build-tools" / "99.foo.1"
+            for d in (bt34, bt35, bt36_rc2, bt36_rc10, bt36, bt37_empty, bt_bad):
                 d.mkdir(parents=True)
-            for d in (bt34, bt35, bt36_rc, bt36):
-                (d / "zipalign").write_text("stub", encoding="utf-8")
+            for d in (bt34, bt35, bt36_rc2, bt36_rc10, bt36, bt_bad):
+                tool = d / "zipalign"
+                tool.write_text("#!/bin/sh\n", encoding="utf-8")
+                tool.chmod(0o755)
+            non_exec = bt37_empty / "zipalign"
+            non_exec.write_text("not-executable", encoding="utf-8")
+            non_exec.chmod(0o644)
 
-            with mock.patch.dict(os.environ, {"ANDROID_HOME": str(sdk)}, clear=False), \
+            with mock.patch.dict(os.environ, {"ANDROID_HOME": "", "ANDROID_SDK_ROOT": str(sdk)}, clear=False), \
                  mock.patch.object(rel.shutil, "which", return_value="/usr/bin/zipalign"):
                 self.assertEqual(rel._find_build_tool("zipalign"), bt35 / "zipalign")
 
                 (bt35 / "zipalign").unlink()
                 self.assertEqual(rel._find_build_tool("zipalign"), bt36 / "zipalign")
 
-                for d in (bt34, bt36_rc, bt36):
+                (bt36 / "zipalign").unlink()
+                self.assertEqual(rel._find_build_tool("zipalign"), bt36_rc10 / "zipalign")
+
+                for d in (bt34, bt36_rc2, bt36_rc10, bt_bad):
                     (d / "zipalign").unlink()
                 self.assertEqual(rel._find_build_tool("zipalign"), Path("/usr/bin/zipalign"))
 

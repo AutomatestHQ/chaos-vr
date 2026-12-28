@@ -587,7 +587,8 @@ class KidHubOverlay(
     fun showHint(message: String, onRetry: (() -> Unit)? = null) {
         if (onRetry != null) {
             hintBanner.text = "$message  [TAP TO RETRY]"
-            hintBanner.background = roundCard(Color.argb(235, 15, 23, 42), "#C4162A", 14f, 2f)
+            // Caliber v2.0 / ADR-007 WCAG 2.2 SC 1.4.11: #C4162A alert framed with #FFFFFF (17.85:1 vs #0F172A).
+            hintBanner.background = roundCard(Color.parseColor("#C4162A"), "#FFFFFF", 14f, 2f)
             hintBanner.isClickable = true
             hintBanner.setOnClickListener {
                 hideHint()

@@ -130,7 +130,7 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
     @Volatile var lastFailoverDiagnostic: String? = null
         private set
     internal var sleepFn: (Long) -> Unit = { ms -> Thread.sleep(ms) }
-    internal var clockMs: () -> Long = { System.currentTimeMillis() }
+    internal var clockMs: () -> Long = { System.nanoTime() / 1_000_000L }
     internal var lanRetryCooldownMs: Long = DEFAULT_LAN_RETRY_COOLDOWN_MS
     internal var connectionFactory: (URL) -> HttpsURLConnection = { url ->
         url.openConnection() as HttpsURLConnection
@@ -194,6 +194,7 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
         conn.connectTimeout = connectTimeoutMs
         conn.readTimeout = 25000
         conn.useCaches = false
+        conn.instanceFollowRedirects = false
         conn.setRequestProperty("X-ChaosVR-Token", config.token)
         conn.setRequestProperty("X-ChaosVR-Nonce", nonce)
         if (!rangeHeader.isNullOrBlank()) {
@@ -279,9 +280,14 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
                 lanConn.disconnect()
                 lanFailureTag = redactedErrorTag(err)
             }
+            val (tConn, _) = try {
+                openTunnelVerifiedOrThrow(tunnelBase, path, pathOnly, method, rangeHeader)
+            } catch (sec: SecurityException) {
+                resetToLanPreferred()
+                throw sec
+            }
             recordLanFailure(clockMs())
             lastFailoverDiagnostic = "LAN->Internet $lanFailureTag"
-            val (tConn, _) = openTunnelVerifiedOrThrow(tunnelBase, path, pathOnly, method, rangeHeader)
             return tConn to true
         }
 
@@ -314,6 +320,9 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
             recordLanFailure(clockMs())
             lastFailoverDiagnostic = "Internet->LAN $tunnelFailureTag [Http$lanCode]"
             return lanConn to false
+        } catch (sec: SecurityException) {
+            lanConn.disconnect()
+            throw sec
         } catch (err: Throwable) {
             lanConn.disconnect()
             recordLanFailure(clockMs())
@@ -359,12 +368,26 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
     ): File {
         destDir.mkdirs()
         val safeName = File(item.filename).name
-        require(safeName.isNotEmpty() && safeName != "." && safeName != "..") {
+        require(
+            safeName.isNotEmpty() &&
+                safeName != "." &&
+                safeName != ".." &&
+                !safeName.endsWith(".part", ignoreCase = true),
+        ) {
             "Invalid download filename"
         }
+        if (item.sha256.isNotBlank() && item.sha256.length != 64) {
+            throw SecurityException("Invalid SHA-256 metadata for $safeName")
+        }
         val destFile = File(destDir, safeName)
-        val tmpFile = File(destDir, "$safeName.part")
-        val (conn, _) = openAuthenticatedConnection(item.downloadPath)
+        val tmpPrefix = safeName.take(32).padEnd(3, '_')
+        val tmpFile = File.createTempFile("$tmpPrefix.", ".part", destDir)
+        val (conn, _) = try {
+            openAuthenticatedConnection(item.downloadPath)
+        } catch (err: Throwable) {
+            tmpFile.delete()
+            throw err
+        }
         var promoted = false
         try {
             val code = conn.responseCode
@@ -374,7 +397,15 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
             if (code != 200) {
                 throw IllegalStateException("Download HTTP $code for $safeName")
             }
-            val total = conn.contentLengthLong.takeIf { it > 0L } ?: item.sizeBytes
+            val headerLen = conn.contentLengthLong
+            if (headerLen > 0L && item.sizeBytes > 0L && headerLen != item.sizeBytes) {
+                throw IOException("Download size mismatch for $safeName: header=$headerLen catalog=${item.sizeBytes}")
+            }
+            val total = when {
+                item.sizeBytes > 0L -> item.sizeBytes
+                headerLen > 0L -> headerLen
+                else -> -1L
+            }
             val md = MessageDigest.getInstance("SHA-256")
             var written = 0L
             var lastPct = -1
@@ -401,6 +432,9 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
                     } catch (_: Throwable) {
                     }
                 }
+            }
+            if (written <= 0L) {
+                throw IOException("Empty download for $safeName")
             }
             if (total > 0L && written != total) {
                 throw IOException("Incomplete download for $safeName: wrote $written of $total bytes")
@@ -456,8 +490,7 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
             } catch (_: Throwable) {
             }
             if (!tmpFile.renameTo(destFile)) {
-                tmpFile.copyTo(destFile, overwrite = true)
-                tmpFile.delete()
+                throw IOException("Failed to atomically promote download ${destFile.name}")
             }
         }
 

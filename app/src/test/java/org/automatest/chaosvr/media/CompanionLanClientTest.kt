@@ -272,10 +272,11 @@ class CompanionLanClientTest {
     }
 
     @Test
-    fun tunnelProofFailureFailsClosedWithoutFallingBackToLan() {
+    fun tunnelProofFailureFailsClosedWithoutPoisoningPreferTunnelOrFallingBackToLan() {
         val clock = AtomicLong(1_000L)
         val lanCalls = AtomicInteger(0)
         var lanError: Throwable? = IOException("lan unreachable")
+        var tunnelAutoProof: Pair<String, String>? = null
         var tunnelHeaders: Map<String, String> = mapOf(
             "X-ChaosVR-SPKI" to pin,
             "X-ChaosVR-Server-Proof" to "0".repeat(64), // forged HMAC
@@ -288,12 +289,17 @@ class CompanionLanClientTest {
                     lanCalls.incrementAndGet()
                     FakeHttpsURLConnection(url, statusCode = 200, connectError = lanError)
                 } else {
-                    FakeHttpsURLConnection(url, statusCode = 200, responseHeaders = tunnelHeaders)
+                    FakeHttpsURLConnection(
+                        url,
+                        statusCode = 200,
+                        responseHeaders = tunnelHeaders,
+                        autoProof = tunnelAutoProof,
+                    )
                 }
             }
         }
 
-        // LAN fails -> Tunnel forged proof MUST throw SecurityException and never silently succeed.
+        // 1. LAN fails -> Tunnel forged proof MUST throw SecurityException AND must NOT poison preferTunnel!
         var threwSec = false
         try {
             client.openAuthenticatedConnection("/api/v1/catalog")
@@ -301,12 +307,23 @@ class CompanionLanClientTest {
             threwSec = true
         }
         assertTrue(threwSec)
+        assertFalse(client.isUsingTunnel())
         assertEquals(1, lanCalls.get())
 
-        // Now even if LAN is healthy again, when preferTunnel is true and within cooldown,
-        // a forged Tunnel proof MUST fail closed immediately WITHOUT falling back to LAN.
+        // 2. Establish legitimate Tunnel session when LAN is down.
+        tunnelHeaders = emptyMap()
+        tunnelAutoProof = token to pin
+        val (validConn, usedTunnel) = client.openAuthenticatedConnection("/api/v1/catalog")
+        assertTrue(usedTunnel)
+        assertTrue(client.isUsingTunnel())
+        assertEquals(2, lanCalls.get())
+        validConn.disconnect()
+
+        // 3. Even if LAN is healthy again, when preferTunnel is true and within cooldown,
+        //    a forged Tunnel proof MUST fail closed immediately WITHOUT falling back to LAN.
         lanError = null
         clock.set(2_000L)
+        tunnelAutoProof = null
         tunnelHeaders = mapOf("X-ChaosVR-SPKI" to "f".repeat(64), "X-ChaosVR-Server-Proof" to "0".repeat(64))
         var threwSec2 = false
         try {
@@ -315,7 +332,7 @@ class CompanionLanClientTest {
             threwSec2 = true
         }
         assertTrue(threwSec2)
-        assertEquals(1, lanCalls.get())
+        assertEquals(2, lanCalls.get())
     }
 
     @Test
@@ -434,7 +451,44 @@ class CompanionLanClientTest {
             assertFalse(File(dir, "dropped.mp4").exists())
             assertFalse(File(dir, "dropped.mp4.part").exists())
 
-            // 6. HTTP 404 / 500 throws and leaves no .part file.
+            // 6. Header Content-Length disagreeing with catalog sizeBytes MUST fail and clean up .part!
+            val itemMismatch = itemWithSha.copy(filename = "mismatch.mp4", sha256 = "", sizeBytes = 4096L)
+            nextConn = { url ->
+                FakeHttpsURLConnection(
+                    url,
+                    statusCode = 200,
+                    bodyBytes = truncatedBytes,
+                    declaredContentLength = 2048L,
+                )
+            }
+            var caughtHeaderMismatch = false
+            try {
+                client.downloadFile(itemMismatch, dir) {}
+            } catch (_: IOException) {
+                caughtHeaderMismatch = true
+            }
+            assertTrue(caughtHeaderMismatch)
+            assertFalse(File(dir, "mismatch.mp4").exists())
+            assertTrue(dir.listFiles().orEmpty().none { it.name.endsWith(".part") })
+
+            // 7. Malformed non-empty SHA-256 metadata fails closed with SecurityException, and .part filename is rejected.
+            var caughtBadMeta = false
+            try {
+                client.downloadFile(itemWithSha.copy(filename = "badmeta.mp4", sha256 = "short"), dir) {}
+            } catch (_: SecurityException) {
+                caughtBadMeta = true
+            }
+            assertTrue(caughtBadMeta)
+
+            var caughtPartName = false
+            try {
+                client.downloadFile(itemWithSha.copy(filename = "tricky.mp4.part"), dir) {}
+            } catch (_: IllegalArgumentException) {
+                caughtPartName = true
+            }
+            assertTrue(caughtPartName)
+
+            // 8. HTTP 404 throws and leaves no .part file.
             nextConn = { url -> FakeHttpsURLConnection(url, statusCode = 404) }
             var caught404 = false
             try {
@@ -443,7 +497,7 @@ class CompanionLanClientTest {
                 caught404 = true
             }
             assertTrue(caught404)
-            assertFalse(File(dir, "missing.mp4.part").exists())
+            assertTrue(dir.listFiles().orEmpty().none { it.name.endsWith(".part") })
         } finally {
             dir.deleteRecursively()
         }

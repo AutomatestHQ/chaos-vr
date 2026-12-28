@@ -49,6 +49,7 @@ import org.automatest.chaosvr.worlds.VoxelSandboxGrid
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 
 class MainActivity : Activity() {
     private val session = ChaosVrSessionController()
@@ -74,6 +75,8 @@ class MainActivity : Activity() {
     private var companionClient: CompanionLanClient? = null
     private var companionStatusText: String = "Companion Movies Folder: Not connected"
     private val downloadProgress = ConcurrentHashMap<String, Int>()
+    private val activeDownloads = ConcurrentHashMap.newKeySet<String>()
+    private val playbackEpoch = AtomicLong(0L)
     private var lastPlaybackTitle: String? = null
     private var lastPlaybackRetry: (() -> Unit)? = null
 
@@ -172,13 +175,13 @@ class MainActivity : Activity() {
         imuDriver = ImuSensorDriver(this)
         updateDisplayRotation()
         moviePlayer = CinemaMoviePlayer(this, imuDriver) { playing, title, channels ->
-            session.updateCinemaPlayback(playing, title, channels)
-            renderer.cinemaPlayingVideo = playing
-            if (playing) {
-                runOnUiThread {
-                    if (::hubOverlay.isInitialized) {
-                        hubOverlay.hideHint()
-                    }
+            val stateEpoch = playbackEpoch.get()
+            runOnUiThread {
+                if (isFinishing || isDestroyed || playbackEpoch.get() != stateEpoch) return@runOnUiThread
+                session.updateCinemaPlayback(playing, title, channels)
+                renderer.cinemaPlayingVideo = playing
+                if (playing && ::hubOverlay.isInitialized) {
+                    hubOverlay.hideHint()
                 }
             }
         }.apply {
@@ -186,7 +189,10 @@ class MainActivity : Activity() {
                 renderer.requestVideoFboResize(width, height)
             }
             onError = { what, extra ->
+                val errorEpoch = playbackEpoch.get()
                 runOnUiThread {
+                    if (isFinishing || isDestroyed || !::hubOverlay.isInitialized) return@runOnUiThread
+                    if (playbackEpoch.get() != errorEpoch) return@runOnUiThread
                     handlePlaybackFailure(
                         title = session.cinemaNowPlaying ?: lastPlaybackTitle,
                         reasonTag = ChaosVrSessionController.mediaErrorTag(what, extra),
@@ -238,6 +244,7 @@ class MainActivity : Activity() {
             context = this,
             initialWorldSlug = session.activeWorld,
             onSelectPillar = { pillar ->
+                hubOverlay.hideHint()
                 session.selectPillar(pillar)
                 renderer.requestWorldSwitch(session.activeWorld)
                 syncCinemaParamsToRenderer()
@@ -245,11 +252,13 @@ class MainActivity : Activity() {
                 audioEngine.playWorldSwitch()
             },
             onWorldSelected = { theme ->
+                hubOverlay.hideHint()
                 session.selectWorld(theme.slug)
                 renderer.requestWorldSwitch(theme.slug)
                 audioEngine.playWorldSwitch()
             },
             onSelectExperience = { item ->
+                hubOverlay.hideHint()
                 session.selectExperience(item.id)
                 renderer.requestWorldSwitch(session.activeWorld)
                 syncCinemaParamsToRenderer()
@@ -450,6 +459,7 @@ class MainActivity : Activity() {
 
     private fun openPickedMovieUri(uri: Uri, name: String) {
         persistCurrentMovieResume()
+        playbackEpoch.incrementAndGet()
         lastPlaybackTitle = name
         lastPlaybackRetry = { openPickedMovieUri(uri, name) }
         session.selectPillar(ChaosPillar.CINEMA)
@@ -823,11 +833,13 @@ class MainActivity : Activity() {
         persistCurrentMovieResume()
         session.setActiveCinemaMediaKey(null)
         if (item.isBuiltInProcedural) {
+            playbackEpoch.incrementAndGet()
             if (moviePlayer.isPlaying()) moviePlayer.togglePlayPause()
             return
         }
         val local = ExperienceCatalog.matchLocalFile(item, cachedLocalExperiences)
         if (local != null) {
+            playbackEpoch.incrementAndGet()
             lastPlaybackTitle = item.title
             lastPlaybackRetry = {
                 session.selectExperience(item.id)
@@ -847,6 +859,7 @@ class MainActivity : Activity() {
         if (remote != null) {
             playCompanionStream(remote)
         } else {
+            playbackEpoch.incrementAndGet()
             lastPlaybackTitle = item.title
             lastPlaybackRetry = null
             handlePlaybackFailure(item.title, "MEDIA_MISSING")
@@ -856,15 +869,21 @@ class MainActivity : Activity() {
     private fun playCompanionStream(item: CompanionMediaItem) {
         val client = companionClient
         if (client == null) {
+            playbackEpoch.incrementAndGet()
             lastPlaybackTitle = item.title
             lastPlaybackRetry = null
             handlePlaybackFailure(item.title, "COMPANION_OFFLINE")
             return
         }
         persistCurrentMovieResume()
-        val isMovie = session.activePillar == ChaosPillar.CINEMA
+        playbackEpoch.incrementAndGet()
+        val targetPillar = session.activePillar
+        val isMovie = targetPillar == ChaosPillar.CINEMA
         lastPlaybackTitle = item.title
-        lastPlaybackRetry = { enterVrModeForActivePillar(streamOverride = item) }
+        lastPlaybackRetry = {
+            session.selectPillar(targetPillar)
+            enterVrModeForActivePillar(streamOverride = item)
+        }
         session.setCinemaStereoMode(item.stereoMode)
         session.setActiveCinemaMediaKey(if (isMovie) item.filename else null)
         syncCinemaParamsToRenderer()
@@ -893,7 +912,9 @@ class MainActivity : Activity() {
 
     private fun startCompanionDownload(item: CompanionMediaItem, destDir: File) {
         val client = companionClient ?: return
-        if (downloadProgress.putIfAbsent(item.filename, 0) != null) return
+        val safeKey = File(item.filename).name
+        if (safeKey.isEmpty() || !activeDownloads.add(safeKey)) return
+        downloadProgress[item.filename] = 0
         syncHubData()
         ioPool.execute {
             try {
@@ -912,6 +933,8 @@ class MainActivity : Activity() {
                     hubOverlay.showHint("Download failed $tag — check LAN / Internet connection")
                     syncHubData()
                 }
+            } finally {
+                activeDownloads.remove(safeKey)
             }
         }
     }
@@ -1142,6 +1165,7 @@ class MainActivity : Activity() {
 
     private fun playLocalMovie(item: LocalMovieItem): Boolean {
         persistCurrentMovieResume()
+        playbackEpoch.incrementAndGet()
         lastPlaybackTitle = item.title
         lastPlaybackRetry = {
             session.selectPillar(ChaosPillar.CINEMA)

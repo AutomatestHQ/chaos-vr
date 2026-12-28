@@ -87,7 +87,12 @@ class AdpfThermalGovernorTest {
         assertEquals(ThermalTierLevel.NOMINAL, nominal.tier)
         assertEquals(1.00f, nominal.renderScale, 1e-4f)
         assertTrue(nominal.opticalFlowEnabled)
+        assertFalse(nominal.depthPaused2dSafe)
         assertTrue(nominal.atwLockPreserved)
+        assertFalse(nominal.alertDadCopilot)
+
+        // NaN sensor reading must stay safely in current tier without crashing or oscillating.
+        assertEquals(ThermalTierLevel.NOMINAL, gov.update(Float.NaN, 50_000L).tier)
     }
 
     @Test
@@ -110,10 +115,11 @@ class AdpfThermalGovernorTest {
         assertEquals(ThermalTierLevel.LIGHT, gov.update(lightExit, 45_000L).tier)
         assertEquals(ThermalTierLevel.NOMINAL, gov.update(lightExit - 0.01f, 45_000L).tier)
 
-        // Verify direct initializations at LIGHT and MODERATE as well as LIGHT -> SEVERE jump.
+        // Verify direct initializations at LIGHT and MODERATE plus LIGHT -> MODERATE -> SEVERE escalations.
         val lightGov = AdpfThermalGovernor()
         assertEquals(ThermalTierLevel.LIGHT, lightGov.update(AdpfThermalGovernor.TIER1_ENTER_C, 0L).tier)
-        assertEquals(ThermalTierLevel.SEVERE, lightGov.update(AdpfThermalGovernor.TIER3_ENTER_C, 10_000L).tier)
+        assertEquals(ThermalTierLevel.MODERATE, lightGov.update(AdpfThermalGovernor.TIER2_ENTER_C, 10_000L).tier)
+        assertEquals(ThermalTierLevel.SEVERE, lightGov.update(AdpfThermalGovernor.TIER3_ENTER_C, 20_000L).tier)
 
         val modGov = AdpfThermalGovernor()
         assertEquals(ThermalTierLevel.MODERATE, modGov.update(AdpfThermalGovernor.TIER2_ENTER_C, 0L).tier)

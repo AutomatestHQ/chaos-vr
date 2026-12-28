@@ -533,6 +533,7 @@ class CinemaMoviePlayer(
                 onStateChanged(true, title, 0)
             } catch (_: Throwable) {
                 if (releaseIfCurrent(gen)) {
+                    onError?.invoke(MediaPlayer.MEDIA_ERROR_UNKNOWN, MediaPlayer.MEDIA_ERROR_IO)
                     onStateChanged(false, null, 0)
                 }
                 return@setOnPreparedListener
