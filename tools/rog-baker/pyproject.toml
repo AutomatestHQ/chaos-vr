@@ -18,3 +18,6 @@ all = ["torch", "transformers", "onnxruntime-gpu", "Pillow", "numpy", "PyYAML"]
 [project.scripts]
 chaos-vr-baker = "chaos_vr_baker.cli:main"
 chaos-vr-companion-gui = "chaos_vr_baker.desktop_gui:main"
+
+[tool.setuptools.package-data]
+chaos_vr_baker = ["RELEASE_META.json"]

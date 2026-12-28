@@ -17,6 +17,7 @@ if str(BAKER_ROOT) not in sys.path:
 
 from chaos_vr_baker.version_resolver import (
     android_code_to_version,
+    default_release_meta_candidates,
     derive_from_git,
     is_valid_version,
     parse_commit_version,
@@ -98,6 +99,11 @@ class VersionResolverTest(unittest.TestCase):
             meta.write_text(json.dumps({"version": "1.20261228.4", "android_version_code": 999}), encoding="utf-8")
             res_bad = resolve_runtime_version(env={}, release_meta_path=meta)
             self.assertEqual(res_bad["source"], "fallback")
+
+            fake_pkg = Path(tmp) / "site-packages" / "chaos_vr_baker" / "version_resolver.py"
+            cands = default_release_meta_candidates(fake_pkg)
+            self.assertEqual(cands[0], fake_pkg.parent / "RELEASE_META.json")
+            self.assertEqual(cands[1], fake_pkg.parents[1] / "RELEASE_META.json")
 
 
 if __name__ == "__main__":

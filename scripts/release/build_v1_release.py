@@ -57,10 +57,11 @@ def build_deterministic_baker_zip(
                 "built_utc": "2026-01-01T00:00:00Z",
             }
             meta_bytes = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
-            zi = zipfile.ZipInfo("RELEASE_META.json", date_time=FIXED_ZIP_DATE)
-            zi.compress_type = zipfile.ZIP_DEFLATED
-            zi.external_attr = 0o644 << 16
-            zf.writestr(zi, meta_bytes)
+            for meta_rel in ("RELEASE_META.json", "chaos_vr_baker/RELEASE_META.json"):
+                zi = zipfile.ZipInfo(meta_rel, date_time=FIXED_ZIP_DATE)
+                zi.compress_type = zipfile.ZIP_DEFLATED
+                zi.external_attr = 0o644 << 16
+                zf.writestr(zi, meta_bytes)
     return out_zip
 
 

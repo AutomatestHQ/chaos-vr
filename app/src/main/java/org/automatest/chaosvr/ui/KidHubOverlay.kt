@@ -477,6 +477,7 @@ class KidHubOverlay(
         interpOn: Boolean,
         surroundLabel: String,
         downloadProgress: Map<String, Int>,
+        preparedLocalMovies: Set<String> = emptySet(),
     ) {
         companionStatusEnjoy.text = statusText
         companionMoviesList.removeAllViews()
@@ -519,6 +520,7 @@ class KidHubOverlay(
 
         localMoviesRow.removeAllViews()
         for (loc in localMovies) {
+            val isReady = preparedLocalMovies.contains(loc.videoFile.name)
             localMoviesRow.addView(
                 makeSmallBtn("PLAY: ${loc.title} [${loc.detectedStereoMode.label}]", "#0F172A", "local_movie_${loc.title}") {
                     onSelectLocalMovie(loc)
@@ -526,8 +528,14 @@ class KidHubOverlay(
             )
             localMoviesRow.addView(gap(4))
             localMoviesRow.addView(
-                makeSmallBtn("PREPARE 3D+", "#3C8527", "local_prepare_${loc.title}") {
+                makeSmallBtn(
+                    if (isReady) "3D+ READY" else "PREPARE 3D+",
+                    if (isReady) "#25601B" else "#3C8527",
+                    "local_prepare_${loc.title}",
+                ) {
                     onPrepareLocalMovie(loc)
+                }.apply {
+                    if (isReady) background = roundCard(Color.parseColor("#25601B"), "#4ADE32", 12f, 1.8f)
                 },
             )
             localMoviesRow.addView(gap(8))
