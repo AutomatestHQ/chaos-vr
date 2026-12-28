@@ -155,6 +155,10 @@ class MainActivity : Activity() {
         moviePlayer = CinemaMoviePlayer(this, imuDriver) { playing, title, channels ->
             session.updateCinemaPlayback(playing, title, channels)
             renderer.cinemaPlayingVideo = playing
+        }.apply {
+            onVideoSizeChanged = { width, height ->
+                renderer.requestVideoFboResize(width, height)
+            }
         }
         renderer = ChaosVrGlRenderer(
             imuDriver = imuDriver,

@@ -165,6 +165,7 @@ class RogBakerTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         report = json.loads(buf.getvalue())
         self.assertEqual(report["model_id"], DEFAULT_MODEL_ID)
+        self.assertNotEqual(report["version"], "1.0.2")
         self.assertIn("dependencies", report)
         self.assertIn("ffmpeg", report)
         self.assertTrue(report["guards_ok"])

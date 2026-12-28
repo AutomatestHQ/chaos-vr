@@ -28,6 +28,7 @@ class SurroundAudioDecoder(
     private val running = AtomicBoolean(false)
     private val paused = AtomicBoolean(false)
     @Volatile var roomPresetIndex: Int = 1 // 0=DRY, 1=WARM, 2=HALL
+    @Volatile var looping: Boolean = true
     private var workerThread: Thread? = null
     @Volatile private var activeChannelCount: Int = 0
     @Volatile private var seekTargetUs: Long = -1L
@@ -78,6 +79,7 @@ class SurroundAudioDecoder(
     }
 
     private fun startWithExtractor(extractor: MediaExtractor): Boolean {
+        var codec: MediaCodec? = null
         return try {
             var audioTrackIndex = -1
             var format: MediaFormat? = null
@@ -103,17 +105,26 @@ class SurroundAudioDecoder(
             activeChannelCount = channels
             extractor.selectTrack(audioTrackIndex)
 
-            val codec = MediaCodec.createDecoderByType(mime)
-            codec.configure(format, null, null, 0)
-            codec.start()
+            val createdCodec = MediaCodec.createDecoderByType(mime)
+            codec = createdCodec
+            createdCodec.configure(format, null, null, 0)
+            createdCodec.start()
 
             running.set(true)
             paused.set(false)
             workerThread = Thread({
-                decodeLoop(extractor, codec, sampleRate, channels)
+                decodeLoop(extractor, createdCodec, sampleRate, channels)
             }, "chaosvr-hrtf-audio").apply { start() }
             true
         } catch (_: Throwable) {
+            try {
+                codec?.stop()
+            } catch (_: Throwable) {
+            }
+            try {
+                codec?.release()
+            } catch (_: Throwable) {
+            }
             try {
                 extractor.release()
             } catch (_: Throwable) {
@@ -182,12 +193,28 @@ class SurroundAudioDecoder(
         val info = MediaCodec.BufferInfo()
         val headQuat = FloatArray(4)
         var inputDone = false
+        var trackPaused = false
 
         try {
             while (running.get()) {
                 if (paused.get()) {
+                    if (!trackPaused) {
+                        try {
+                            audioTrack?.pause()
+                            audioTrack?.flush()
+                        } catch (_: Throwable) {
+                        }
+                        trackPaused = true
+                    }
                     Thread.sleep(20L)
                     continue
+                }
+                if (trackPaused) {
+                    try {
+                        audioTrack?.play()
+                    } catch (_: Throwable) {
+                    }
+                    trackPaused = false
                 }
                 val reqSeek = seekTargetUs
                 if (reqSeek >= 0L) {
@@ -241,7 +268,7 @@ class SurroundAudioDecoder(
                             (safeStereo[i].coerceIn(-1f, 1f) * 32767f).toInt().toShort()
                         }
                         var written = 0
-                        while (written < pcm16.size && running.get()) {
+                        while (written < pcm16.size && running.get() && !paused.get()) {
                             val chunk = min(pcm16.size - written, 2048)
                             val n = audioTrack.write(pcm16, written, chunk)
                             if (n <= 0) break
@@ -250,9 +277,14 @@ class SurroundAudioDecoder(
                     }
                     codec.releaseOutputBuffer(outIdx, false)
                     if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
-                        extractor.seekTo(0L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
-                        codec.flush()
-                        inputDone = false
+                        if (looping) {
+                            extractor.seekTo(0L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                            codec.flush()
+                            inputDone = false
+                        } else {
+                            running.set(false)
+                            break
+                        }
                     }
                 }
             }

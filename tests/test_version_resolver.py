@@ -21,6 +21,7 @@ from chaos_vr_baker.version_resolver import (
     derive_from_git,
     is_valid_version,
     parse_commit_version,
+    resolve_baker_version,
     resolve_runtime_version,
     version_to_android_code,
 )
@@ -104,6 +105,40 @@ class VersionResolverTest(unittest.TestCase):
             cands = default_release_meta_candidates(fake_pkg)
             self.assertEqual(cands[0], fake_pkg.parent / "RELEASE_META.json")
             self.assertEqual(cands[1], fake_pkg.parents[1] / "RELEASE_META.json")
+
+    def test_resolve_baker_version_prefers_bundled_meta_and_guards_shallow_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkg_dir = root / "chaos_vr_baker"
+            pkg_dir.mkdir(parents=True)
+            mod_file = pkg_dir / "desktop_gui.py"
+            mod_file.write_text("", encoding="utf-8")
+
+            # Parent meta vs bundled parent/RELEASE_META.json: bundled MUST win.
+            code_parent = version_to_android_code("1.20261227.0")
+            code_bundled = version_to_android_code("1.20261228.5")
+            (root / "RELEASE_META.json").write_text(
+                json.dumps({"version": "1.20261227.0", "android_version_code": code_parent}),
+                encoding="utf-8",
+            )
+            (pkg_dir / "RELEASE_META.json").write_text(
+                json.dumps({"version": "1.20261228.5", "android_version_code": code_bundled}),
+                encoding="utf-8",
+            )
+            res = resolve_baker_version(mod_file, env={})
+            self.assertEqual(res["version"], "1.20261228.5")
+            self.assertEqual(res["source"], "release_meta")
+
+            # Falls back to parents[1]/RELEASE_META.json when bundled meta is absent.
+            (pkg_dir / "RELEASE_META.json").unlink()
+            res_parent = resolve_baker_version(mod_file, env={})
+            self.assertEqual(res_parent["version"], "1.20261227.0")
+            self.assertEqual(res_parent["source"], "release_meta")
+
+            # Shallow path (fewer than 4 parents) must never raise IndexError.
+            shallow = Path("/tmp/shallow_mod.py")
+            res_shallow = resolve_baker_version(shallow, env={})
+            self.assertTrue(is_valid_version(res_shallow["version"]))
 
 
 if __name__ == "__main__":

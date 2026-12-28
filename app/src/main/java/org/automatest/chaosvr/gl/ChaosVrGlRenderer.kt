@@ -130,8 +130,10 @@ class ChaosVrGlRenderer(
     private val videoFbos = IntArray(2)
     private val videoTexs = IntArray(2)
     private var videoCurrIdx = 0
-    private var videoFboW = 640
-    private var videoFboH = 360
+    private var videoFboW = DEFAULT_VIDEO_FBO_W
+    private var videoFboH = DEFAULT_VIDEO_FBO_H
+    private var glMaxTextureSize = MAX_VIDEO_FBO_W
+    private val pendingVideoFboSize = java.util.concurrent.atomic.AtomicReference<Pair<Int, Int>?>(null)
     private var videoFboReady = false
     private var hasValidVideoFrame = false
     private var lastVideoFrameNs = 0L
@@ -159,6 +161,15 @@ class ChaosVrGlRenderer(
         imuDriver.setCoasterRideMode(slug == ProceduralCoasterScene.SLUG)
         fadeStartNs = System.nanoTime()
         pendingWorldSlug.set(slug)
+    }
+
+    /**
+     * Requests a dynamic resize of the Cinema ping-pong video FBOs on the GL thread,
+     * preserving Full-SBS 3D resolution (up to 3840x2160) clamped by GL_MAX_TEXTURE_SIZE.
+     */
+    fun requestVideoFboResize(width: Int, height: Int) {
+        if (width <= 0 || height <= 0) return
+        pendingVideoFboSize.set(width to height)
     }
 
     private fun buildWorldOrSpecial(slug: String): WorldGeometry = when (slug) {
@@ -244,7 +255,18 @@ class ChaosVrGlRenderer(
         val orbVerts = StereoWorldScene.buildPlayerBlockMesh(Rgb(1f, 1f, 1f), 0.95f, size = 0.28f)
         diegeticOrbVbo = uploadFloatArray(orbVerts)
         diegeticOrbVertCount = orbVerts.size / StereoWorldScene.FLOATS_PER_VERTEX
-        setupVideoFbos(videoFboW, videoFboH)
+        val maxTexBuf = IntArray(1)
+        GLES30.glGetIntegerv(GLES30.GL_MAX_TEXTURE_SIZE, maxTexBuf, 0)
+        if (maxTexBuf[0] > 0) {
+            glMaxTextureSize = maxTexBuf[0]
+        }
+        val initialReq = pendingVideoFboSize.getAndSet(null)
+        val (initW, initH) = clampVideoFboDimensions(
+            initialReq?.first ?: videoFboW,
+            initialReq?.second ?: videoFboH,
+            glMaxTextureSize,
+        )
+        setupVideoFbosWithFallback(initW, initH)
         setupCinemaSurface()
         uploadSceneBuffers(currentScene)
         startTimeNs = System.nanoTime()
@@ -273,6 +295,15 @@ class ChaosVrGlRenderer(
         if (activeWorldSlug == ProceduralCoasterScene.SLUG) {
             val pose = ProceduralCoasterScene.sampleTrack(coasterProgress)
             coasterProgress = (coasterProgress + pose.speed * dtS) % 1f
+        }
+        pendingVideoFboSize.getAndSet(null)?.let { (reqW, reqH) ->
+            val (targetW, targetH) = clampVideoFboDimensions(reqW, reqH, glMaxTextureSize)
+            if (targetW != videoFboW || targetH != videoFboH || !videoFboReady) {
+                setupVideoFbosWithFallback(targetW, targetH)
+                videoSurfaceTex?.setDefaultBufferSize(videoFboW, videoFboH)
+                hasValidVideoFrame = false
+                lastVideoFrameNs = 0L
+            }
         }
         if ((activeWorldSlug == CINEMA_WORLD_SLUG || activeWorldSlug == ExperienceCatalog.PLAYER_360_WORLD_SLUG) &&
             videoFrameAvailable.getAndSet(false)
@@ -712,7 +743,7 @@ class ChaosVrGlRenderer(
         GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
         GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
         val st = SurfaceTexture(videoOesTex).apply {
-            setDefaultBufferSize(1280, 720)
+            setDefaultBufferSize(videoFboW, videoFboH)
             setOnFrameAvailableListener { videoFrameAvailable.set(true) }
         }
         val surf = Surface(st)
@@ -721,6 +752,18 @@ class ChaosVrGlRenderer(
         hasValidVideoFrame = false
         lastVideoFrameNs = 0L
         onCinemaSurfaceReady?.invoke(surf)
+    }
+
+    private fun setupVideoFbosWithFallback(w: Int, h: Int) {
+        setupVideoFbos(w, h)
+        if (!videoFboReady && (w > DEFAULT_VIDEO_FBO_W || h > DEFAULT_VIDEO_FBO_H)) {
+            val (fbW, fbH) = clampVideoFboDimensions(
+                minOf(w, DEFAULT_VIDEO_FBO_W),
+                minOf(h, DEFAULT_VIDEO_FBO_H),
+                glMaxTextureSize,
+            )
+            setupVideoFbos(fbW, fbH)
+        }
     }
 
     private fun setupVideoFbos(w: Int, h: Int) {
@@ -1587,5 +1630,31 @@ void main() {
         private const val CINEMA_WORLD_SLUG = "01-caliber-obsidian-cinema"
         private const val WORLD_FADE_MS = 350f
         private const val WALK_VIGNETTE_MS = 520f
+        internal const val MIN_VIDEO_FBO_W = 320
+        internal const val MAX_VIDEO_FBO_W = 3840
+        internal const val MIN_VIDEO_FBO_H = 180
+        internal const val MAX_VIDEO_FBO_H = 2160
+        private const val DEFAULT_VIDEO_FBO_W = 1280
+        private const val DEFAULT_VIDEO_FBO_H = 720
+
+        internal fun clampVideoFboDimensions(
+            width: Int,
+            height: Int,
+            maxTextureSize: Int,
+        ): Pair<Int, Int> {
+            val safeMaxTex = maxTextureSize.coerceAtLeast(64)
+            val maxW = minOf(MAX_VIDEO_FBO_W, safeMaxTex)
+            val maxH = minOf(MAX_VIDEO_FBO_H, safeMaxTex)
+            val minW = minOf(MIN_VIDEO_FBO_W, maxW)
+            val minH = minOf(MIN_VIDEO_FBO_H, maxH)
+            var targetW = width.coerceAtLeast(1)
+            var targetH = height.coerceAtLeast(1)
+            if (targetW > maxW || targetH > maxH) {
+                val scale = minOf(maxW.toDouble() / targetW.toDouble(), maxH.toDouble() / targetH.toDouble())
+                targetW = (targetW * scale).toInt()
+                targetH = (targetH * scale).toInt()
+            }
+            return targetW.coerceIn(minW, maxW) to targetH.coerceIn(minH, maxH)
+        }
     }
 }
