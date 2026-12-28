@@ -584,12 +584,27 @@ class KidHubOverlay(
         surroundBtn.text = "SURROUND: $surroundLabel"
     }
 
-    fun showHint(message: String) {
-        hintBanner.text = message
+    fun showHint(message: String, onRetry: (() -> Unit)? = null) {
+        if (onRetry != null) {
+            hintBanner.text = "$message  [TAP TO RETRY]"
+            hintBanner.background = roundCard(Color.argb(235, 15, 23, 42), "#C4162A", 14f, 2f)
+            hintBanner.isClickable = true
+            hintBanner.setOnClickListener {
+                hideHint()
+                onRetry()
+            }
+        } else {
+            hintBanner.text = message
+            hintBanner.background = roundCard(Color.argb(220, 15, 23, 42), "#4ADE32", 14f, 1.5f)
+            hintBanner.isClickable = false
+            hintBanner.setOnClickListener(null)
+        }
         hintBanner.visibility = VISIBLE
     }
 
     fun hideHint() {
+        hintBanner.isClickable = false
+        hintBanner.setOnClickListener(null)
         hintBanner.visibility = GONE
     }
 

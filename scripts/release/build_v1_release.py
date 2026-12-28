@@ -110,11 +110,29 @@ def verify_apk_contents(apk_path: Path) -> None:
         raise RuntimeError(f"APK missing required entries: {missing}")
 
 
+def _build_tools_sort_key(dirname: str) -> tuple[tuple[int, ...], int, str]:
+    base, sep, _ = dirname.partition("-")
+    parts = tuple(int(p) for p in base.split(".") if p.isdigit())
+    is_stable = 1 if not sep else 0
+    return (parts, is_stable, dirname)
+
+
 def _find_build_tool(name: str) -> Path:
     sdk_root = Path(os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or Path.home() / "Android/Sdk")
-    bt = sdk_root / "build-tools/35.0.0" / name
-    if bt.is_file():
-        return bt
+    preferred = sdk_root / "build-tools" / "35.0.0" / name
+    if preferred.is_file():
+        return preferred
+    build_tools_root = sdk_root / "build-tools"
+    if build_tools_root.is_dir():
+        candidates = sorted(
+            (d for d in build_tools_root.iterdir() if d.is_dir()),
+            key=lambda d: _build_tools_sort_key(d.name),
+            reverse=True,
+        )
+        for ver_dir in candidates:
+            tool = ver_dir / name
+            if tool.is_file():
+                return tool
     found = shutil.which(name)
     if found:
         return Path(found)

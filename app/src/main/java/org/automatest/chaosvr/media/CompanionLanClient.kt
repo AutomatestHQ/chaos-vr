@@ -4,9 +4,13 @@ package org.automatest.chaosvr.media
 import org.automatest.chaosvr.copilot.DualPinSpkiTrustManager
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.net.URL
 import java.net.URLDecoder
 import java.net.URLEncoder
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.security.SecureRandom
 import javax.crypto.Mac
@@ -120,12 +124,47 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
             hostname.equals("localhost", ignoreCase = true) ||
             hostname == "127.0.0.1"
     }
+    private val transportLock = Any()
     @Volatile private var preferTunnel: Boolean = false
+    private var lastLanFailureMs: Long? = null
+    @Volatile var lastFailoverDiagnostic: String? = null
+        private set
     internal var sleepFn: (Long) -> Unit = { ms -> Thread.sleep(ms) }
+    internal var clockMs: () -> Long = { System.currentTimeMillis() }
+    internal var lanRetryCooldownMs: Long = DEFAULT_LAN_RETRY_COOLDOWN_MS
+    internal var connectionFactory: (URL) -> HttpsURLConnection = { url ->
+        url.openConnection() as HttpsURLConnection
+    }
 
     fun activeTransportLabel(): String = if (preferTunnel && tunnelSslContext != null) "Internet" else "LAN"
 
     fun isUsingTunnel(): Boolean = preferTunnel && tunnelSslContext != null
+
+    private fun claimTryLanFirst(nowMs: Long): Pair<Boolean, Boolean> = synchronized(transportLock) {
+        if (!preferTunnel) return true to false
+        val failedAt = lastLanFailureMs ?: return true to true
+        if (nowMs - failedAt >= lanRetryCooldownMs) {
+            // Claim this cooldown probe window so concurrent readers do not stampede LAN probes.
+            lastLanFailureMs = nowMs
+            return true to true
+        }
+        return false to true
+    }
+
+    private fun recordLanHealthy() = synchronized(transportLock) {
+        preferTunnel = false
+        lastLanFailureMs = null
+    }
+
+    private fun recordLanFailure(nowMs: Long) = synchronized(transportLock) {
+        preferTunnel = true
+        lastLanFailureMs = nowMs
+    }
+
+    private fun resetToLanPreferred() = synchronized(transportLock) {
+        preferTunnel = false
+        lastLanFailureMs = null
+    }
 
     private fun nextNonceHex(): String {
         val buf = ByteArray(16)
@@ -143,7 +182,7 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
         connectTimeoutMs: Int,
     ): HttpsURLConnection {
         val url = URL("$base$path")
-        val conn = (url.openConnection() as HttpsURLConnection)
+        val conn = connectionFactory(url)
         if (useTunnel) {
             conn.sslSocketFactory = requireNotNull(tunnelSslContext).socketFactory
             conn.hostnameVerifier = HttpsURLConnection.getDefaultHostnameVerifier()
@@ -178,6 +217,27 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
         }
     }
 
+    private fun openTunnelVerifiedOrThrow(
+        tunnelBase: String,
+        path: String,
+        pathOnly: String,
+        method: String,
+        rangeHeader: String?,
+    ): Pair<HttpsURLConnection, Int> {
+        val tunnelNonce = nextNonceHex()
+        val tConn = openSingleConnection(tunnelBase, path, true, method, rangeHeader, tunnelNonce, 12000)
+        try {
+            val code = tConn.responseCode
+            if (code in 200..399) {
+                verifyTunnelProofOrThrow(tConn, tunnelNonce, pathOnly)
+            }
+            return tConn to code
+        } catch (err: Throwable) {
+            tConn.disconnect()
+            throw err
+        }
+    }
+
     fun openPinnedConnection(path: String, method: String = "GET", rangeHeader: String? = null): HttpsURLConnection {
         return openAuthenticatedConnection(path, method, rangeHeader).first
     }
@@ -188,55 +248,88 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
         rangeHeader: String? = null,
     ): Pair<HttpsURLConnection, Boolean> {
         val tunnelBase = config.normalizedTunnelUrl()
-        val nonce = nextNonceHex()
         val pathOnly = path.substringBefore("?")
-        if (!preferTunnel || tunnelBase == null) {
-            val lanTimeout = if (tunnelBase != null) 2500 else 8000
-            val lanConn = openSingleConnection(config.baseUrl(), path, false, method, rangeHeader, nonce, lanTimeout)
-            if (tunnelBase == null) {
-                return lanConn to false
-            }
+        if (tunnelBase == null) {
+            val lanNonce = nextNonceHex()
+            val lanConn = openSingleConnection(config.baseUrl(), path, false, method, rangeHeader, lanNonce, 8000)
+            return lanConn to false
+        }
+
+        val (tryLanFirst, wasPreferTunnel) = claimTryLanFirst(clockMs())
+        if (tryLanFirst) {
+            val lanNonce = nextNonceHex()
+            val lanConn = openSingleConnection(config.baseUrl(), path, false, method, rangeHeader, lanNonce, 2500)
+            var lanFailureTag: String? = null
             try {
                 lanConn.connect()
-                val _code = lanConn.responseCode
-                if (_code in 200..399) {
+                val code = lanConn.responseCode
+                if (code !in 500..599) {
+                    recordLanHealthy()
+                    if (wasPreferTunnel) {
+                        lastFailoverDiagnostic = "Internet->LAN [Recovered]"
+                    }
                     return lanConn to false
                 }
-                return lanConn to false
-            } catch (_: Throwable) {
+                lanFailureTag = "[Http$code]"
                 lanConn.disconnect()
-                preferTunnel = true
-            }
-        }
-        val tConn = openSingleConnection(
-            requireNotNull(tunnelBase),
-            path,
-            true,
-            method,
-            rangeHeader,
-            nonce,
-            12000,
-        )
-        val code = tConn.responseCode
-        if (code in 200..399) {
-            try {
-                verifyTunnelProofOrThrow(tConn, nonce, pathOnly)
-            } catch (sec: Throwable) {
-                tConn.disconnect()
+            } catch (sec: SecurityException) {
+                lanConn.disconnect()
                 throw sec
+            } catch (err: Throwable) {
+                lanConn.disconnect()
+                lanFailureTag = redactedErrorTag(err)
             }
+            recordLanFailure(clockMs())
+            lastFailoverDiagnostic = "LAN->Internet $lanFailureTag"
+            val (tConn, _) = openTunnelVerifiedOrThrow(tunnelBase, path, pathOnly, method, rangeHeader)
+            return tConn to true
         }
-        return tConn to true
+
+        var tunnelFailureTag: String? = null
+        try {
+            val (tConn, code) = openTunnelVerifiedOrThrow(tunnelBase, path, pathOnly, method, rangeHeader)
+            if (code !in 500..599) {
+                return tConn to true
+            }
+            tunnelFailureTag = "[Http$code]"
+            tConn.disconnect()
+        } catch (sec: SecurityException) {
+            // Fail closed on tunnel SPKI / HMAC proof violation without falling back silently.
+            throw sec
+        } catch (err: Throwable) {
+            tunnelFailureTag = redactedErrorTag(err)
+        }
+
+        // Bidirectional failover: Tunnel failed (transport error or 5xx) -> probe LAN immediately.
+        val lanNonce = nextNonceHex()
+        val lanConn = openSingleConnection(config.baseUrl(), path, false, method, rangeHeader, lanNonce, 2500)
+        try {
+            lanConn.connect()
+            val lanCode = lanConn.responseCode
+            if (lanCode !in 500..599) {
+                recordLanHealthy()
+                lastFailoverDiagnostic = "Internet->LAN $tunnelFailureTag"
+                return lanConn to false
+            }
+            recordLanFailure(clockMs())
+            lastFailoverDiagnostic = "Internet->LAN $tunnelFailureTag [Http$lanCode]"
+            return lanConn to false
+        } catch (err: Throwable) {
+            lanConn.disconnect()
+            recordLanFailure(clockMs())
+            lastFailoverDiagnostic = "Internet->LAN $tunnelFailureTag ${redactedErrorTag(err)}"
+            throw err
+        }
     }
 
     fun fetchCatalog(maxRetries: Int = 2): CompanionCatalog {
-        preferTunnel = false
+        resetToLanPreferred()
         return withTransientRetry(maxRetries = maxRetries, sleepFn = sleepFn) { _ ->
             val (conn, _) = openAuthenticatedConnection("/api/v1/catalog")
             try {
                 val code = conn.responseCode
                 if (code in 500..599) {
-                    throw java.io.IOException("Transient companion catalog HTTP $code")
+                    throw IOException("Transient companion catalog HTTP $code")
                 }
                 if (code != 200) {
                     throw IllegalStateException("Companion catalog HTTP $code")
@@ -266,15 +359,22 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
     ): File {
         destDir.mkdirs()
         val safeName = File(item.filename).name
+        require(safeName.isNotEmpty() && safeName != "." && safeName != "..") {
+            "Invalid download filename"
+        }
         val destFile = File(destDir, safeName)
         val tmpFile = File(destDir, "$safeName.part")
         val (conn, _) = openAuthenticatedConnection(item.downloadPath)
+        var promoted = false
         try {
             val code = conn.responseCode
+            if (code in 500..599) {
+                throw IOException("Transient download HTTP $code for $safeName")
+            }
             if (code != 200) {
                 throw IllegalStateException("Download HTTP $code for $safeName")
             }
-            val total = conn.contentLengthLong.takeIf { it > 0 } ?: item.sizeBytes
+            val total = conn.contentLengthLong.takeIf { it > 0L } ?: item.sizeBytes
             val md = MessageDigest.getInstance("SHA-256")
             var written = 0L
             var lastPct = -1
@@ -287,7 +387,7 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
                         out.write(buf, 0, n)
                         md.update(buf, 0, n)
                         written += n
-                        if (total > 0) {
+                        if (total > 0L) {
                             val pct = ((written * 100L) / total).toInt().coerceIn(0, 100)
                             if (pct != lastPct) {
                                 lastPct = pct
@@ -295,28 +395,71 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
                             }
                         }
                     }
+                    out.flush()
+                    try {
+                        out.fd.sync()
+                    } catch (_: Throwable) {
+                    }
                 }
+            }
+            if (total > 0L && written != total) {
+                throw IOException("Incomplete download for $safeName: wrote $written of $total bytes")
             }
             if (item.sha256.length == 64) {
                 val actualHex = md.digest().joinToString("") { "%02x".format(it) }
                 if (!actualHex.equals(item.sha256, ignoreCase = true)) {
-                    tmpFile.delete()
                     throw SecurityException("SHA-256 mismatch for $safeName")
                 }
             }
-            if (!tmpFile.renameTo(destFile)) {
-                tmpFile.copyTo(destFile, overwrite = true)
-                tmpFile.delete()
-            }
+            promotePartFile(tmpFile, destFile)
+            promoted = true
             onProgress(100)
             return destFile
+        } catch (err: Throwable) {
+            tmpFile.delete()
+            throw err
         } finally {
+            if (!promoted && tmpFile.exists()) {
+                tmpFile.delete()
+            }
             conn.disconnect()
         }
     }
 
     companion object {
+        const val DEFAULT_LAN_RETRY_COOLDOWN_MS = 30_000L
         internal val DEFAULT_RETRY_BACKOFF_MS = longArrayOf(150L, 350L)
+
+        fun redactedErrorTag(err: Throwable): String {
+            val simple = err.javaClass.simpleName.ifBlank { "Error" }
+            return "[$simple]"
+        }
+
+        internal fun promotePartFile(tmpFile: File, destFile: File) {
+            try {
+                Files.move(
+                    tmpFile.toPath(),
+                    destFile.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE,
+                )
+                return
+            } catch (_: AtomicMoveNotSupportedException) {
+            }
+            try {
+                Files.move(
+                    tmpFile.toPath(),
+                    destFile.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                )
+                return
+            } catch (_: Throwable) {
+            }
+            if (!tmpFile.renameTo(destFile)) {
+                tmpFile.copyTo(destFile, overwrite = true)
+                tmpFile.delete()
+            }
+        }
 
         /**
          * Builds the isolated TLSv1.3 SSLContext for the Internet Tunnel.

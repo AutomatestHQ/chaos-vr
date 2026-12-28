@@ -214,4 +214,40 @@ class ChaosVrSessionControllerTest {
         session.selectPillar(ChaosPillar.LOOK)
         assertEquals(StereoWorldScene.VOXEL_BASTION_SLUG, session.activeWorld)
     }
+
+    @Test
+    fun playbackErrorRecoveryExitsVrClearsPlayingAndFormatsRedactedHints() {
+        val session = ChaosVrSessionController()
+        session.selectPillar(ChaosPillar.CINEMA)
+        session.enterVrMode()
+        session.toggleDiegeticMenu()
+        session.updateCinemaPlayback(playing = true, title = "Space Trip", channels = 6)
+
+        assertTrue(session.recoverFromPlaybackError())
+        assertFalse(session.isVrMode)
+        assertFalse(session.cinemaPlaying)
+        assertFalse(session.diegeticMenuOpen)
+        // Second call when already out of VR is idempotent and returns false.
+        assertFalse(session.recoverFromPlaybackError())
+
+        assertEquals("[MEDIA_ERROR_IO]", ChaosVrSessionController.mediaErrorTag(1, -1004))
+        assertEquals("[MEDIA_ERROR_MALFORMED]", ChaosVrSessionController.mediaErrorTag(1, -1007))
+        assertEquals("[MEDIA_ERROR_UNSUPPORTED]", ChaosVrSessionController.mediaErrorTag(1, -1010))
+        assertEquals("[MEDIA_ERROR_TIMED_OUT]", ChaosVrSessionController.mediaErrorTag(1, -110))
+        assertEquals("[MEDIA_ERROR_SERVER_DIED]", ChaosVrSessionController.mediaErrorTag(100, 0))
+        assertEquals("[MEDIA_ERROR_1_42]", ChaosVrSessionController.mediaErrorTag(1, 42))
+
+        assertEquals(
+            "Couldn't play Space Trip [OPEN_FAILED] — pick another video or retry",
+            ChaosVrSessionController.formatPlaybackErrorHint("Space Trip", "OPEN_FAILED"),
+        )
+        assertEquals(
+            "Couldn't play video [MEDIA_ERROR_IO] — pick another video or retry",
+            ChaosVrSessionController.formatPlaybackErrorHint("  ", "[MEDIA_ERROR_IO]"),
+        )
+        assertEquals(
+            "Couldn't play Space Trip — pick another video or retry",
+            ChaosVrSessionController.formatPlaybackErrorHint("Space Trip", null),
+        )
+    }
 }

@@ -500,7 +500,43 @@ class ChaosVrSessionController {
         cinemaChannels = channels
     }
 
+    /**
+     * Recovers cleanly from a playback failure: clears active playback state, closes any diegetic
+     * menu, and exits black-screen VR mode back to KidHub. Returns true if VR mode was exited.
+     */
+    fun recoverFromPlaybackError(): Boolean {
+        val wasVr = isVrMode
+        cinemaPlaying = false
+        closeDiegeticMenu()
+        if (wasVr) {
+            exitVrMode()
+        }
+        return wasVr
+    }
+
     companion object {
         const val CINEMA_WORLD_SLUG = "01-caliber-obsidian-cinema"
+
+        fun mediaErrorTag(what: Int, extra: Int): String = when (extra) {
+            -1004 -> "[MEDIA_ERROR_IO]"
+            -1007 -> "[MEDIA_ERROR_MALFORMED]"
+            -1010 -> "[MEDIA_ERROR_UNSUPPORTED]"
+            -110 -> "[MEDIA_ERROR_TIMED_OUT]"
+            else -> when (what) {
+                100 -> "[MEDIA_ERROR_SERVER_DIED]"
+                else -> "[MEDIA_ERROR_${what}_$extra]"
+            }
+        }
+
+        fun formatPlaybackErrorHint(title: String?, reasonTag: String? = null): String {
+            val cleanTitle = title?.trim()?.takeIf { it.isNotEmpty() } ?: "video"
+            val cleanTag = reasonTag?.trim()?.takeIf { it.isNotEmpty() }
+                ?.let { if (it.startsWith("[") && it.endsWith("]")) it else "[$it]" }
+            return if (cleanTag != null) {
+                "Couldn't play $cleanTitle $cleanTag — pick another video or retry"
+            } else {
+                "Couldn't play $cleanTitle — pick another video or retry"
+            }
+        }
     }
 }

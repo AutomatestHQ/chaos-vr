@@ -68,4 +68,30 @@ class CinemaLibraryManagerTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun cleanupStalePartFilesRemovesOnlyPartFilesAndHandlesMissingDirs() {
+        assertEquals(0, CinemaLibraryManager.cleanupStalePartFiles(null))
+        assertEquals(0, CinemaLibraryManager.cleanupStalePartFiles(File("/tmp/chaosvr-nonexistent-part-dir-xyz")))
+
+        val dir = Files.createTempDirectory("chaosvr-part-cleanup-test").toFile()
+        try {
+            val part1 = File(dir, "movie_a.mp4.part").apply { writeBytes(ByteArray(32)) }
+            val part2 = File(dir, "ride_b.mkv.PART").apply { writeBytes(ByteArray(16)) }
+            val video = File(dir, "finished.mp4").apply { writeBytes(ByteArray(64)) }
+            val sidecar = File(dir, "finished.cvr3d").apply { writeBytes(ByteArray(8)) }
+            val nestedDir = File(dir, "folder.part").apply { mkdirs() }
+
+            val removed = CinemaLibraryManager.cleanupStalePartFiles(dir)
+            assertEquals(2, removed)
+            assertTrue(!part1.exists())
+            assertTrue(!part2.exists())
+            assertTrue(video.exists())
+            assertTrue(sidecar.exists())
+            assertTrue(nestedDir.isDirectory)
+            assertEquals(0, CinemaLibraryManager.cleanupStalePartFiles(dir))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

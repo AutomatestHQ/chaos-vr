@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 import zipfile
 from pathlib import Path
 
@@ -63,6 +65,35 @@ class ReleaseScriptTest(unittest.TestCase):
             text = sums.read_text(encoding="utf-8")
             self.assertIn(hashlib.sha256(b"apk-content").hexdigest(), text)
             self.assertIn(hashlib.sha256(b"zip-content").hexdigest(), text)
+
+    def test_find_build_tool_prefers_35_0_0_then_highest_sorted_then_path(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sdk = Path(td) / "sdk"
+            bt34 = sdk / "build-tools" / "34.0.0"
+            bt35 = sdk / "build-tools" / "35.0.0"
+            bt36_rc = sdk / "build-tools" / "36.0.0-rc1"
+            bt36 = sdk / "build-tools" / "36.0.0"
+            bt37_empty = sdk / "build-tools" / "37.0.0"
+            for d in (bt34, bt35, bt36_rc, bt36, bt37_empty):
+                d.mkdir(parents=True)
+            for d in (bt34, bt35, bt36_rc, bt36):
+                (d / "zipalign").write_text("stub", encoding="utf-8")
+
+            with mock.patch.dict(os.environ, {"ANDROID_HOME": str(sdk)}, clear=False), \
+                 mock.patch.object(rel.shutil, "which", return_value="/usr/bin/zipalign"):
+                self.assertEqual(rel._find_build_tool("zipalign"), bt35 / "zipalign")
+
+                (bt35 / "zipalign").unlink()
+                self.assertEqual(rel._find_build_tool("zipalign"), bt36 / "zipalign")
+
+                for d in (bt34, bt36_rc, bt36):
+                    (d / "zipalign").unlink()
+                self.assertEqual(rel._find_build_tool("zipalign"), Path("/usr/bin/zipalign"))
+
+            with mock.patch.dict(os.environ, {"ANDROID_HOME": str(sdk)}, clear=False), \
+                 mock.patch.object(rel.shutil, "which", return_value=None):
+                with self.assertRaises(FileNotFoundError):
+                    rel._find_build_tool("zipalign")
 
 
 if __name__ == "__main__":

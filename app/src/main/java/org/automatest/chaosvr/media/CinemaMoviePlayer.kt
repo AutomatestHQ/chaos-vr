@@ -250,7 +250,12 @@ class CinemaMoviePlayer(
         val (attached, queued) = coordinator.attachSurface(surface)
         if (queued != null) {
             when (val req = queued.request) {
-                is PendingRequest.Local -> openLocalWithGeneration(attached, queued.generation, req)
+                is PendingRequest.Local -> openLocalWithGeneration(
+                    attached,
+                    queued.generation,
+                    req,
+                    notifyOnError = true,
+                )
                 is PendingRequest.Stream -> {
                     // Dispatch queued stream setup strictly off the GL/UI thread (never do HEAD/Range I/O on main/GL thread).
                     coordinator.dispatchIfCurrent(
@@ -298,10 +303,17 @@ class CinemaMoviePlayer(
         surface: Surface,
         gen: Long,
         req: PendingRequest.Local,
+        notifyOnError: Boolean = false,
     ): Boolean {
         if (!coordinator.isCurrent(gen)) return false
         val hasLocalFile = req.file != null && req.file.isFile
-        if (!hasLocalFile && req.uri == null) return false
+        if (!hasLocalFile && req.uri == null) {
+            if (notifyOnError && releaseIfCurrent(gen)) {
+                onError?.invoke(MediaPlayer.MEDIA_ERROR_UNKNOWN, MediaPlayer.MEDIA_ERROR_IO)
+                onStateChanged(false, null, 0)
+            }
+            return false
+        }
 
         var mp: MediaPlayer? = null
         var installed = false
@@ -329,6 +341,9 @@ class CinemaMoviePlayer(
                 safeReleaseMediaPlayer(mp)
             }
             if (releaseIfCurrent(gen)) {
+                if (notifyOnError) {
+                    onError?.invoke(MediaPlayer.MEDIA_ERROR_UNKNOWN, MediaPlayer.MEDIA_ERROR_IO)
+                }
                 onStateChanged(false, null, 0)
             }
             false
@@ -414,6 +429,7 @@ class CinemaMoviePlayer(
                 safeCloseDataSource(audioDs)
             }
             if (releaseIfCurrent(gen)) {
+                onError?.invoke(MediaPlayer.MEDIA_ERROR_UNKNOWN, MediaPlayer.MEDIA_ERROR_IO)
                 onStateChanged(false, null, 0)
             }
             false

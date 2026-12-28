@@ -27,10 +27,8 @@ val jacocoExcludes = listOf(
     "org/automatest/chaosvr/ui/TouchShieldRingView*.class",
     "org/automatest/chaosvr/ui/RestSanctuaryOverlay*.class",
     "org/automatest/chaosvr/ui/ParentDrawerView*.class",
-    "org/automatest/chaosvr/ui/CinemaHudView*.class",
     "org/automatest/chaosvr/media/SurroundAudioDecoder*.class",
     "org/automatest/chaosvr/media/CinemaMoviePlayer*.class",
-    "org/automatest/chaosvr/media/PinnedHttpsMediaDataSource*.class",
     "org/automatest/chaosvr/ui/CompanionPairDialog*.class",
 )
 
@@ -77,11 +75,11 @@ subprojects {
 
 tasks.register("jacocoCoverageGate") {
     group = "verification"
-    description = "Enforces >= 80% combined line and instruction coverage across testable Kotlin modules."
+    description = "Enforces >= 88% combined line and instruction coverage across testable Kotlin modules."
     dependsOn(subprojects.map { "${it.path}:jacocoTestReport" })
 
     doLast {
-        val minRatio = 0.80
+        val minRatio = 0.88
         var totalLineCovered = 0L
         var totalLineMissed = 0L
         var totalInstrCovered = 0L

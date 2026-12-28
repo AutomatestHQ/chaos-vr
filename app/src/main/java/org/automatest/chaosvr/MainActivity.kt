@@ -74,6 +74,8 @@ class MainActivity : Activity() {
     private var companionClient: CompanionLanClient? = null
     private var companionStatusText: String = "Companion Movies Folder: Not connected"
     private val downloadProgress = ConcurrentHashMap<String, Int>()
+    private var lastPlaybackTitle: String? = null
+    private var lastPlaybackRetry: (() -> Unit)? = null
 
     // CardoO VR Max mechanical Action Button & Touch-Shield state
     private val cardooDebouncer = CardooInputRouter.CardooKeyDebouncer()
@@ -172,9 +174,24 @@ class MainActivity : Activity() {
         moviePlayer = CinemaMoviePlayer(this, imuDriver) { playing, title, channels ->
             session.updateCinemaPlayback(playing, title, channels)
             renderer.cinemaPlayingVideo = playing
+            if (playing) {
+                runOnUiThread {
+                    if (::hubOverlay.isInitialized) {
+                        hubOverlay.hideHint()
+                    }
+                }
+            }
         }.apply {
             onVideoSizeChanged = { width, height ->
                 renderer.requestVideoFboResize(width, height)
+            }
+            onError = { what, extra ->
+                runOnUiThread {
+                    handlePlaybackFailure(
+                        title = session.cinemaNowPlaying ?: lastPlaybackTitle,
+                        reasonTag = ChaosVrSessionController.mediaErrorTag(what, extra),
+                    )
+                }
             }
             onCompletion = { finishedTitle ->
                 runOnUiThread {
@@ -259,15 +276,17 @@ class MainActivity : Activity() {
             },
             onSelectLocalMovie = { local ->
                 session.selectPillar(ChaosPillar.CINEMA)
-                playLocalMovie(local)
-                enterVrModeForActivePillar()
+                if (playLocalMovie(local)) {
+                    enterVrModeForActivePillar()
+                }
             },
             onPrepareLocalMovie = { local ->
                 session.prepareLocalMovieProfile(local.detectedStereoMode, local.videoFile.name)
                 saveCinemaPreferences()
-                playLocalMovie(local)
-                hubOverlay.showHint("Prepared 3D+ real-time profile for ${local.title}")
-                enterVrModeForActivePillar()
+                if (playLocalMovie(local)) {
+                    hubOverlay.showHint("Prepared 3D+ real-time profile for ${local.title}")
+                    enterVrModeForActivePillar()
+                }
             },
             onPickLocalMovie = ::launchMoviePicker,
             onToggleCinemaViewMode = {
@@ -373,6 +392,8 @@ class MainActivity : Activity() {
         root.addView(shieldRing, FrameLayout.LayoutParams(ringPx, ringPx, Gravity.CENTER))
 
         setContentView(root)
+        CinemaLibraryManager.cleanupStalePartFiles(moviesDir())
+        CinemaLibraryManager.cleanupStalePartFiles(experiencesDir())
         loadCinemaPreferences()
         loadSavedCompanionConfig()
         refreshLocalLibraries()
@@ -423,18 +444,28 @@ class MainActivity : Activity() {
         if (requestCode == REQ_PICK_MOVIE && resultCode == RESULT_OK) {
             val uri: Uri = data?.data ?: return
             val name = resolveDisplayName(uri)
-            persistCurrentMovieResume()
-            session.selectPillar(ChaosPillar.CINEMA)
-            session.setCinemaStereoMode(CinemaLibraryManager.detectStereoMode(name))
-            session.setActiveCinemaMediaKey(name)
-            syncCinemaParamsToRenderer()
-            moviePlayer.looping = false
-            moviePlayer.setRoomPreset(session.cinemaSurroundPreset)
-            moviePlayer.openAndPlay(
-                uri = uri,
-                title = name,
-                startPositionMs = session.resumePositionFor(name),
-            )
+            openPickedMovieUri(uri, name)
+        }
+    }
+
+    private fun openPickedMovieUri(uri: Uri, name: String) {
+        persistCurrentMovieResume()
+        lastPlaybackTitle = name
+        lastPlaybackRetry = { openPickedMovieUri(uri, name) }
+        session.selectPillar(ChaosPillar.CINEMA)
+        session.setCinemaStereoMode(CinemaLibraryManager.detectStereoMode(name))
+        session.setActiveCinemaMediaKey(name)
+        syncCinemaParamsToRenderer()
+        moviePlayer.looping = false
+        moviePlayer.setRoomPreset(session.cinemaSurroundPreset)
+        val started = moviePlayer.openAndPlay(
+            uri = uri,
+            title = name,
+            startPositionMs = session.resumePositionFor(name),
+        )
+        if (!started) {
+            handlePlaybackFailure(name, "OPEN_FAILED")
+        } else {
             syncHubData()
         }
     }
@@ -797,38 +828,72 @@ class MainActivity : Activity() {
         }
         val local = ExperienceCatalog.matchLocalFile(item, cachedLocalExperiences)
         if (local != null) {
+            lastPlaybackTitle = item.title
+            lastPlaybackRetry = {
+                session.selectExperience(item.id)
+                enterVrModeForActivePillar()
+            }
             session.setCinemaStereoMode(local.detectedStereoMode)
             syncCinemaParamsToRenderer()
             moviePlayer.looping = true
             moviePlayer.setRoomPreset(session.cinemaSurroundPreset)
-            moviePlayer.openAndPlay(file = local.videoFile, title = item.title)
+            val started = moviePlayer.openAndPlay(file = local.videoFile, title = item.title)
+            if (!started) {
+                handlePlaybackFailure(item.title, "OPEN_FAILED")
+            }
             return
         }
         val remote = ExperienceCatalog.matchCompanionItem(item, session.companionCatalog.experiences)
         if (remote != null) {
             playCompanionStream(remote)
+        } else {
+            lastPlaybackTitle = item.title
+            lastPlaybackRetry = null
+            handlePlaybackFailure(item.title, "MEDIA_MISSING")
         }
     }
 
     private fun playCompanionStream(item: CompanionMediaItem) {
-        val client = companionClient ?: return
+        val client = companionClient
+        if (client == null) {
+            lastPlaybackTitle = item.title
+            lastPlaybackRetry = null
+            handlePlaybackFailure(item.title, "COMPANION_OFFLINE")
+            return
+        }
         persistCurrentMovieResume()
         val isMovie = session.activePillar == ChaosPillar.CINEMA
+        lastPlaybackTitle = item.title
+        lastPlaybackRetry = { enterVrModeForActivePillar(streamOverride = item) }
         session.setCinemaStereoMode(item.stereoMode)
         session.setActiveCinemaMediaKey(if (isMovie) item.filename else null)
         syncCinemaParamsToRenderer()
         moviePlayer.looping = !isMovie
         moviePlayer.setRoomPreset(session.cinemaSurroundPreset)
-        moviePlayer.openAndPlayStream(
+        val started = moviePlayer.openAndPlayStream(
             dataSourceFactory = { PinnedHttpsMediaDataSource(client, item.streamPath, item.sizeBytes) },
             title = item.title,
             startPositionMs = if (isMovie) session.resumePositionFor(item.filename) else 0L,
         )
+        if (!started) {
+            handlePlaybackFailure(item.title, "STREAM_FAILED")
+        }
+    }
+
+    private fun handlePlaybackFailure(title: String?, reasonTag: String) {
+        val displayTitle = title ?: lastPlaybackTitle ?: session.cinemaNowPlaying
+        session.recoverFromPlaybackError()
+        renderer.cinemaPlayingVideo = false
+        renderer.diegeticMenuOpen = false
+        renderer.vrStereoMode = false
+        syncOverlays()
+        val hint = ChaosVrSessionController.formatPlaybackErrorHint(displayTitle, reasonTag)
+        hubOverlay.showHint(hint, lastPlaybackRetry)
     }
 
     private fun startCompanionDownload(item: CompanionMediaItem, destDir: File) {
         val client = companionClient ?: return
-        downloadProgress[item.filename] = 0
+        if (downloadProgress.putIfAbsent(item.filename, 0) != null) return
         syncHubData()
         ioPool.execute {
             try {
@@ -840,10 +905,11 @@ class MainActivity : Activity() {
                     refreshLocalLibraries()
                     audioEngine.playBeaconChime()
                 }
-            } catch (_: Throwable) {
+            } catch (err: Throwable) {
                 downloadProgress.remove(item.filename)
+                val tag = CompanionLanClient.redactedErrorTag(err)
                 runOnUiThread {
-                    hubOverlay.showHint("Download failed — check LAN / Internet connection")
+                    hubOverlay.showHint("Download failed $tag — check LAN / Internet connection")
                     syncHubData()
                 }
             }
@@ -1074,18 +1140,29 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun playLocalMovie(item: LocalMovieItem) {
+    private fun playLocalMovie(item: LocalMovieItem): Boolean {
         persistCurrentMovieResume()
+        lastPlaybackTitle = item.title
+        lastPlaybackRetry = {
+            session.selectPillar(ChaosPillar.CINEMA)
+            if (playLocalMovie(item)) {
+                enterVrModeForActivePillar()
+            }
+        }
         session.setCinemaStereoMode(item.detectedStereoMode)
         session.setActiveCinemaMediaKey(item.videoFile.name)
         syncCinemaParamsToRenderer()
         moviePlayer.looping = false
         moviePlayer.setRoomPreset(session.cinemaSurroundPreset)
-        moviePlayer.openAndPlay(
+        val started = moviePlayer.openAndPlay(
             file = item.videoFile,
             title = item.title,
             startPositionMs = session.resumePositionFor(item.videoFile.name),
         )
+        if (!started) {
+            handlePlaybackFailure(item.title, "OPEN_FAILED")
+        }
+        return started
     }
 
     private fun resolveDisplayName(uri: Uri): String = try {
