@@ -1,14 +1,22 @@
 // SPDX-License-Identifier: MIT
 package org.automatest.chaosvr.gl
 
+import android.graphics.SurfaceTexture
+import android.opengl.GLES11Ext
 import android.opengl.GLES30
 import android.opengl.GLSurfaceView
 import android.opengl.Matrix
+import android.view.Surface
+import org.automatest.chaosvr.media.CinemaStereoMode
+import org.automatest.chaosvr.media.ExperienceCatalog
 import org.automatest.chaosvr.optics.KidIpdController
+import org.automatest.chaosvr.worlds.VoxelHit
+import org.automatest.chaosvr.worlds.VoxelSandboxGrid
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 import kotlin.math.cos
@@ -39,6 +47,38 @@ class ChaosVrGlRenderer(
         private set
 
     var onSpriteDissolved: ((totalDissolved: Int) -> Unit)? = null
+    var onCinemaSurfaceReady: ((Surface) -> Unit)? = null
+
+    @Volatile var cinemaStereoMode: CinemaStereoMode = CinemaStereoMode.REALTIME_2D_TO_3D
+    @Volatile var cinemaSgsrEnabled: Boolean = true
+    @Volatile var cinemaInterpEnabled: Boolean = true
+    @Volatile var cinemaParallaxDeg: Float = 1.0f
+        set(value) {
+            field = value.coerceIn(0f, 1.5f)
+        }
+    @Volatile var cinemaPlayingVideo: Boolean = false
+    @Volatile var diegeticMenuOpen: Boolean = false
+    @Volatile var gazedDiegeticSlot: Int = 0
+        private set
+    @Volatile var gazedVoxelHit: VoxelHit? = null
+        private set
+    private var voxelSandbox: VoxelSandboxGrid? = null
+    private var voxelVbo = 0
+    private var voxelVertCount = 0
+    private var highlightCubeVbo = 0
+    private var highlightCubeVertCount = 0
+    private var diegeticOrbVbo = 0
+    private var diegeticOrbVertCount = 0
+    private var sphere360Vbo = 0
+    private var sphere360VertCount = 0
+    private var hemi180Vbo = 0
+    private var hemi180VertCount = 0
+    private var coasterProgress = 0f
+    private var lastFrameNs = System.nanoTime()
+
+    fun setVoxelSandbox(grid: VoxelSandboxGrid) {
+        voxelSandbox = grid
+    }
 
     private var surfaceWidth = 1920
     private var surfaceHeight = 1080
@@ -61,6 +101,8 @@ class ChaosVrGlRenderer(
     private var particleProgram = 0
     private var hudProgram = 0
     private var prewarpProgram = 0
+    private var cinemaOesProgram = 0
+    private var cinemaScreenProgram = 0
 
     private var skyVbo = 0
     private var staticVbo = 0
@@ -72,6 +114,24 @@ class ChaosVrGlRenderer(
     private val playerBlockVbos = mutableListOf<Pair<Int, Int>>() // vbo to vertCount
     private val playerBlockAnchors = mutableListOf<Triple<Float, Float, Float>>()
     private var hudVbo = 0
+    private var cinemaScreenVbo = 0
+    private var cinemaScreenVertCount = 0
+
+    // Real-time VR Cinema OES surface & ping-pong RGBA8 history FBOs for motion-compensated interpolation.
+    private var videoOesTex = 0
+    private var videoSurfaceTex: SurfaceTexture? = null
+    private var videoSurface: Surface? = null
+    private val videoFrameAvailable = AtomicBoolean(false)
+    private val videoStMatrix = FloatArray(16)
+    private val videoFbos = IntArray(2)
+    private val videoTexs = IntArray(2)
+    private var videoCurrIdx = 0
+    private var videoFboW = 640
+    private var videoFboH = 360
+    private var videoFboReady = false
+    private var hasValidVideoFrame = false
+    private var lastVideoFrameNs = 0L
+    private var estVideoIntervalNs = 33_333_333f
 
     // Offscreen FBO for single-pass CardoO 40mm Brown-Conrady pre-warp & subtle RGB CA.
     private var eyeFbo = 0
@@ -90,8 +150,15 @@ class ChaosVrGlRenderer(
     fun requestWorldSwitch(slug: String) {
         if (slug == activeWorldSlug) return
         activeWorldSlug = slug
+        imuDriver.setCoasterRideMode(slug == ProceduralCoasterScene.SLUG)
         fadeStartNs = System.nanoTime()
         pendingWorldSlug.set(slug)
+    }
+
+    private fun buildWorldOrSpecial(slug: String): WorldGeometry = when (slug) {
+        ProceduralCoasterScene.SLUG -> ProceduralCoasterScene.buildCoasterWorldGeometry()
+        ExperienceCatalog.PLAYER_360_WORLD_SLUG -> StereoWorldScene.buildWorld(CINEMA_WORLD_SLUG)
+        else -> StereoWorldScene.buildWorld(slug)
     }
 
     fun triggerWalkVignettePulse() {
@@ -133,11 +200,31 @@ class ChaosVrGlRenderer(
         particleProgram = buildProgram(PARTICLE_VERT, PARTICLE_FRAG)
         hudProgram = buildProgram(HUD_VERT, HUD_FRAG)
         prewarpProgram = buildProgram(HUD_VERT, PREWARP_FRAG)
+        cinemaOesProgram = buildProgram(CINEMA_OES_VERT, CINEMA_OES_FRAG)
+        cinemaScreenProgram = buildProgram(CINEMA_SCREEN_VERT, CINEMA_SCREEN_FRAG)
 
         skyVbo = uploadFloatArray(floatArrayOf(-1f, -1f, 3f, -1f, -1f, 3f))
         hudVbo = uploadFloatArray(floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, -1f, 1f, 1f, -1f, 1f))
+        val screenVerts = buildCurvedCinemaScreenMesh()
+        cinemaScreenVbo = uploadFloatArray(screenVerts)
+        cinemaScreenVertCount = screenVerts.size / 5
+        val sphereVerts = buildSphereMesh(32, 16, fullSphere = true)
+        sphere360Vbo = uploadFloatArray(sphereVerts)
+        sphere360VertCount = sphereVerts.size / 5
+        val hemiVerts = buildSphereMesh(24, 16, fullSphere = false)
+        hemi180Vbo = uploadFloatArray(hemiVerts)
+        hemi180VertCount = hemiVerts.size / 5
+        val hiVerts = StereoWorldScene.buildPlayerBlockMesh(Rgb(0.29f, 0.87f, 0.20f), 0.95f, size = 1.06f)
+        highlightCubeVbo = uploadFloatArray(hiVerts)
+        highlightCubeVertCount = hiVerts.size / StereoWorldScene.FLOATS_PER_VERTEX
+        val orbVerts = StereoWorldScene.buildPlayerBlockMesh(Rgb(1f, 1f, 1f), 0.95f, size = 0.28f)
+        diegeticOrbVbo = uploadFloatArray(orbVerts)
+        diegeticOrbVertCount = orbVerts.size / StereoWorldScene.FLOATS_PER_VERTEX
+        setupVideoFbos(videoFboW, videoFboH)
+        setupCinemaSurface()
         uploadSceneBuffers(currentScene)
         startTimeNs = System.nanoTime()
+        lastFrameNs = startTimeNs
     }
 
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
@@ -150,13 +237,35 @@ class ChaosVrGlRenderer(
         val nextSlug = pendingWorldSlug.getAndSet(null)
         if (nextSlug != null) {
             releaseSceneBuffers()
-            currentScene = StereoWorldScene.buildWorld(nextSlug)
+            currentScene = buildWorldOrSpecial(nextSlug)
             uploadSceneBuffers(currentScene)
         }
         drainPendingPlayerBlocks()
 
         val nowNs = System.nanoTime()
+        val dtS = ((nowNs - lastFrameNs) / 1_000_000_000.0f).coerceIn(0f, 0.08f)
+        lastFrameNs = nowNs
         val timeS = (nowNs - startTimeNs) / 1_000_000_000.0f
+        if (activeWorldSlug == ProceduralCoasterScene.SLUG) {
+            val pose = ProceduralCoasterScene.sampleTrack(coasterProgress)
+            coasterProgress = (coasterProgress + pose.speed * dtS) % 1f
+        }
+        if ((activeWorldSlug == CINEMA_WORLD_SLUG || activeWorldSlug == ExperienceCatalog.PLAYER_360_WORLD_SLUG) &&
+            videoFrameAvailable.getAndSet(false)
+        ) {
+            captureVideoFrameToFbo(nowNs)
+        }
+        if (activeWorldSlug == StereoWorldScene.VOXEL_BASTION_SLUG) {
+            voxelSandbox?.let { grid ->
+                if (grid.dirty || voxelVbo == 0) {
+                    if (voxelVbo != 0) GLES30.glDeleteBuffers(1, intArrayOf(voxelVbo), 0)
+                    val mesh = grid.buildCulledMesh()
+                    voxelVbo = if (mesh.isNotEmpty()) uploadFloatArray(mesh) else 0
+                    voxelVertCount = mesh.size / StereoWorldScene.FLOATS_PER_VERTEX
+                }
+            }
+        }
+        val frameBlend = computeVideoFrameBlend(nowNs)
         val fadeFrac = computeWorldFade(nowNs)
         val walkVig = computeWalkVignette(nowNs)
         val theme = currentScene.theme
@@ -168,15 +277,15 @@ class ChaosVrGlRenderer(
             val (leftVp, rightVp) = KidIpdController.computeViewports(surfaceWidth, surfaceHeight, septumGuardPx = 6)
             val halfIpdM = kidIpdMm * 0.0005f * 2.2f
             if (enableOpticalPrewarp && fboReady && eyeFbo != 0) {
-                renderPrewarpedEye(leftVp.x, leftVp.y, leftVp.width, leftVp.height, -halfIpdM, timeS, walkVig)
-                renderPrewarpedEye(rightVp.x, rightVp.y, rightVp.width, rightVp.height, +halfIpdM, timeS, walkVig)
+                renderPrewarpedEye(leftVp.x, leftVp.y, leftVp.width, leftVp.height, -halfIpdM, timeS, walkVig, frameBlend)
+                renderPrewarpedEye(rightVp.x, rightVp.y, rightVp.width, rightVp.height, +halfIpdM, timeS, walkVig, frameBlend)
             } else {
-                renderEye(leftVp.x, leftVp.y, leftVp.width, leftVp.height, -halfIpdM, timeS, showReticle = true)
-                renderEye(rightVp.x, rightVp.y, rightVp.width, rightVp.height, +halfIpdM, timeS, showReticle = true)
+                renderEye(leftVp.x, leftVp.y, leftVp.width, leftVp.height, -halfIpdM, timeS, showReticle = true, frameBlend = frameBlend)
+                renderEye(rightVp.x, rightVp.y, rightVp.width, rightVp.height, +halfIpdM, timeS, showReticle = true, frameBlend = frameBlend)
             }
             drawSeptumDivider(leftVp.width, rightVp.x)
         } else {
-            renderEye(0, 0, surfaceWidth, surfaceHeight, 0f, timeS, showReticle = false)
+            renderEye(0, 0, surfaceWidth, surfaceHeight, 0f, timeS, showReticle = false, frameBlend = frameBlend)
         }
 
         if (fadeFrac > 0.005f) {
@@ -255,10 +364,11 @@ class ChaosVrGlRenderer(
         eyeOffsetM: Float,
         timeS: Float,
         walkVig: Float,
+        frameBlend: Float,
     ) {
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, eyeFbo)
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT or GLES30.GL_DEPTH_BUFFER_BIT)
-        renderEye(0, 0, eyeFboWidth, eyeFboHeight, eyeOffsetM, timeS, showReticle = true)
+        renderEye(0, 0, eyeFboWidth, eyeFboHeight, eyeOffsetM, timeS, showReticle = true, frameBlend = frameBlend)
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
 
         GLES30.glViewport(vx, vy, vw, vh)
@@ -301,6 +411,7 @@ class ChaosVrGlRenderer(
         eyeOffsetM: Float,
         timeS: Float,
         showReticle: Boolean,
+        frameBlend: Float,
     ) {
         val theme = currentScene.theme
         val (hx, hy, hz) = theme.cameraHome
@@ -308,10 +419,26 @@ class ChaosVrGlRenderer(
         GLES30.glEnable(GLES30.GL_SCISSOR_TEST)
         GLES30.glScissor(vx, vy, vw, vh)
 
-        imuDriver.computeViewMatrix(viewMatrix, camPos, camForward, hx, hy, hz, eyeOffsetM, timeS)
+        if (activeWorldSlug == ProceduralCoasterScene.SLUG) {
+            val pose = ProceduralCoasterScene.sampleTrack(coasterProgress)
+            imuDriver.computeCoasterViewMatrix(viewMatrix, camPos, camForward, pose, eyeOffsetM)
+        } else if (activeWorldSlug == ExperienceCatalog.PLAYER_360_WORLD_SLUG) {
+            imuDriver.computeViewMatrix(viewMatrix, camPos, camForward, 0f, 0f, 0f, eyeOffsetM, timeS)
+        } else {
+            imuDriver.computeViewMatrix(viewMatrix, camPos, camForward, hx, hy, hz, eyeOffsetM, timeS)
+        }
         val aspect = vw.toFloat() / vh.coerceAtLeast(1).toFloat()
         val fovDeg = if (vrStereoMode) 76f else 66f
-        Matrix.perspectiveM(projMatrix, 0, fovDeg, aspect, 0.15f, 140f)
+        Matrix.perspectiveM(projMatrix, 0, fovDeg, aspect, 0.15f, 180f)
+
+        // Dedicated 360/VR180 spherical playback skips theater geometry entirely for max immersion & FPS.
+        if (activeWorldSlug == ExperienceCatalog.PLAYER_360_WORLD_SLUG) {
+            drawSphericalExperience(eyeOffsetM, timeS, frameBlend)
+            if (diegeticMenuOpen) drawDiegeticSwitcherRing(timeS, eyeOffsetM)
+            if (showReticle) drawEyeOverlay(gazeHot = diegeticMenuOpen)
+            GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
+            return
+        }
 
         // 1. Procedural Sky Dome (full screen behind geometry)
         GLES30.glDepthMask(false)
@@ -424,6 +551,37 @@ class ChaosVrGlRenderer(
             gazingSpriteIndex = hoveredSprite
         }
 
+        // Dynamic interactive voxel sandbox blocks in Voxel Bastion
+        if (activeWorldSlug == StereoWorldScene.VOXEL_BASTION_SLUG && voxelVbo != 0 && voxelVertCount > 0) {
+            Matrix.setIdentityM(modelMatrix, 0)
+            Matrix.multiplyMM(mvpMatrix, 0, viewMatrix, 0, modelMatrix, 0)
+            Matrix.multiplyMM(mvpMatrix, 0, projMatrix, 0, mvpMatrix, 0)
+            GLES30.glUniformMatrix4fv(mvpLoc, 1, false, mvpMatrix, 0)
+            GLES30.glUniformMatrix4fv(modelLoc, 1, false, modelMatrix, 0)
+            drawWorldVbo(voxelVbo, voxelVertCount)
+            if (eyeOffsetM <= 0f) {
+                gazedVoxelHit = voxelSandbox?.raycast(
+                    camPos[0], camPos[1], camPos[2],
+                    camForward[0], camForward[1], camForward[2],
+                    maxDist = 16f,
+                )
+            }
+            gazedVoxelHit?.let { hit ->
+                if (highlightCubeVbo != 0 && highlightCubeVertCount > 0) {
+                    Matrix.setIdentityM(modelMatrix, 0)
+                    Matrix.translateM(modelMatrix, 0, hit.blockX + 0.5f, hit.blockY + 0.5f, hit.blockZ + 0.5f)
+                    Matrix.multiplyMM(mvpMatrix, 0, viewMatrix, 0, modelMatrix, 0)
+                    Matrix.multiplyMM(mvpMatrix, 0, projMatrix, 0, mvpMatrix, 0)
+                    GLES30.glUniformMatrix4fv(mvpLoc, 1, false, mvpMatrix, 0)
+                    GLES30.glUniformMatrix4fv(modelLoc, 1, false, modelMatrix, 0)
+                    GLES30.glUniform1f(pulseLoc, 0.45f + 0.25f * sin(timeS * 5f))
+                    drawWorldVbo(highlightCubeVbo, highlightCubeVertCount)
+                }
+            }
+        } else if (eyeOffsetM <= 0f) {
+            gazedVoxelHit = null
+        }
+
         // Player-placed Voxel Bastion walls / beacons
         for (i in playerBlockVbos.indices) {
             val (vbo, vCount) = playerBlockVbos[i]
@@ -435,6 +593,11 @@ class ChaosVrGlRenderer(
             GLES30.glUniformMatrix4fv(mvpLoc, 1, false, mvpMatrix, 0)
             GLES30.glUniformMatrix4fv(modelLoc, 1, false, modelMatrix, 0)
             drawWorldVbo(vbo, vCount)
+        }
+
+        // 2b. Live curved VR Cinema Screen (2D->3D DIBR / Full-SBS, SGSR v1 super-res, optical-flow frame filling)
+        if (currentScene.theme.slug == CINEMA_WORLD_SLUG && cinemaScreenVbo != 0 && cinemaScreenVertCount > 0) {
+            drawCinemaScreen(eyeOffsetM, timeS, frameBlend)
         }
 
         // 3. Soft glowing particle field (fireflies / bubbles / snow / embers / blossoms / stars)
@@ -460,11 +623,317 @@ class ChaosVrGlRenderer(
             GLES30.glDepthMask(true)
         }
 
+        // 3b. Optional pure-GL diegetic 3D switcher ring (zero Android 2D HUD)
+        if (diegeticMenuOpen) {
+            drawDiegeticSwitcherRing(timeS, eyeOffsetM)
+        }
+
         // 4. Optional VR vignette + subtle gaze reticle per eye
         if (showReticle) {
-            drawEyeOverlay(gazeHot = gazingSpriteIndex >= 0)
+            drawEyeOverlay(gazeHot = gazingSpriteIndex >= 0 || gazedVoxelHit != null || diegeticMenuOpen)
         }
         GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
+    }
+
+    private fun setupCinemaSurface() {
+        videoSurface?.release()
+        videoSurfaceTex?.release()
+        if (videoOesTex != 0) {
+            GLES30.glDeleteTextures(1, intArrayOf(videoOesTex), 0)
+            videoOesTex = 0
+        }
+        val texIds = IntArray(1)
+        GLES30.glGenTextures(1, texIds, 0)
+        videoOesTex = texIds[0]
+        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, videoOesTex)
+        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        val st = SurfaceTexture(videoOesTex).apply {
+            setDefaultBufferSize(1280, 720)
+            setOnFrameAvailableListener { videoFrameAvailable.set(true) }
+        }
+        val surf = Surface(st)
+        videoSurfaceTex = st
+        videoSurface = surf
+        hasValidVideoFrame = false
+        lastVideoFrameNs = 0L
+        onCinemaSurfaceReady?.invoke(surf)
+    }
+
+    private fun setupVideoFbos(w: Int, h: Int) {
+        releaseVideoFbos()
+        GLES30.glGenFramebuffers(2, videoFbos, 0)
+        GLES30.glGenTextures(2, videoTexs, 0)
+        var ok = true
+        for (i in 0..1) {
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, videoTexs[i])
+            GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA, w, h, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, videoFbos[i])
+            GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, videoTexs[i], 0)
+            if (GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER) != GLES30.GL_FRAMEBUFFER_COMPLETE) {
+                ok = false
+            }
+        }
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        videoFboW = w
+        videoFboH = h
+        videoFboReady = ok
+        if (!ok) releaseVideoFbos()
+    }
+
+    private fun releaseVideoFbos() {
+        videoFboReady = false
+        for (i in 0..1) {
+            if (videoFbos[i] != 0) GLES30.glDeleteFramebuffers(1, intArrayOf(videoFbos[i]), 0)
+            if (videoTexs[i] != 0) GLES30.glDeleteTextures(1, intArrayOf(videoTexs[i]), 0)
+            videoFbos[i] = 0
+            videoTexs[i] = 0
+        }
+    }
+
+    private fun captureVideoFrameToFbo(nowNs: Long) {
+        val st = videoSurfaceTex ?: return
+        try {
+            st.updateTexImage()
+            st.getTransformMatrix(videoStMatrix)
+        } catch (_: Throwable) {
+            return
+        }
+        if (!videoFboReady) return
+        if (lastVideoFrameNs != 0L) {
+            val dt = (nowNs - lastVideoFrameNs).toFloat().coerceIn(10_000_000f, 100_000_000f)
+            estVideoIntervalNs = estVideoIntervalNs * 0.78f + dt * 0.22f
+        }
+        lastVideoFrameNs = nowNs
+        videoCurrIdx = 1 - videoCurrIdx
+
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, videoFbos[videoCurrIdx])
+        GLES30.glViewport(0, 0, videoFboW, videoFboH)
+        GLES30.glDisable(GLES30.GL_DEPTH_TEST)
+        GLES30.glUseProgram(cinemaOesProgram)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, videoOesTex)
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(cinemaOesProgram, "uOesTex"), 0)
+        GLES30.glUniformMatrix4fv(GLES30.glGetUniformLocation(cinemaOesProgram, "uStMatrix"), 1, false, videoStMatrix, 0)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, hudVbo)
+        GLES30.glEnableVertexAttribArray(0)
+        GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 8, 0)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 6)
+        GLES30.glDisableVertexAttribArray(0)
+        GLES30.glEnable(GLES30.GL_DEPTH_TEST)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        hasValidVideoFrame = true
+    }
+
+    private fun computeVideoFrameBlend(nowNs: Long): Float {
+        if (!cinemaInterpEnabled || !hasValidVideoFrame || lastVideoFrameNs == 0L) return 1.0f
+        val elapsed = (nowNs - lastVideoFrameNs).toFloat()
+        return (elapsed / estVideoIntervalNs.coerceAtLeast(10_000_000f)).coerceIn(0f, 1f)
+    }
+
+    private fun drawCinemaScreen(eyeOffsetM: Float, timeS: Float, frameBlend: Float) {
+        Matrix.setIdentityM(modelMatrix, 0)
+        Matrix.multiplyMM(mvpMatrix, 0, viewMatrix, 0, modelMatrix, 0)
+        Matrix.multiplyMM(mvpMatrix, 0, projMatrix, 0, mvpMatrix, 0)
+
+        val eyeSign = when {
+            !vrStereoMode -> 0f
+            eyeOffsetM < 0f -> -1f
+            eyeOffsetM > 0f -> 1f
+            else -> 0f
+        }
+        val prevIdx = 1 - videoCurrIdx
+        GLES30.glUseProgram(cinemaScreenProgram)
+        GLES30.glUniformMatrix4fv(GLES30.glGetUniformLocation(cinemaScreenProgram, "uMvp"), 1, false, mvpMatrix, 0)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, videoTexs[videoCurrIdx])
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(cinemaScreenProgram, "uCurrTex"), 0)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, videoTexs[prevIdx])
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(cinemaScreenProgram, "uPrevTex"), 1)
+        GLES30.glUniform2f(GLES30.glGetUniformLocation(cinemaScreenProgram, "uTexSize"), videoFboW.toFloat(), videoFboH.toFloat())
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(cinemaScreenProgram, "uBlend"), frameBlend)
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(cinemaScreenProgram, "uEye"), eyeSign)
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(cinemaScreenProgram, "uStereoMode"), cinemaStereoMode.ordinal)
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(cinemaScreenProgram, "uSgsrOn"), if (cinemaSgsrEnabled) 1 else 0)
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(cinemaScreenProgram, "uInterpOn"), if (cinemaInterpEnabled) 1 else 0)
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(cinemaScreenProgram, "uParallaxNorm"), (cinemaParallaxDeg / 1.5f) * 0.018f)
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(cinemaScreenProgram, "uHasVideo"), if (hasValidVideoFrame && cinemaPlayingVideo) 1 else 0)
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(cinemaScreenProgram, "uTime"), timeS)
+
+        val stride = 5 * 4
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, cinemaScreenVbo)
+        GLES30.glEnableVertexAttribArray(0)
+        GLES30.glVertexAttribPointer(0, 3, GLES30.GL_FLOAT, false, stride, 0)
+        GLES30.glEnableVertexAttribArray(1)
+        GLES30.glVertexAttribPointer(1, 2, GLES30.GL_FLOAT, false, stride, 12)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, cinemaScreenVertCount)
+        GLES30.glDisableVertexAttribArray(0)
+        GLES30.glDisableVertexAttribArray(1)
+    }
+
+    private fun drawSphericalExperience(eyeOffsetM: Float, timeS: Float, frameBlend: Float) {
+        val useHemi = cinemaStereoMode.isHemisphere180
+        val vbo = if (useHemi) hemi180Vbo else sphere360Vbo
+        val vCount = if (useHemi) hemi180VertCount else sphere360VertCount
+        if (vbo == 0 || vCount == 0) return
+
+        Matrix.setIdentityM(modelMatrix, 0)
+        Matrix.multiplyMM(mvpMatrix, 0, viewMatrix, 0, modelMatrix, 0)
+        Matrix.multiplyMM(mvpMatrix, 0, projMatrix, 0, mvpMatrix, 0)
+
+        val eyeSign = when {
+            !vrStereoMode -> 0f
+            eyeOffsetM < 0f -> -1f
+            eyeOffsetM > 0f -> 1f
+            else -> 0f
+        }
+        val prevIdx = 1 - videoCurrIdx
+        GLES30.glDisable(GLES30.GL_DEPTH_TEST)
+        GLES30.glUseProgram(cinemaScreenProgram)
+        GLES30.glUniformMatrix4fv(GLES30.glGetUniformLocation(cinemaScreenProgram, "uMvp"), 1, false, mvpMatrix, 0)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, videoTexs[videoCurrIdx])
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(cinemaScreenProgram, "uCurrTex"), 0)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, videoTexs[prevIdx])
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(cinemaScreenProgram, "uPrevTex"), 1)
+        GLES30.glUniform2f(GLES30.glGetUniformLocation(cinemaScreenProgram, "uTexSize"), videoFboW.toFloat(), videoFboH.toFloat())
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(cinemaScreenProgram, "uBlend"), frameBlend)
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(cinemaScreenProgram, "uEye"), eyeSign)
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(cinemaScreenProgram, "uStereoMode"), cinemaStereoMode.ordinal)
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(cinemaScreenProgram, "uSgsrOn"), if (cinemaSgsrEnabled) 1 else 0)
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(cinemaScreenProgram, "uInterpOn"), if (cinemaInterpEnabled) 1 else 0)
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(cinemaScreenProgram, "uParallaxNorm"), (cinemaParallaxDeg / 1.5f) * 0.018f)
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(cinemaScreenProgram, "uHasVideo"), if (hasValidVideoFrame && cinemaPlayingVideo) 1 else 0)
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(cinemaScreenProgram, "uTime"), timeS)
+
+        val stride = 5 * 4
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vbo)
+        GLES30.glEnableVertexAttribArray(0)
+        GLES30.glVertexAttribPointer(0, 3, GLES30.GL_FLOAT, false, stride, 0)
+        GLES30.glEnableVertexAttribArray(1)
+        GLES30.glVertexAttribPointer(1, 2, GLES30.GL_FLOAT, false, stride, 12)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, vCount)
+        GLES30.glDisableVertexAttribArray(0)
+        GLES30.glDisableVertexAttribArray(1)
+        GLES30.glEnable(GLES30.GL_DEPTH_TEST)
+    }
+
+    private fun drawDiegeticSwitcherRing(timeS: Float, eyeOffsetM: Float) {
+        if (diegeticOrbVbo == 0 || diegeticOrbVertCount == 0) return
+        val dist = 2.6f
+        val yawAngles = floatArrayOf(-0.45f, -0.15f, 0.15f, 0.45f)
+        val mvpLoc = GLES30.glGetUniformLocation(worldProgram, "uMvp")
+        val modelLoc = GLES30.glGetUniformLocation(worldProgram, "uModel")
+        val pulseLoc = GLES30.glGetUniformLocation(worldProgram, "uPulse")
+        GLES30.glUseProgram(worldProgram)
+        GLES30.glDisable(GLES30.GL_DEPTH_TEST)
+
+        var bestSlot = 0
+        var bestDot = -2f
+        for (i in 0..3) {
+            val a = yawAngles[i]
+            val ox = camPos[0] + sin(a) * dist
+            val oy = camPos[1] - 0.55f + sin(timeS * 2.5f + i) * 0.04f
+            val oz = camPos[2] - cos(a) * dist
+            if (eyeOffsetM <= 0f) {
+                val vx = ox - camPos[0]; val vy = oy - camPos[1]; val vz = oz - camPos[2]
+                val vl = sqrt(vx * vx + vy * vy + vz * vz).coerceAtLeast(1e-4f)
+                val dot = (vx * camForward[0] + vy * camForward[1] + vz * camForward[2]) / vl
+                if (dot > bestDot) {
+                    bestDot = dot
+                    bestSlot = i
+                }
+            }
+            val scale = if (i == gazedDiegeticSlot) 1.38f else 0.92f
+            Matrix.setIdentityM(modelMatrix, 0)
+            Matrix.translateM(modelMatrix, 0, ox, oy, oz)
+            Matrix.rotateM(modelMatrix, 0, timeS * 55f + i * 90f, 0f, 1f, 0f)
+            Matrix.scaleM(modelMatrix, 0, scale, scale, scale)
+            Matrix.multiplyMM(mvpMatrix, 0, viewMatrix, 0, modelMatrix, 0)
+            Matrix.multiplyMM(mvpMatrix, 0, projMatrix, 0, mvpMatrix, 0)
+            GLES30.glUniformMatrix4fv(mvpLoc, 1, false, mvpMatrix, 0)
+            GLES30.glUniformMatrix4fv(modelLoc, 1, false, modelMatrix, 0)
+            GLES30.glUniform1f(pulseLoc, if (i == gazedDiegeticSlot) 1.25f else 0.65f)
+            drawWorldVbo(diegeticOrbVbo, diegeticOrbVertCount)
+        }
+        if (eyeOffsetM <= 0f) gazedDiegeticSlot = bestSlot
+        GLES30.glEnable(GLES30.GL_DEPTH_TEST)
+    }
+
+    private fun buildSphereMesh(lonSegs: Int, latSegs: Int, fullSphere: Boolean): FloatArray {
+        val radius = 50f
+        val lonSpan = if (fullSphere) (2.0 * Math.PI) else Math.PI
+        val lonStart = if (fullSphere) -Math.PI else (-Math.PI * 0.5)
+        val out = FloatArray(lonSegs * latSegs * 6 * 5)
+        var k = 0
+        for (la in 0 until latSegs) {
+            val v0 = la.toFloat() / latSegs.toFloat()
+            val v1 = (la + 1).toFloat() / latSegs.toFloat()
+            val phi0 = (v0 - 0.5) * Math.PI
+            val phi1 = (v1 - 0.5) * Math.PI
+            for (lo in 0 until lonSegs) {
+                val u0 = lo.toFloat() / lonSegs.toFloat()
+                val u1 = (lo + 1).toFloat() / lonSegs.toFloat()
+                val th0 = lonStart + lonSpan * u0
+                val th1 = lonStart + lonSpan * u1
+
+                fun put(th: Double, ph: Double, u: Float, v: Float) {
+                    val cp = cos(ph).toFloat()
+                    out[k++] = (sin(th) * cp * radius).toFloat()
+                    out[k++] = (sin(ph) * radius).toFloat()
+                    out[k++] = (-cos(th) * cp * radius).toFloat()
+                    out[k++] = u
+                    out[k++] = v
+                }
+                put(th0, phi0, u0, v0)
+                put(th1, phi0, u1, v0)
+                put(th1, phi1, u1, v1)
+                put(th0, phi0, u0, v0)
+                put(th1, phi1, u1, v1)
+                put(th0, phi1, u0, v1)
+            }
+        }
+        return out
+    }
+
+    private fun buildCurvedCinemaScreenMesh(): FloatArray {
+        val segments = 16
+        val radius = 13.55f
+        val centerZ = 3.5f
+        val angMin = -0.39f
+        val angMax = 0.39f
+        val yMin = 1.15f
+        val yMax = 6.45f
+        val out = FloatArray(segments * 6 * 5)
+        var k = 0
+        for (i in 0 until segments) {
+            val u0 = i.toFloat() / segments.toFloat()
+            val u1 = (i + 1).toFloat() / segments.toFloat()
+            val a0 = angMin + (angMax - angMin) * u0
+            val a1 = angMin + (angMax - angMin) * u1
+            val x0 = sin(a0) * radius
+            val z0 = centerZ - cos(a0) * radius
+            val x1 = sin(a1) * radius
+            val z1 = centerZ - cos(a1) * radius
+
+            // Tri 1
+            out[k++] = x0; out[k++] = yMin; out[k++] = z0; out[k++] = u0; out[k++] = 0f
+            out[k++] = x1; out[k++] = yMin; out[k++] = z1; out[k++] = u1; out[k++] = 0f
+            out[k++] = x1; out[k++] = yMax; out[k++] = z1; out[k++] = u1; out[k++] = 1f
+            // Tri 2
+            out[k++] = x0; out[k++] = yMin; out[k++] = z0; out[k++] = u0; out[k++] = 0f
+            out[k++] = x1; out[k++] = yMax; out[k++] = z1; out[k++] = u1; out[k++] = 1f
+            out[k++] = x0; out[k++] = yMax; out[k++] = z0; out[k++] = u0; out[k++] = 1f
+        }
+        return out
     }
 
     private fun drawWorldVbo(vbo: Int, count: Int) {
@@ -828,6 +1297,190 @@ void main() {
     outColor = vec4(vec3(r, g, b) * vig, 1.0);
 }"""
 
+        private const val CINEMA_OES_VERT = """#version 300 es
+layout(location = 0) in vec2 aPos;
+uniform mat4 uStMatrix;
+out vec2 vUv;
+void main() {
+    vec2 baseUv = aPos * 0.5 + 0.5;
+    vUv = (uStMatrix * vec4(baseUv, 0.0, 1.0)).xy;
+    gl_Position = vec4(aPos, 0.0, 1.0);
+}"""
+
+        private const val CINEMA_OES_FRAG = """#version 300 es
+#extension GL_OES_EGL_image_external_essl3 : require
+precision mediump float;
+in vec2 vUv;
+uniform samplerExternalOES uOesTex;
+out vec4 outColor;
+void main() {
+    outColor = texture(uOesTex, clamp(vUv, 0.0, 1.0));
+}"""
+
+        private const val CINEMA_SCREEN_VERT = """#version 300 es
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec2 aUv;
+uniform mat4 uMvp;
+out vec2 vUv;
+void main() {
+    vUv = aUv;
+    gl_Position = uMvp * vec4(aPos, 1.0);
+}"""
+
+        private const val CINEMA_SCREEN_FRAG = """#version 300 es
+precision mediump float;
+in vec2 vUv;
+uniform sampler2D uCurrTex;
+uniform sampler2D uPrevTex;
+uniform vec2 uTexSize;
+uniform float uBlend;
+uniform float uEye;
+uniform int uStereoMode;
+uniform int uSgsrOn;
+uniform int uInterpOn;
+uniform float uParallaxNorm;
+uniform int uHasVideo;
+uniform float uTime;
+out vec4 outColor;
+
+float lumaOf(vec3 c) {
+    return dot(c, vec3(0.299, 0.587, 0.114));
+}
+
+vec3 demoReelFrame(vec2 uv, float t) {
+    vec3 sky = mix(vec3(0.06, 0.10, 0.22), vec3(0.04, 0.26, 0.34), smoothstep(0.35, 1.0, uv.y));
+    float sunDist = length((uv - vec2(0.5 + 0.08 * sin(t * 0.45), 0.62)) * vec2(1.75, 1.0));
+    vec3 sun = vec3(0.29, 0.87, 0.20) * smoothstep(0.24, 0.03, sunDist) * 0.95;
+    sun += vec3(0.96, 0.98, 0.92) * smoothstep(0.09, 0.02, sunDist);
+    float horizon = smoothstep(0.42, 0.40, uv.y);
+    float gridZ = 1.0 / max(0.44 - uv.y, 0.04);
+    float gx = abs(fract((uv.x - 0.5) * gridZ * 0.85) - 0.5);
+    float gy = abs(fract(gridZ * 0.35 - t * 1.1) - 0.5);
+    float gridLine = smoothstep(0.06, 0.0, min(gx, gy));
+    vec3 ground = mix(vec3(0.05, 0.08, 0.16), vec3(0.24, 0.78, 0.34), gridLine * 0.85);
+    vec3 base = mix(sky + sun, ground, horizon);
+    float bar = smoothstep(0.015, 0.0, abs(uv.x - fract(t * 0.18))) * 0.18;
+    float pill = smoothstep(0.012, 0.0, abs(uv.y - 0.12)) * step(0.18, uv.x) * step(uv.x, 0.82) * 0.35;
+    return clamp(base + vec3(bar + pill * 0.3, bar * 0.8 + pill, bar * 0.3 + pill * 0.4), 0.0, 1.0);
+}
+
+vec3 sampleVideoInterp(vec2 uv) {
+    vec2 clamped = clamp(uv, 0.0, 1.0);
+    if (uHasVideo == 0) {
+        return demoReelFrame(clamped, uTime);
+    }
+    vec3 curr = texture(uCurrTex, clamped).rgb;
+    if (uInterpOn == 0 || uBlend >= 0.99) {
+        return curr;
+    }
+    // Lightweight motion-compensated optical-flow frame fill with hard-cut reset (MAD > 0.18).
+    vec2 px = 1.0 / max(uTexSize, vec2(64.0));
+    vec2 stepUv = px * 4.0;
+    vec2 cands[5];
+    cands[0] = vec2(0.0, 0.0);
+    cands[1] = vec2(stepUv.x, 0.0);
+    cands[2] = vec2(-stepUv.x, 0.0);
+    cands[3] = vec2(0.0, stepUv.y);
+    cands[4] = vec2(0.0, -stepUv.y);
+
+    float bestMad = 9.0;
+    vec2 bestMv = vec2(0.0);
+    for (int i = 0; i < 5; i++) {
+        vec2 mv = cands[i];
+        float diff = 0.0;
+        vec3 p0 = texture(uPrevTex, clamp(clamped + mv, 0.0, 1.0)).rgb;
+        vec3 p1 = texture(uPrevTex, clamp(clamped + mv + vec2(px.x * 2.0, 0.0), 0.0, 1.0)).rgb;
+        vec3 p2 = texture(uPrevTex, clamp(clamped + mv + vec2(0.0, px.y * 2.0), 0.0, 1.0)).rgb;
+        vec3 c1 = texture(uCurrTex, clamp(clamped + vec2(px.x * 2.0, 0.0), 0.0, 1.0)).rgb;
+        vec3 c2 = texture(uCurrTex, clamp(clamped + vec2(0.0, px.y * 2.0), 0.0, 1.0)).rgb;
+        diff = (abs(lumaOf(curr - p0)) + abs(lumaOf(c1 - p1)) + abs(lumaOf(c2 - p2))) / 3.0;
+        if (diff < bestMad) {
+            bestMad = diff;
+            bestMv = mv;
+        }
+    }
+    if (bestMad > 0.18) {
+        return curr;
+    }
+    vec3 prevWarp = texture(uPrevTex, clamp(clamped + bestMv * (1.0 - uBlend), 0.0, 1.0)).rgb;
+    vec3 currWarp = texture(uCurrTex, clamp(clamped - bestMv * uBlend, 0.0, 1.0)).rgb;
+    return mix(prevWarp, currWarp, clamp(uBlend, 0.0, 1.0));
+}
+
+float depthProxy(vec2 uv, vec3 col) {
+    float hPrior = 1.0 - smoothstep(0.05, 0.95, uv.y);
+    float centerBoost = exp(-dot(uv - vec2(0.5, 0.45), uv - vec2(0.5, 0.45)) * 2.2);
+    float warm = clamp((col.r - col.b) * 0.5 + 0.5, 0.0, 1.0);
+    return clamp(0.45 * hPrior + 0.30 * centerBoost + 0.25 * warm, 0.0, 1.0);
+}
+
+vec3 sampleSgsr(vec2 uv) {
+    vec3 center = sampleVideoInterp(uv);
+    if (uSgsrOn == 0) {
+        return center;
+    }
+    vec2 px = 1.0 / max(uTexSize, vec2(64.0));
+    vec3 nw = sampleVideoInterp(uv + vec2(-px.x, -px.y));
+    vec3 ne = sampleVideoInterp(uv + vec2( px.x, -px.y));
+    vec3 sw = sampleVideoInterp(uv + vec2(-px.x,  px.y));
+    vec3 se = sampleVideoInterp(uv + vec2( px.x,  px.y));
+
+    float lC = lumaOf(center);
+    float lNW = lumaOf(nw);
+    float lNE = lumaOf(ne);
+    float lSW = lumaOf(sw);
+    float lSE = lumaOf(se);
+
+    float avg = 0.25 * (lNW + lNE + lSW + lSE);
+    float edge = abs(lNW - lSE) + abs(lNE - lSW);
+    float sharpAmt = clamp(0.55 - edge * 0.35, 0.15, 0.55);
+    vec3 minC = min(center, min(min(nw, ne), min(sw, se)));
+    vec3 maxC = max(center, max(max(nw, ne), max(sw, se)));
+    vec3 enhanced = center + (lC - avg) * sharpAmt;
+    return clamp(enhanced, minC, maxC);
+}
+
+void main() {
+    vec2 sampleUv = vUv;
+    bool isAnaglyph = (uStereoMode == 5);
+    if (uStereoMode == 1 || uStereoMode == 2 || uStereoMode == 6 || uStereoMode == 9) {
+        // FULL_SBS (1), HALF_SBS (2), VR180_SBS (6), VR360_SBS (9): left half L, right half R.
+        if (uEye > 0.5) {
+            sampleUv.x = 0.5 + vUv.x * 0.5;
+        } else {
+            sampleUv.x = vUv.x * 0.5;
+        }
+    } else if (uStereoMode == 3 || uStereoMode == 4 || uStereoMode == 8) {
+        // FULL_OU (3), HALF_OU (4), VR360_OU (8): top half L, bottom half R.
+        if (uEye > 0.5) {
+            sampleUv.y = vUv.y * 0.5;
+        } else {
+            sampleUv.y = 0.5 + vUv.y * 0.5;
+        }
+    } else if (uStereoMode == 0 && abs(uEye) > 0.5) {
+        // Real-time 2D->3D DIBR warp (<= 1.5 deg comfort cap) with background-biased disocclusion fill.
+        vec3 c0 = sampleVideoInterp(vUv);
+        float d0 = depthProxy(vUv, c0);
+        float shift = uEye * uParallaxNorm * (d0 - 0.35);
+        vec2 shifted = clamp(vec2(vUv.x - shift, vUv.y), 0.0, 1.0);
+        vec3 c1 = sampleVideoInterp(shifted);
+        float d1 = depthProxy(shifted, c1);
+        if (d1 < d0 - 0.15) {
+            sampleUv = clamp(vec2(vUv.x - shift * 0.35, vUv.y), 0.0, 1.0);
+        } else {
+            sampleUv = shifted;
+        }
+    }
+    vec3 rgb = sampleSgsr(sampleUv);
+    if (isAnaglyph) {
+        // Red-Cyan Anaglyph -> true binocular L/R eye separation with desaturated comfort tone.
+        float eyeLuma = (uEye > 0.5) ? dot(rgb.gb, vec2(0.587, 0.413)) : rgb.r;
+        rgb = mix(vec3(eyeLuma), rgb * 0.25 + vec3(eyeLuma * 0.75), 0.20);
+    }
+    outColor = vec4(clamp(rgb, 0.0, 1.0), 1.0);
+}"""
+
+        private const val CINEMA_WORLD_SLUG = "01-caliber-obsidian-cinema"
         private const val WORLD_FADE_MS = 350f
         private const val WALK_VIGNETTE_MS = 520f
     }
