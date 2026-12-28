@@ -202,11 +202,12 @@ class CompanionServerTest(unittest.TestCase):
 
             # 2. Ring buffer bounded to 40 lines and redacts tokens/JWTs/hex secrets.
             redacted = redact_tunnel_output(
-                "TUNNEL_TOKEN=abc123def456 Bearer my-secret-jwt eyJhbGciOiJIUzI1NiJ9.payload.sig 0123456789abcdef0123456789abcdef",
+                "TUNNEL_TOKEN=abc123def456 Bearer my-secret-jwt customSecretValue99 eyJhbGciOiJIUzI1NiJ9.payload.sig 0123456789abcdef0123456789abcdef",
                 secret_values=("customSecretValue99",),
             )
             self.assertNotIn("abc123def456", redacted)
             self.assertNotIn("my-secret-jwt", redacted)
+            self.assertNotIn("customSecretValue99", redacted)
             self.assertNotIn("eyJhbGciOiJIUzI1NiJ9", redacted)
             self.assertNotIn("0123456789abcdef0123456789abcdef", redacted)
 
@@ -268,9 +269,11 @@ class CompanionServerTest(unittest.TestCase):
             handler_cls = _make_handler(state)
             inst = handler_cls.__new__(handler_cls)
             for err in (BrokenPipeError("pipe"), ConnectionResetError("reset"), ssl.SSLError("eof"), OSError("closed")):
+                inst.close_connection = False
                 inst.wfile = mock.Mock()
                 inst.wfile.write.side_effect = err
                 self.assertFalse(inst._write_bytes(b"chunk"))
+                self.assertTrue(inst.close_connection)
 
 
 if __name__ == "__main__":

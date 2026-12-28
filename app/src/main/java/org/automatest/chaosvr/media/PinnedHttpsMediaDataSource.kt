@@ -13,7 +13,6 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.min
 
@@ -37,36 +36,44 @@ class SharedRangeChunkStore(
 ) : Closeable {
     private val cacheLock = Any()
     private val sizeLock = Any()
+    private val lifecycleLock = Any()
     private val cache = object : LinkedHashMap<Long, ByteArray>(maxCachedChunks, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, ByteArray>?): Boolean =
             size > maxCachedChunks
     }
     private val inFlight = ConcurrentHashMap<Long, CompletableFuture<ByteArray?>>()
     private val prefetchExecutorRef = AtomicReference<ExecutorService?>(null)
-    private val refCount = AtomicInteger(0)
+    private var refCount = 0
 
     @Volatile private var totalSize: Long = knownSizeBytes
     @Volatile private var closed = false
 
-    fun retain(): Boolean {
+    fun retain(): Boolean = synchronized(lifecycleLock) {
         if (closed) return false
-        refCount.incrementAndGet()
-        if (closed) {
-            refCount.decrementAndGet()
-            return false
-        }
-        return true
+        refCount++
+        true
     }
 
     fun releaseHandle() {
-        if (refCount.decrementAndGet() <= 0) {
-            close()
+        val shouldClose = synchronized(lifecycleLock) {
+            if (closed) return
+            refCount--
+            if (refCount <= 0) {
+                refCount = 0
+                closed = true
+                true
+            } else {
+                false
+            }
+        }
+        if (shouldClose) {
+            closeResources()
         }
     }
 
     fun isClosed(): Boolean = closed
 
-    internal fun activeHandles(): Int = refCount.get().coerceAtLeast(0)
+    internal fun activeHandles(): Int = synchronized(lifecycleLock) { refCount.coerceAtLeast(0) }
 
     internal fun cachedChunkCount(): Int = synchronized(cacheLock) { cache.size }
 
@@ -230,6 +237,7 @@ class SharedRangeChunkStore(
         }
         if (prefetchExecutorRef.compareAndSet(null, created)) {
             if (closed) {
+                prefetchExecutorRef.compareAndSet(created, null)
                 created.shutdownNow()
                 return null
             }
@@ -264,8 +272,18 @@ class SharedRangeChunkStore(
     }
 
     override fun close() {
-        if (closed) return
-        closed = true
+        val shouldClose = synchronized(lifecycleLock) {
+            if (closed) return
+            closed = true
+            refCount = 0
+            true
+        }
+        if (shouldClose) {
+            closeResources()
+        }
+    }
+
+    private fun closeResources() {
         prefetchExecutorRef.getAndSet(null)?.shutdownNow()
         val pending = inFlight.entries.toList()
         inFlight.clear()

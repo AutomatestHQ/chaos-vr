@@ -14,7 +14,6 @@ import socket
 import ssl
 import subprocess
 import threading
-import time
 import urllib.parse
 from collections import deque
 from datetime import datetime, timezone
@@ -139,11 +138,10 @@ def write_tunnel_state(
     tmp_path = cdir / f".{TUNNEL_STATE_FILENAME}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
     fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
-        try:
-            os.write(fd, raw)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
         os.chmod(tmp_path, 0o600)
         os.replace(str(tmp_path), str(path))
     except BaseException:
@@ -259,15 +257,14 @@ class CloudflaredTunnelManager:
         if mode == "named" and self.named_tunnel_url:
             with self._lock:
                 self.tunnel_url = self.named_tunnel_url
-                self._last_event = "named tunnel configured"
-            write_tunnel_state(
-                self.cert_dir,
-                self.tunnel_url,
-                mode,
-                ready=True,
-                last_event="named tunnel configured",
-            )
-            self._ready_event.set()
+                self._last_event = "named tunnel starting"
+                write_tunnel_state(
+                    self.cert_dir,
+                    self.tunnel_url,
+                    mode,
+                    ready=False,
+                    last_event="named tunnel starting",
+                )
         threading.Thread(
             target=self._supervise,
             args=(cmd, env, mode),
@@ -276,6 +273,19 @@ class CloudflaredTunnelManager:
         ).start()
         self._ready_event.wait(timeout=timeout_s)
         return self.tunnel_url
+
+    @staticmethod
+    def _terminate_proc(proc: subprocess.Popen[str] | None) -> None:
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
 
     def _supervise(self, cmd: list[str], env: dict[str, str], mode: str) -> None:
         backoff = 2.0
@@ -294,51 +304,76 @@ class CloudflaredTunnelManager:
                 with self._lock:
                     if not self._stop_event.is_set():
                         self.mode = "error"
-                try:
-                    write_tunnel_state(self.cert_dir, "", "error", ready=False, last_event=ev)
-                except OSError:
-                    pass
+                        try:
+                            write_tunnel_state(self.cert_dir, "", "error", ready=False, last_event=ev)
+                        except OSError:
+                            pass
                 self._ready_event.set()
                 return
             with self._lock:
-                self._proc = proc
+                if self._stop_event.is_set():
+                    already_stopped = True
+                else:
+                    self._proc = proc
+                    already_stopped = False
+            if already_stopped:
+                self._terminate_proc(proc)
+                return
             if proc.stdout is not None:
                 for line in proc.stdout:
+                    if self._stop_event.is_set():
+                        break
                     redacted = self.record_output_line(line)
                     if mode == "quick":
                         m = _TRYCLOUDFLARE_URL_RE.search(line)
                         if m:
                             found = m.group(0)
                             with self._lock:
+                                if self._stop_event.is_set():
+                                    break
                                 changed = found != self.tunnel_url
                                 self.tunnel_url = found
-                            if changed:
-                                write_tunnel_state(
-                                    self.cert_dir,
-                                    found,
-                                    mode,
-                                    ready=True,
-                                    last_event=redacted,
-                                )
-                            self._ready_event.set()
+                                if changed:
+                                    write_tunnel_state(
+                                        self.cert_dir,
+                                        found,
+                                        mode,
+                                        ready=True,
+                                        last_event=redacted,
+                                    )
+                                self._ready_event.set()
                     elif mode == "named" and "registered tunnel connection" in redacted.lower():
                         with self._lock:
+                            if self._stop_event.is_set():
+                                break
                             url = self.tunnel_url
-                        write_tunnel_state(
-                            self.cert_dir,
-                            url,
-                            mode,
-                            ready=bool(url),
-                            last_event=redacted,
-                        )
-                        self._ready_event.set()
+                            write_tunnel_state(
+                                self.cert_dir,
+                                url,
+                                mode,
+                                ready=bool(url),
+                                last_event=redacted,
+                            )
+                            self._ready_event.set()
                     if self._stop_event.is_set():
                         break
             rc = proc.wait()
-            if self._stop_event.is_set():
+            with self._lock:
+                if self._proc is proc:
+                    self._proc = None
+                if self._stop_event.is_set():
+                    break
+            ev_exit = self.record_output_line(f"cloudflared exited with code {rc}; restarting")
+            with self._lock:
+                if self._stop_event.is_set():
+                    break
+                self._ready_event.clear()
+                try:
+                    write_tunnel_state(self.cert_dir, self.tunnel_url, mode, ready=False, last_event=ev_exit)
+                except OSError:
+                    pass
+            if self._stop_event.wait(timeout=min(backoff, 15.0)):
                 break
-            self.record_output_line(f"cloudflared exited with code {rc}; restarting")
-            time.sleep(min(backoff, 15.0))
             backoff *= 1.5
 
     def stop(self) -> None:
@@ -346,22 +381,17 @@ class CloudflaredTunnelManager:
         with self._lock:
             proc = self._proc
             self._proc = None
-        if proc is not None and proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+        self._terminate_proc(proc)
         with self._lock:
             self.tunnel_url = ""
             self.mode = "stopped"
             self._last_event = "stopped"
             self._active_token = ""
-        self._ready_event.clear()
-        try:
-            write_tunnel_state(self.cert_dir, "", "stopped", ready=False, last_event="stopped")
-        except OSError:
-            pass
+            self._ready_event.clear()
+            try:
+                write_tunnel_state(self.cert_dir, "", "stopped", ready=False, last_event="stopped")
+            except OSError:
+                pass
 
 
 def detect_stereo_mode(filename: str) -> str:
@@ -766,6 +796,7 @@ def _make_handler(state: CompanionState) -> type[BaseHTTPRequestHandler]:
                 self.wfile.write(data)
                 return True
             except (BrokenPipeError, ConnectionResetError, ssl.SSLError, OSError):
+                self.close_connection = True
                 return False
 
         def _send_json(self, code: int, payload: dict[str, object]) -> None:

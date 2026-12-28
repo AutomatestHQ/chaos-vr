@@ -43,13 +43,18 @@ class CinemaMoviePlayerStateTest {
         assertFalse(coord.recordVideoSize(gen2, 0, 1080))
         assertEquals(3840 to 1080, coord.videoSize())
 
-        // Invalidate (release) drops prepared state and rejects gen2 callbacks.
-        val gen3 = coord.invalidate()
-        assertTrue(gen3 > gen2)
+        // InvalidateIfCurrent ignores stale tokens and only invalidates the active generation.
+        assertFalse(coord.invalidateIfCurrent(gen1))
+        assertTrue(coord.isPrepared())
+        assertTrue(coord.invalidateIfCurrent(gen2))
         assertFalse(coord.isPrepared())
         assertFalse(coord.isCurrent(gen2))
         assertNull(coord.currentTitle())
         assertEquals(0 to 0, coord.videoSize())
+
+        // Invalidate (release) advances generation again cleanly.
+        val gen4 = coord.invalidate()
+        assertTrue(gen4 > gen2)
     }
 
     @Test
@@ -63,11 +68,16 @@ class CinemaMoviePlayerStateTest {
         val q2 = coord.beginOpenOrQueue("movie-2")
         assertTrue(q2 is CinemaPlaybackCoordinator.OpenDecision.Queued)
 
-        // GL thread attaches surface -> receives latest queued request only.
+        // GL thread attaches surface -> receives latest queued request with its original generation.
         val (surf, queued) = coord.attachSurface("gl-surface-1")
         assertEquals("gl-surface-1", surf)
-        assertEquals("movie-2", queued)
+        assertEquals("movie-2", queued?.request)
+        assertEquals((q2 as CinemaPlaybackCoordinator.OpenDecision.Queued).generation, queued?.generation)
         assertTrue(coord.hasSurface())
+
+        // If release() runs after attachSurface() pops queued, queued.generation is invalidated.
+        coord.invalidate(clearPending = true)
+        assertFalse(coord.isCurrent(queued!!.generation))
 
         // Second attachSurface (e.g., EGL resume) has no pending request.
         val (surf2, queued2) = coord.attachSurface("gl-surface-2")

@@ -15,6 +15,8 @@ import java.io.File
  * clamped seek math.
  */
 class CinemaPlaybackCoordinator<S, R> {
+    data class QueuedPlay<R>(val generation: Long, val request: R)
+
     sealed class OpenDecision<out S> {
         data class Queued(val generation: Long) : OpenDecision<Nothing>()
         data class Ready<S>(val surface: S, val generation: Long) : OpenDecision<S>()
@@ -22,7 +24,7 @@ class CinemaPlaybackCoordinator<S, R> {
 
     private val lock = Any()
     private var attachedSurface: S? = null
-    private var pendingRequest: R? = null
+    private var pendingPlay: QueuedPlay<R>? = null
     private var generation: Long = 0L
     private var preparedGeneration: Long = 0L
     private var activeTitle: String? = null
@@ -31,10 +33,10 @@ class CinemaPlaybackCoordinator<S, R> {
 
     @Volatile var looping: Boolean = true
 
-    fun attachSurface(surface: S): Pair<S, R?> = synchronized(lock) {
+    fun attachSurface(surface: S): Pair<S, QueuedPlay<R>?> = synchronized(lock) {
         attachedSurface = surface
-        val queued = pendingRequest
-        pendingRequest = null
+        val queued = pendingPlay
+        pendingPlay = null
         surface to queued
     }
 
@@ -44,12 +46,14 @@ class CinemaPlaybackCoordinator<S, R> {
         generation++
         preparedGeneration = 0L
         activeTitle = null
+        videoWidth = 0
+        videoHeight = 0
         val surf = attachedSurface
         if (surf == null) {
-            pendingRequest = request
+            pendingPlay = QueuedPlay(generation, request)
             OpenDecision.Queued(generation)
         } else {
-            pendingRequest = null
+            pendingPlay = null
             OpenDecision.Ready(surf, generation)
         }
     }
@@ -85,9 +89,22 @@ class CinemaPlaybackCoordinator<S, R> {
         videoWidth = 0
         videoHeight = 0
         if (clearPending) {
-            pendingRequest = null
+            pendingPlay = null
         }
         generation
+    }
+
+    fun invalidateIfCurrent(token: Long, clearPending: Boolean = false): Boolean = synchronized(lock) {
+        if (token != generation) return false
+        generation++
+        preparedGeneration = 0L
+        activeTitle = null
+        videoWidth = 0
+        videoHeight = 0
+        if (clearPending) {
+            pendingPlay = null
+        }
+        true
     }
 
     companion object {
@@ -127,7 +144,6 @@ class CinemaMoviePlayer(
     private val playerLock = Any()
 
     private var mediaPlayer: MediaPlayer? = null
-    private var usingHrtfAudio = false
     private var activeVideoSource: MediaDataSource? = null
     private var activeAudioSource: MediaDataSource? = null
 
@@ -153,9 +169,18 @@ class CinemaMoviePlayer(
     fun attachSurface(surface: Surface) {
         val (attached, queued) = coordinator.attachSurface(surface)
         if (queued != null) {
-            when (queued) {
-                is PendingRequest.Local -> openAndPlay(queued.file, queued.uri, queued.title)
-                is PendingRequest.Stream -> openAndPlayStream(queued.dataSourceFactory, queued.title)
+            when (val req = queued.request) {
+                is PendingRequest.Local -> openLocalWithGeneration(attached, queued.generation, req)
+                is PendingRequest.Stream -> {
+                    // Dispatch queued stream setup off the GL thread to avoid blocking rendering on HEAD I/O.
+                    Thread(
+                        { openStreamWithGeneration(attached, queued.generation, req) },
+                        "chaosvr-stream-open",
+                    ).apply {
+                        isDaemon = true
+                        start()
+                    }
+                }
             }
             return
         }
@@ -175,38 +200,54 @@ class CinemaMoviePlayer(
         val hasLocalFile = file != null && file.isFile
         if (!hasLocalFile && uri == null) return false
 
+        val req = PendingRequest.Local(file, uri, title)
+        val decision = coordinator.beginOpenOrQueue(req)
+        // Release prior resources AFTER advancing generation so stale listeners cannot restart playback.
         releaseResourcesOnly()
-        val decision = coordinator.beginOpenOrQueue(PendingRequest.Local(file, uri, title))
         val ready = when (decision) {
             is CinemaPlaybackCoordinator.OpenDecision.Queued -> return true
             is CinemaPlaybackCoordinator.OpenDecision.Ready -> decision
         }
+        return openLocalWithGeneration(ready.surface, ready.generation, req)
+    }
 
-        val gen = ready.generation
+    private fun openLocalWithGeneration(
+        surface: Surface,
+        gen: Long,
+        req: PendingRequest.Local,
+    ): Boolean {
+        if (!coordinator.isCurrent(gen)) return false
+        val hasLocalFile = req.file != null && req.file.isFile
+        if (!hasLocalFile && req.uri == null) return false
+
         var mp: MediaPlayer? = null
+        var installed = false
         return try {
             mp = MediaPlayer()
             when {
-                hasLocalFile -> mp.setDataSource(requireNotNull(file).absolutePath)
-                uri != null -> mp.setDataSource(context, uri)
+                hasLocalFile -> mp.setDataSource(requireNotNull(req.file).absolutePath)
+                req.uri != null -> mp.setDataSource(context, req.uri)
             }
-            configurePlayer(mp, ready.surface, gen, title) {
+            configurePlayer(mp, surface, gen, req.title) {
                 surroundDecoder.looping = coordinator.looping
-                surroundDecoder.start(file, uri)
+                surroundDecoder.start(req.file, req.uri)
             }
-            synchronized(playerLock) {
-                if (!coordinator.isCurrent(gen)) {
-                    safeReleaseMediaPlayer(mp)
-                    return false
-                }
-                mediaPlayer = mp
+            val displaced = installPlayerIfCurrent(gen, mp, videoDs = null, audioDs = null)
+            if (displaced == null) {
+                safeReleaseMediaPlayer(mp)
+                return false
             }
+            installed = true
+            releaseDisplaced(displaced)
             mp.prepareAsync()
             true
         } catch (_: Throwable) {
-            safeReleaseMediaPlayer(mp)
-            release()
-            onStateChanged(false, null, 0)
+            if (!installed) {
+                safeReleaseMediaPlayer(mp)
+            }
+            if (releaseIfCurrent(gen)) {
+                onStateChanged(false, null, 0)
+            }
             false
         }
     }
@@ -216,57 +257,94 @@ class CinemaMoviePlayer(
      * sharing one SharedRangeChunkStore across video and audio extractors when available.
      */
     fun openAndPlayStream(dataSourceFactory: () -> MediaDataSource, title: String): Boolean {
+        val req = PendingRequest.Stream(dataSourceFactory, title)
+        val decision = coordinator.beginOpenOrQueue(req)
+        // Release prior resources AFTER advancing generation so stale listeners cannot restart playback.
         releaseResourcesOnly()
-        val decision = coordinator.beginOpenOrQueue(PendingRequest.Stream(dataSourceFactory, title))
         val ready = when (decision) {
             is CinemaPlaybackCoordinator.OpenDecision.Queued -> return true
             is CinemaPlaybackCoordinator.OpenDecision.Ready -> decision
         }
+        return openStreamWithGeneration(ready.surface, ready.generation, req)
+    }
 
-        val gen = ready.generation
+    private fun openStreamWithGeneration(
+        surface: Surface,
+        gen: Long,
+        req: PendingRequest.Stream,
+    ): Boolean {
+        if (!coordinator.isCurrent(gen)) return false
         var mp: MediaPlayer? = null
         var videoDs: MediaDataSource? = null
         var audioDs: MediaDataSource? = null
+        var installed = false
         return try {
-            videoDs = dataSourceFactory()
+            videoDs = req.dataSourceFactory()
             audioDs = if (videoDs is PinnedHttpsMediaDataSource) {
                 videoDs.forkSharedView()
             } else {
-                dataSourceFactory()
+                req.dataSourceFactory()
             }
-            synchronized(playerLock) {
-                if (!coordinator.isCurrent(gen)) {
-                    safeCloseDataSource(videoDs)
-                    safeCloseDataSource(audioDs)
-                    return false
-                }
-                activeVideoSource = videoDs
-                activeAudioSource = audioDs
+            if (!coordinator.isCurrent(gen)) {
+                safeCloseDataSource(videoDs)
+                safeCloseDataSource(audioDs)
+                return false
             }
             val streamAudio = audioDs
             mp = MediaPlayer()
             mp.setDataSource(videoDs)
-            configurePlayer(mp, ready.surface, gen, title) {
+            configurePlayer(mp, surface, gen, req.title) {
                 surroundDecoder.looping = coordinator.looping
                 surroundDecoder.startStream(streamAudio)
             }
-            synchronized(playerLock) {
-                if (!coordinator.isCurrent(gen)) {
-                    safeReleaseMediaPlayer(mp)
-                    return false
-                }
-                mediaPlayer = mp
+            val displaced = installPlayerIfCurrent(gen, mp, videoDs, audioDs)
+            if (displaced == null) {
+                safeReleaseMediaPlayer(mp)
+                safeCloseDataSource(videoDs)
+                safeCloseDataSource(audioDs)
+                return false
             }
+            installed = true
+            releaseDisplaced(displaced)
             mp.prepareAsync()
             true
         } catch (_: Throwable) {
-            safeReleaseMediaPlayer(mp)
-            safeCloseDataSource(videoDs)
-            safeCloseDataSource(audioDs)
-            release()
-            onStateChanged(false, null, 0)
+            if (!installed) {
+                safeReleaseMediaPlayer(mp)
+                safeCloseDataSource(videoDs)
+                safeCloseDataSource(audioDs)
+            }
+            if (releaseIfCurrent(gen)) {
+                onStateChanged(false, null, 0)
+            }
             false
         }
+    }
+
+    private data class DisplacedResources(
+        val mediaPlayer: MediaPlayer?,
+        val videoSource: MediaDataSource?,
+        val audioSource: MediaDataSource?,
+    )
+
+    private fun installPlayerIfCurrent(
+        gen: Long,
+        mp: MediaPlayer,
+        videoDs: MediaDataSource?,
+        audioDs: MediaDataSource?,
+    ): DisplacedResources? = synchronized(playerLock) {
+        if (!coordinator.isCurrent(gen)) return@synchronized null
+        val prev = DisplacedResources(mediaPlayer, activeVideoSource, activeAudioSource)
+        mediaPlayer = mp
+        activeVideoSource = videoDs
+        activeAudioSource = audioDs
+        prev
+    }
+
+    private fun releaseDisplaced(prev: DisplacedResources) {
+        safeReleaseMediaPlayer(prev.mediaPlayer)
+        safeCloseDataSource(prev.videoSource)
+        safeCloseDataSource(prev.audioSource)
     }
 
     private fun configurePlayer(
@@ -293,8 +371,7 @@ class CinemaMoviePlayer(
             false
         }
         mp.setOnErrorListener { _, what, extra ->
-            if (!coordinator.isCurrent(gen)) return@setOnErrorListener true
-            release()
+            if (!releaseIfCurrent(gen)) return@setOnErrorListener true
             onBufferingChanged?.invoke(false)
             onError?.invoke(what, extra)
             onStateChanged(false, null, 0)
@@ -324,9 +401,8 @@ class CinemaMoviePlayer(
                 safeReleaseMediaPlayer(prepared)
                 return@setOnPreparedListener
             }
-            usingHrtfAudio = hrtfStarted
             try {
-                if (usingHrtfAudio) {
+                if (hrtfStarted) {
                     prepared.setVolume(0f, 0f)
                 } else {
                     // Fallback volume attenuation (~ -18 dB safe floor) when codec unavailable.
@@ -336,8 +412,9 @@ class CinemaMoviePlayer(
                 prepared.start()
                 onStateChanged(true, title, surroundDecoder.channelCount())
             } catch (_: Throwable) {
-                release()
-                onStateChanged(false, null, 0)
+                if (releaseIfCurrent(gen)) {
+                    onStateChanged(false, null, 0)
+                }
             }
         }
     }
@@ -389,24 +466,23 @@ class CinemaMoviePlayer(
     }
 
     fun togglePlayPause(): Boolean {
-        return synchronized(playerLock) {
-            val mp = mediaPlayer ?: return@synchronized false
+        val nowPlaying: Boolean = synchronized(playerLock) {
+            val mp = mediaPlayer ?: return false
             try {
                 if (mp.isPlaying) {
                     mp.pause()
-                    surroundDecoder.setPaused(true)
-                    onStateChanged(false, coordinator.currentTitle(), surroundDecoder.channelCount())
                     false
                 } else {
                     mp.start()
-                    surroundDecoder.setPaused(false)
-                    onStateChanged(true, coordinator.currentTitle(), surroundDecoder.channelCount())
                     true
                 }
             } catch (_: Throwable) {
-                false
+                return false
             }
         }
+        surroundDecoder.setPaused(!nowPlaying)
+        onStateChanged(nowPlaying, coordinator.currentTitle(), surroundDecoder.channelCount())
+        return nowPlaying
     }
 
     fun isPlaying(): Boolean = synchronized(playerLock) {
@@ -422,23 +498,22 @@ class CinemaMoviePlayer(
         releaseResourcesOnly()
     }
 
+    private fun releaseIfCurrent(gen: Long): Boolean {
+        if (!coordinator.invalidateIfCurrent(gen, clearPending = false)) return false
+        releaseResourcesOnly()
+        return true
+    }
+
     private fun releaseResourcesOnly() {
         surroundDecoder.stop()
-        usingHrtfAudio = false
-        val mpToRelease: MediaPlayer?
-        val vidToClose: MediaDataSource?
-        val audToClose: MediaDataSource?
-        synchronized(playerLock) {
-            mpToRelease = mediaPlayer
+        val displaced = synchronized(playerLock) {
+            val prev = DisplacedResources(mediaPlayer, activeVideoSource, activeAudioSource)
             mediaPlayer = null
-            vidToClose = activeVideoSource
             activeVideoSource = null
-            audToClose = activeAudioSource
             activeAudioSource = null
+            prev
         }
-        safeReleaseMediaPlayer(mpToRelease)
-        safeCloseDataSource(vidToClose)
-        safeCloseDataSource(audToClose)
+        releaseDisplaced(displaced)
     }
 
     private fun safeReleaseMediaPlayer(mp: MediaPlayer?) {
