@@ -47,11 +47,13 @@ class KidHubOverlay(
     private val onSelectExperience: (VrExperienceItem) -> Unit,
     private val onStreamExperience: (VrExperienceItem, CompanionMediaItem) -> Unit,
     private val onDownloadExperience: (VrExperienceItem, CompanionMediaItem) -> Unit,
+    private val onPlaySavedExperience: (VrExperienceItem, CompanionMediaItem) -> Unit = { _, _ -> },
     private val onStreamExtraExperience: (CompanionMediaItem) -> Unit = {},
     private val onRefreshCompanion: () -> Unit = {},
     private val onConnectCompanion: () -> Unit,
     private val onStreamMovie: (CompanionMediaItem) -> Unit,
     private val onDownloadMovie: (CompanionMediaItem) -> Unit,
+    private val onPlaySavedMovie: (CompanionMediaItem) -> Unit = {},
     private val onEnhanceMovie: (CompanionMediaItem) -> Unit = {},
     private val onSelectLocalMovie: (LocalMovieItem) -> Unit,
     private val onPrepareLocalMovie: (LocalMovieItem) -> Unit = {},
@@ -71,12 +73,17 @@ class KidHubOverlay(
     private val onParentHoldStart: () -> Unit,
     private val onParentHoldEnd: () -> Unit,
     private val thumbnailLoader: MediaThumbnailLoader? = null,
-) : FrameLayout(context) {
+) : LinearLayout(context) {
     private val density = context.resources.displayMetrics.density
     private val cards = mutableListOf<WorldCardView>()
+    private val topChrome: LinearLayout
+    private val bottomCol: LinearLayout
     private val activeTitleView: TextView
     private val activeTaglineView: TextView
+    private val hintBannerRow: LinearLayout
     private val hintBanner: TextView
+    private val hintDismissBtn: TextView
+    private val activeDownloadsBannerRow: LinearLayout
     private val activeDownloadsBanner: TextView
     private val lookTab: TextView
     private val expTab: TextView
@@ -86,6 +93,7 @@ class KidHubOverlay(
     private val expPanel: LinearLayout
     private val expListRow: LinearLayout
     private val enjoyPanel: LinearLayout
+    private val cinemaContentScroll: MaxHeightScrollView
     private val companionMoviesList: LinearLayout
     private val localMoviesRow: LinearLayout
     private val companionStatusExp: TextView
@@ -95,6 +103,23 @@ class KidHubOverlay(
     private var lastExpRenderKey: String? = null
     private var lastCinemaRemoteKey: String? = null
     private var lastLocalMoviesKey: String? = null
+    private var lastActiveDownloadKeys: Set<String> = emptySet()
+    private var dismissedDownloadKeys: Set<String> = emptySet()
+
+    private class MaxHeightScrollView(context: Context) : ScrollView(context) {
+        var maxHeightPx: Int = Int.MAX_VALUE
+
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val cap = maxHeightPx.coerceAtLeast(0)
+            val hMode = MeasureSpec.getMode(heightMeasureSpec)
+            val hSize = MeasureSpec.getSize(heightMeasureSpec)
+            val bounded = if (hMode == MeasureSpec.UNSPECIFIED) cap else minOf(hSize, cap)
+            super.onMeasure(
+                widthMeasureSpec,
+                MeasureSpec.makeMeasureSpec(bounded, MeasureSpec.AT_MOST),
+            )
+        }
+    }
 
     private class DownloadSlotViews(
         val actionBtn: TextView,
@@ -109,6 +134,9 @@ class KidHubOverlay(
         val isLocalReady: Boolean = false,
         val stereoLabel: String = "",
         val baseActionLabel: String = "SAVE",
+        var isSavedReady: Boolean = isLocalReady,
+        var isDownloading: Boolean = false,
+        var hasError: Boolean = false,
     )
     private val stereoBtn: TextView
     private val viewModeBtn: TextView
@@ -123,17 +151,20 @@ class KidHubOverlay(
     private var timelineDurationMs: Long = 0L
     private var isScrubbingTimeline: Boolean = false
     private var scrubCanceled: Boolean = false
-    private var hubVisibleUi = true
+    private var lookPanelOpen = true
+    private var expPanelOpen = true
+    private var enjoyPanelOpen = true
     private var currentPillar: ChaosPillar = ChaosPillar.LOOK
     private var currentWorldSlug: String = initialWorldSlug
     private var currentExpTitle: String = ExperienceCatalog.byId(ExperienceCatalog.PROCEDURAL_COASTER_ID).title
     private var currentExpTagline: String = ExperienceCatalog.byId(ExperienceCatalog.PROCEDURAL_COASTER_ID).tagline
 
     init {
-        val padH = (16f * density).toInt()
-        val padV = (10f * density).toInt()
+        orientation = VERTICAL
+        val padH = (12f * density).toInt()
+        val padV = (4f * density).toInt()
 
-        // Top floating obsidian bar with 3-pillar switcher + Parents lock
+        // Band 1: Top floating obsidian chrome (strictly title + tabs + Parents; banners below)
         val topBar = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -142,14 +173,16 @@ class KidHubOverlay(
 
         val brandStack = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            val p = (12f * density).toInt()
-            setPadding(p, (7f * density).toInt(), (16f * density).toInt(), (7f * density).toInt())
+            val p = (10f * density).toInt()
+            setPadding(p, (3f * density).toInt(), (12f * density).toInt(), (3f * density).toInt())
             background = roundCard(Color.argb(205, 15, 23, 42), "#64748B", 16f, 1.5f)
         }
         val appTitle = TextView(context).apply {
             text = "Chaos VR"
             textSize = 10.5f
             typeface = Typeface.DEFAULT_BOLD
+            isSingleLine = true
+            ellipsize = android.text.TextUtils.TruncateAt.END
             setTextColor(Color.parseColor("#4ADE32"))
         }
         activeTitleView = TextView(context).apply {
@@ -157,11 +190,15 @@ class KidHubOverlay(
             contentDescription = "active_world_title"
             textSize = 17f
             typeface = Typeface.DEFAULT_BOLD
+            isSingleLine = true
+            ellipsize = android.text.TextUtils.TruncateAt.END
             setTextColor(Color.parseColor("#FFFFFF"))
         }
         activeTaglineView = TextView(context).apply {
             text = StereoWorldScene.themeFor(initialWorldSlug).tagline
             textSize = 11f
+            isSingleLine = true
+            ellipsize = android.text.TextUtils.TruncateAt.END
             setTextColor(Color.parseColor("#CBD5E1"))
         }
         brandStack.addView(appTitle)
@@ -169,12 +206,15 @@ class KidHubOverlay(
         brandStack.addView(activeTaglineView)
 
         lookTab = makePill("LOOK", "#3C8527", "#4ADE32", "#FFFFFF", "pillar_tab_look") {
+            lookPanelOpen = true
             onSelectPillar(ChaosPillar.LOOK)
         }
         expTab = makePill("EXPERIENCE", "#162033", "#64748B", "#FFFFFF", "pillar_tab_experience") {
+            expPanelOpen = true
             onSelectPillar(ChaosPillar.EXPERIENCE)
         }
         enjoyTab = makePill("CINEMA", "#162033", "#64748B", "#FFFFFF", "pillar_tab_cinema") {
+            enjoyPanelOpen = true
             onSelectPillar(ChaosPillar.CINEMA)
         }
 
@@ -193,13 +233,23 @@ class KidHubOverlay(
             textSize = 11.5f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#FFFFFF"))
-            gravity = Gravity.CENTER
-            maxLines = 2
+            gravity = Gravity.CENTER_VERTICAL
+            maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
-            maxWidth = (360f * density).toInt()
-            visibility = GONE
-            setPadding((12f * density).toInt(), (6f * density).toInt(), (12f * density).toInt(), (6f * density).toInt())
+            minHeight = (OverlayLayoutPolicy.MIN_DISMISS_TOUCH_DP * density).toInt()
+            setPadding((12f * density).toInt(), (4f * density).toInt(), (12f * density).toInt(), (4f * density).toInt())
             background = roundCard(Color.argb(220, 15, 23, 42), "#4ADE32", 14f, 1.5f)
+        }
+        hintDismissBtn = makeCloseBtn("hint_dismiss_btn", "#64748B") {
+            hideHint()
+        }
+        hintBannerRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = GONE
+            addView(hintBanner, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+            addView(gap(6))
+            addView(hintDismissBtn)
         }
 
         val parentBtn = makePill("PARENTS", "#0F172A", "#64748B", "#FFFFFF", "parent_lock_btn", null).apply {
@@ -218,12 +268,10 @@ class KidHubOverlay(
             }
         }
 
-        topBar.addView(brandStack)
-        topBar.addView(View(context).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) })
+        topBar.addView(brandStack, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+        topBar.addView(gap(8))
         topBar.addView(tabsWrap)
-        topBar.addView(View(context).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) })
-        topBar.addView(hintBanner)
-        topBar.addView(gap(6))
+        topBar.addView(gap(8))
         topBar.addView(parentBtn)
 
         activeDownloadsBanner = TextView(context).apply {
@@ -232,33 +280,56 @@ class KidHubOverlay(
             textSize = 10.5f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#FFFFFF"))
-            gravity = Gravity.CENTER
+            gravity = Gravity.CENTER_VERTICAL
             maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
-            visibility = GONE
+            minHeight = (OverlayLayoutPolicy.MIN_DISMISS_TOUCH_DP * density).toInt()
             setPadding((12f * density).toInt(), (4f * density).toInt(), (12f * density).toInt(), (4f * density).toInt())
             background = roundCard(Color.argb(225, 15, 23, 42), "#4ADE32", 12f, 1.4f)
         }
-        val topChrome = LinearLayout(context).apply {
+        val activeDownloadsDismissBtn = makeCloseBtn("active_downloads_dismiss_btn", "#64748B") {
+            dismissedDownloadKeys = lastActiveDownloadKeys
+            activeDownloadsBannerRow.visibility = GONE
+        }
+        activeDownloadsBannerRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = GONE
+            addView(activeDownloadsBanner, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+            addView(gap(6))
+            addView(activeDownloadsDismissBtn)
+        }
+        topChrome = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             addView(topBar, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
             addView(
-                activeDownloadsBanner,
-                LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                hintBannerRow,
+                LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
                     leftMargin = padH
                     rightMargin = padH
-                    bottomMargin = (4f * density).toInt()
+                    bottomMargin = (2f * density).toInt()
+                },
+            )
+            addView(
+                activeDownloadsBannerRow,
+                LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                    leftMargin = padH
+                    rightMargin = padH
+                    bottomMargin = (2f * density).toInt()
                 },
             )
         }
-        addView(topChrome, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.TOP))
+        addView(topChrome, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
-        // Bottom dynamic pillar container + primary CTA
-        val bottomCol = LinearLayout(context).apply {
+        // Band 2: Flexible spacer guarantees Band 3 stays strictly below topChrome
+        addView(View(context), LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
+
+        // Band 3: Bottom dynamic pillar container + primary CTA
+        bottomCol = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(0, 0, 0, (10f * density).toInt())
+            setPadding(0, 0, 0, (4f * density).toInt())
         }
 
         // 1. LOOK Panel (World Carousel + CardoO Legend)
@@ -293,11 +364,24 @@ class KidHubOverlay(
         val legend = TextView(context).apply {
             text = "Zero-HUD VR • Walk in place to move • CardoO Tap=Mine/Use • Double=Build • Vol+/-=Tool • Hold 5s=Parents"
             textSize = 10.5f
+            maxLines = 2
+            ellipsize = android.text.TextUtils.TruncateAt.END
             setTextColor(Color.parseColor("#CBD5E1"))
-            setPadding(padH, 0, padH, (6f * density).toInt())
+        }
+        val lookCloseBtn = makeCloseBtn("look_panel_close_btn", "#64748B") {
+            lookPanelOpen = false
+            syncPanelVisibility()
+        }
+        val lookFooterRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(padH, 0, padH, (2f * density).toInt())
+            addView(legend, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+            addView(gap(6))
+            addView(lookCloseBtn)
         }
         lookPanel.addView(carousel)
-        lookPanel.addView(legend)
+        lookPanel.addView(lookFooterRow)
 
         // 2. EXPERIENCE Panel (9 Curated YouTube Rides + #10 Built-in Emerald Sky Coaster + dynamic extras)
         expPanel = LinearLayout(context).apply {
@@ -325,11 +409,17 @@ class KidHubOverlay(
         val expPair = makePill("PAIR", "#162033", "#4ADE32", "#FFFFFF", "companion_connect_btn") {
             onConnectCompanion()
         }
+        val expCloseBtn = makeCloseBtn("exp_panel_close_btn", "#64748B") {
+            expPanelOpen = false
+            syncPanelVisibility()
+        }
         expHeader.addView(companionStatusExp, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
         expHeader.addView(gap(6))
         expHeader.addView(expRefresh)
         expHeader.addView(gap(6))
         expHeader.addView(expPair)
+        expHeader.addView(gap(6))
+        expHeader.addView(expCloseBtn)
 
         val expScroll = HorizontalScrollView(context).apply {
             isHorizontalScrollBarEnabled = false
@@ -347,11 +437,11 @@ class KidHubOverlay(
         enjoyPanel = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             visibility = GONE
-            setPadding(padH, 0, padH, (6f * density).toInt())
+            setPadding(padH, 0, padH, (2f * density).toInt())
         }
         val enjoyCard = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding((12f * density).toInt(), (8f * density).toInt(), (12f * density).toInt(), (8f * density).toInt())
+            setPadding((10f * density).toInt(), (4f * density).toInt(), (10f * density).toInt(), (4f * density).toInt())
             background = roundCard(Color.argb(215, 15, 23, 42), "#64748B", 16f, 1.5f)
         }
         val enjoyHeader = LinearLayout(context).apply {
@@ -375,6 +465,10 @@ class KidHubOverlay(
         val pickBtn = makePill("PICK FILE", "#162033", "#64748B", "#FFFFFF", "cinema_pick_movie_btn") {
             onPickLocalMovie()
         }
+        val enjoyCloseBtn = makeCloseBtn("enjoy_panel_close_btn", "#64748B") {
+            enjoyPanelOpen = false
+            syncPanelVisibility()
+        }
         enjoyHeader.addView(companionStatusEnjoy, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
         enjoyHeader.addView(gap(6))
         enjoyHeader.addView(enjoyRefresh)
@@ -382,15 +476,13 @@ class KidHubOverlay(
         enjoyHeader.addView(enjoyPair)
         enjoyHeader.addView(gap(6))
         enjoyHeader.addView(pickBtn)
+        enjoyHeader.addView(gap(6))
+        enjoyHeader.addView(enjoyCloseBtn)
 
-        val moviesScroll = ScrollView(context).apply {
-            layoutParams = LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, (112f * density).toInt())
-        }
         companionMoviesList = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(0, (4f * density).toInt(), 0, (4f * density).toInt())
         }
-        moviesScroll.addView(companionMoviesList)
 
         val localScroll = HorizontalScrollView(context).apply {
             isHorizontalScrollBarEnabled = false
@@ -400,6 +492,16 @@ class KidHubOverlay(
             setPadding(0, (4f * density).toInt(), 0, (4f * density).toInt())
         }
         localScroll.addView(localMoviesRow)
+
+        val cinemaContentInner = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(companionMoviesList, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+            addView(localScroll, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        }
+        cinemaContentScroll = MaxHeightScrollView(context).apply {
+            layoutParams = LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+            addView(cinemaContentInner, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        }
 
         val formatScroll = HorizontalScrollView(context).apply {
             isHorizontalScrollBarEnabled = false
@@ -483,7 +585,7 @@ class KidHubOverlay(
         val transportRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, (4f * density).toInt(), 0, (4f * density).toInt())
+            setPadding(0, 0, 0, 0)
             addView(seekBackBtn)
             addView(gap(6))
             addView(playPauseBtn)
@@ -506,8 +608,7 @@ class KidHubOverlay(
         formatScroll.addView(formatRow)
 
         enjoyCard.addView(enjoyHeader)
-        enjoyCard.addView(moviesScroll)
-        enjoyCard.addView(localScroll)
+        enjoyCard.addView(cinemaContentScroll)
         enjoyCard.addView(transportRow)
         enjoyCard.addView(formatScroll)
         enjoyPanel.addView(enjoyCard)
@@ -516,7 +617,7 @@ class KidHubOverlay(
         val ctaRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            setPadding(padH, (2f * density).toInt(), padH, 0)
+            setPadding(padH, 0, padH, 0)
         }
         playVrBtn = TextView(context).apply {
             text = "PLAY IN VR"
@@ -525,15 +626,18 @@ class KidHubOverlay(
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             setTextColor(Color.parseColor("#FFFFFF"))
-            setPadding((28f * density).toInt(), (11f * density).toInt(), (28f * density).toInt(), (11f * density).toInt())
+            setPadding((28f * density).toInt(), (10f * density).toInt(), (28f * density).toInt(), (10f * density).toInt())
             minHeight = (48f * density).toInt()
             background = roundCard(Color.parseColor("#3C8527"), "#4ADE32", 24f, 2.5f)
             setOnClickListener { onPlayVr() }
         }
         exploreButton = makePill("LOOK AROUND", "#162033", "#64748B", "#FFFFFF", "explore_window_btn") {
-            hubVisibleUi = !hubVisibleUi
-            lookPanel.visibility = if (hubVisibleUi) VISIBLE else GONE
-            exploreButton.text = if (hubVisibleUi) "LOOK AROUND" else "SHOW WORLDS"
+            when (currentPillar) {
+                ChaosPillar.LOOK -> lookPanelOpen = !lookPanelOpen
+                ChaosPillar.EXPERIENCE -> expPanelOpen = !expPanelOpen
+                ChaosPillar.CINEMA -> enjoyPanelOpen = !enjoyPanelOpen
+            }
+            syncPanelVisibility()
             onToggleExplore()
         }
         val recenterBtn = makePill("RECENTER", "#162033", "#64748B", "#CBD5E1", "recenter_btn") {
@@ -549,7 +653,44 @@ class KidHubOverlay(
         bottomCol.addView(expPanel, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         bottomCol.addView(enjoyPanel, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         bottomCol.addView(ctaRow)
-        addView(bottomCol, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.BOTTOM))
+        addView(bottomCol, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        if (enjoyPanel.visibility == VISIBLE && MeasureSpec.getMode(heightMeasureSpec) != MeasureSpec.UNSPECIFIED) {
+            val viewportH = MeasureSpec.getSize(heightMeasureSpec)
+            val availableW = (MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight).coerceAtLeast(0)
+            val usableH = (viewportH - paddingTop - paddingBottom).coerceAtLeast(0)
+            topChrome.measure(
+                MeasureSpec.makeMeasureSpec(availableW, MeasureSpec.EXACTLY),
+                MeasureSpec.makeMeasureSpec(usableH, MeasureSpec.AT_MOST),
+            )
+            cinemaContentScroll.maxHeightPx = 0
+            bottomCol.measure(
+                MeasureSpec.makeMeasureSpec(availableW, MeasureSpec.EXACTLY),
+                MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED),
+            )
+            cinemaContentScroll.maxHeightPx = OverlayLayoutPolicy.computeCinemaScrollMaxHeightPx(
+                viewportHeightPx = usableH,
+                topChromeHeightPx = topChrome.measuredHeight,
+                bottomFixedChromePx = bottomCol.measuredHeight,
+            )
+        } else {
+            cinemaContentScroll.maxHeightPx = Int.MAX_VALUE
+        }
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+    }
+
+    private fun syncPanelVisibility() {
+        lookPanel.visibility = if (currentPillar == ChaosPillar.LOOK && lookPanelOpen) VISIBLE else GONE
+        expPanel.visibility = if (currentPillar == ChaosPillar.EXPERIENCE && expPanelOpen) VISIBLE else GONE
+        enjoyPanel.visibility = if (currentPillar == ChaosPillar.CINEMA && enjoyPanelOpen) VISIBLE else GONE
+        exploreButton.visibility = VISIBLE
+        exploreButton.text = when (currentPillar) {
+            ChaosPillar.LOOK -> if (lookPanelOpen) "LOOK AROUND" else "SHOW WORLDS"
+            ChaosPillar.EXPERIENCE -> if (expPanelOpen) "LOOK AROUND" else "SHOW RIDES"
+            ChaosPillar.CINEMA -> if (enjoyPanelOpen) "LOOK AROUND" else "SHOW CINEMA"
+        }
     }
 
     fun setActivePillar(pillar: ChaosPillar) {
@@ -557,10 +698,7 @@ class KidHubOverlay(
         styleTab(lookTab, pillar == ChaosPillar.LOOK)
         styleTab(expTab, pillar == ChaosPillar.EXPERIENCE)
         styleTab(enjoyTab, pillar == ChaosPillar.CINEMA)
-        lookPanel.visibility = if (pillar == ChaosPillar.LOOK && hubVisibleUi) VISIBLE else GONE
-        expPanel.visibility = if (pillar == ChaosPillar.EXPERIENCE) VISIBLE else GONE
-        enjoyPanel.visibility = if (pillar == ChaosPillar.CINEMA) VISIBLE else GONE
-        exploreButton.visibility = if (pillar == ChaosPillar.LOOK) VISIBLE else GONE
+        syncPanelVisibility()
         playVrBtn.text = when (pillar) {
             ChaosPillar.LOOK -> "PLAY IN VR"
             ChaosPillar.EXPERIENCE -> "RIDE IN VR"
@@ -695,29 +833,33 @@ class KidHubOverlay(
                         onStreamExperience(item, remote)
                     })
                     actRow.addView(gap(4))
-                    val saveBtn = makeSmallBtn(if (local != null) "SAVED" else "SAVE", "#162033", "exp_save_${item.id}") {
-                        onDownloadExperience(item, remote)
-                    }
+                    val saveBtn = makeSmallBtn(if (local != null) "SAVED" else "SAVE", "#162033", "exp_save_${item.id}") {}
                     actRow.addView(saveBtn)
                     card.addView(actRow)
                     val (progWrap, progBar, progLbl) = makeDownloadProgressViews("exp_progress_${item.id}")
                     card.addView(progWrap)
-                    expDownloadSlots.getOrPut(DownloadProgressFormatter.downloadKey(remote.kind, remote.filename)) { mutableListOf() }.add(
-                        DownloadSlotViews(
-                            actionBtn = saveBtn,
-                            progressContainer = progWrap,
-                            progressBar = progBar,
-                            progressLabel = progLbl,
-                            statusBadge = badgeView,
-                            defaultBadgeText = badgeText,
-                            defaultBadgeColor = badgeColor,
-                            itemIndex = item.index,
-                            isExtra = false,
-                            isLocalReady = local != null,
-                            stereoLabel = item.defaultStereoMode.label,
-                            baseActionLabel = "SAVE",
-                        ),
+                    val slot = DownloadSlotViews(
+                        actionBtn = saveBtn,
+                        progressContainer = progWrap,
+                        progressBar = progBar,
+                        progressLabel = progLbl,
+                        statusBadge = badgeView,
+                        defaultBadgeText = badgeText,
+                        defaultBadgeColor = badgeColor,
+                        itemIndex = item.index,
+                        isExtra = false,
+                        isLocalReady = local != null,
+                        stereoLabel = item.defaultStereoMode.label,
+                        baseActionLabel = "SAVE",
                     )
+                    saveBtn.setOnClickListener {
+                        when (DownloadProgressFormatter.resolveSaveAction(slot.isDownloading, slot.isSavedReady, slot.hasError)) {
+                            DownloadProgressFormatter.SaveActionKind.PLAY_LOCAL -> onPlaySavedExperience(item, remote)
+                            DownloadProgressFormatter.SaveActionKind.DOWNLOAD -> onDownloadExperience(item, remote)
+                            DownloadProgressFormatter.SaveActionKind.DISABLED -> Unit
+                        }
+                    }
+                    expDownloadSlots.getOrPut(DownloadProgressFormatter.downloadKey(remote.kind, remote.filename)) { mutableListOf() }.add(slot)
                 }
                 expListRow.addView(card)
             }
@@ -779,29 +921,33 @@ class KidHubOverlay(
                 })
                 actRow.addView(gap(4))
                 val extraStub = VrExperienceItem(num, remote.id, remote.title, "custom", "Imported ride", remote.stereoMode, false)
-                val saveBtn = makeSmallBtn(if (localExtra != null) "SAVED" else "SAVE", "#162033", "exp_extra_save_${remote.id}") {
-                    onDownloadExperience(extraStub, remote)
-                }
+                val saveBtn = makeSmallBtn(if (localExtra != null) "SAVED" else "SAVE", "#162033", "exp_extra_save_${remote.id}") {}
                 actRow.addView(saveBtn)
                 card.addView(actRow)
                 val (progWrap, progBar, progLbl) = makeDownloadProgressViews("exp_extra_progress_${remote.id}")
                 card.addView(progWrap)
-                expDownloadSlots.getOrPut(DownloadProgressFormatter.downloadKey(remote.kind, remote.filename)) { mutableListOf() }.add(
-                    DownloadSlotViews(
-                        actionBtn = saveBtn,
-                        progressContainer = progWrap,
-                        progressBar = progBar,
-                        progressLabel = progLbl,
-                        statusBadge = badgeView,
-                        defaultBadgeText = badgeText,
-                        defaultBadgeColor = "#4ADE32",
-                        itemIndex = num,
-                        isExtra = true,
-                        isLocalReady = localExtra != null,
-                        stereoLabel = localExtra?.detectedStereoMode?.label ?: remote.stereoMode.label,
-                        baseActionLabel = "SAVE",
-                    ),
+                val slot = DownloadSlotViews(
+                    actionBtn = saveBtn,
+                    progressContainer = progWrap,
+                    progressBar = progBar,
+                    progressLabel = progLbl,
+                    statusBadge = badgeView,
+                    defaultBadgeText = badgeText,
+                    defaultBadgeColor = "#4ADE32",
+                    itemIndex = num,
+                    isExtra = true,
+                    isLocalReady = localExtra != null,
+                    stereoLabel = localExtra?.detectedStereoMode?.label ?: remote.stereoMode.label,
+                    baseActionLabel = "SAVE",
                 )
+                saveBtn.setOnClickListener {
+                    when (DownloadProgressFormatter.resolveSaveAction(slot.isDownloading, slot.isSavedReady, slot.hasError)) {
+                        DownloadProgressFormatter.SaveActionKind.PLAY_LOCAL -> onPlaySavedExperience(extraStub, remote)
+                        DownloadProgressFormatter.SaveActionKind.DOWNLOAD -> onDownloadExperience(extraStub, remote)
+                        DownloadProgressFormatter.SaveActionKind.DISABLED -> Unit
+                    }
+                }
+                expDownloadSlots.getOrPut(DownloadProgressFormatter.downloadKey(remote.kind, remote.filename)) { mutableListOf() }.add(slot)
                 expListRow.addView(card)
             }
         }
@@ -891,7 +1037,7 @@ class KidHubOverlay(
                     }
                     topLine.addView(makeSmallBtn(streamLabel, "#3C8527", "movie_stream_${m.id}") { onStreamMovie(m) })
                     topLine.addView(gap(5))
-                    val dlBtn = makeSmallBtn("DOWNLOAD", "#162033", "movie_dl_${m.id}") { onDownloadMovie(m) }
+                    val dlBtn = makeSmallBtn("DOWNLOAD", "#162033", "movie_dl_${m.id}") {}
                     topLine.addView(dlBtn)
                     mainCol.addView(topLine)
 
@@ -900,16 +1046,22 @@ class KidHubOverlay(
                     rowOuter.addView(mainCol)
                     companionMoviesList.addView(rowOuter)
 
-                    cinemaDownloadSlots.getOrPut(DownloadProgressFormatter.downloadKey(m.kind, m.filename)) { mutableListOf() }.add(
-                        DownloadSlotViews(
-                            actionBtn = dlBtn,
-                            progressContainer = progWrap,
-                            progressBar = progBar,
-                            progressLabel = progLbl,
-                            isLocalReady = localMovieNames.contains(m.filename.lowercase()),
-                            baseActionLabel = "DOWNLOAD",
-                        ),
+                    val slot = DownloadSlotViews(
+                        actionBtn = dlBtn,
+                        progressContainer = progWrap,
+                        progressBar = progBar,
+                        progressLabel = progLbl,
+                        isLocalReady = localMovieNames.contains(m.filename.lowercase()),
+                        baseActionLabel = "DOWNLOAD",
                     )
+                    dlBtn.setOnClickListener {
+                        when (DownloadProgressFormatter.resolveSaveAction(slot.isDownloading, slot.isSavedReady, slot.hasError)) {
+                            DownloadProgressFormatter.SaveActionKind.PLAY_LOCAL -> onPlaySavedMovie(m)
+                            DownloadProgressFormatter.SaveActionKind.DOWNLOAD -> onDownloadMovie(m)
+                            DownloadProgressFormatter.SaveActionKind.DISABLED -> Unit
+                        }
+                    }
+                    cinemaDownloadSlots.getOrPut(DownloadProgressFormatter.downloadKey(m.kind, m.filename)) { mutableListOf() }.add(slot)
                 }
             }
         }
@@ -1015,12 +1167,23 @@ class KidHubOverlay(
     }
 
     private fun updateActiveDownloadsBanner(downloadProgress: Map<String, DownloadProgressSnapshot>) {
+        val activeKeys = downloadProgress.filterValues { it.percent < 100 }.keys
+        lastActiveDownloadKeys = activeKeys.toSet()
+        if (activeKeys.isEmpty()) {
+            dismissedDownloadKeys = emptySet()
+            activeDownloadsBannerRow.visibility = GONE
+            return
+        }
+        if (OverlayLayoutPolicy.isBannerDismissed(dismissedDownloadKeys, activeKeys)) {
+            activeDownloadsBannerRow.visibility = GONE
+            return
+        }
         val text = DownloadProgressFormatter.formatBanner(downloadProgress)
         if (text == null) {
-            activeDownloadsBanner.visibility = GONE
+            activeDownloadsBannerRow.visibility = GONE
         } else {
             activeDownloadsBanner.text = text
-            activeDownloadsBanner.visibility = VISIBLE
+            activeDownloadsBannerRow.visibility = VISIBLE
         }
     }
 
@@ -1035,6 +1198,9 @@ class KidHubOverlay(
             for (slot in slots) {
                 when {
                     snap != null && snap.percent < 100 -> {
+                        slot.isDownloading = true
+                        slot.hasError = false
+                        slot.isSavedReady = false
                         slot.progressContainer.visibility = VISIBLE
                         slot.progressContainer.background = null
                         slot.progressContainer.setPadding(0, (3f * density).toInt(), 0, 0)
@@ -1050,6 +1216,9 @@ class KidHubOverlay(
                         slot.actionBtn.alpha = 0.65f
                     }
                     errTag != null -> {
+                        slot.isDownloading = false
+                        slot.hasError = true
+                        slot.isSavedReady = false
                         slot.progressContainer.visibility = VISIBLE
                         slot.progressContainer.background = roundCard(Color.parseColor("#C4162A"), "#FFFFFF", 6f, 1f)
                         val p = (3f * density).toInt()
@@ -1062,6 +1231,8 @@ class KidHubOverlay(
                         slot.actionBtn.alpha = 1.0f
                     }
                     else -> {
+                        slot.isDownloading = false
+                        slot.hasError = false
                         slot.progressContainer.visibility = GONE
                         slot.progressContainer.background = null
                         slot.progressBar.visibility = VISIBLE
@@ -1070,6 +1241,7 @@ class KidHubOverlay(
                         slot.actionBtn.isEnabled = true
                         slot.actionBtn.alpha = 1.0f
                         if (snap?.percent == 100 || slot.isLocalReady) {
+                            slot.isSavedReady = true
                             slot.actionBtn.text = "SAVED"
                             slot.statusBadge?.text = if (slot.isExtra) {
                                 "#${slot.itemIndex} OFFLINE • ${slot.stereoLabel}"
@@ -1078,6 +1250,7 @@ class KidHubOverlay(
                             }
                             slot.statusBadge?.setTextColor(Color.parseColor("#4ADE32"))
                         } else {
+                            slot.isSavedReady = false
                             slot.actionBtn.text = slot.baseActionLabel
                             slot.statusBadge?.text = slot.defaultBadgeText
                             slot.statusBadge?.setTextColor(Color.parseColor(slot.defaultBadgeColor))
@@ -1161,6 +1334,7 @@ class KidHubOverlay(
             hintBanner.text = "$message  [TAP TO RETRY]"
             // Caliber v2.0 / ADR-007 WCAG 2.2 SC 1.4.11: #C4162A alert framed with #FFFFFF (17.85:1 vs #0F172A).
             hintBanner.background = roundCard(Color.parseColor("#C4162A"), "#FFFFFF", 14f, 2f)
+            hintDismissBtn.background = roundCard(Color.parseColor("#0F172A"), "#FFFFFF", 20f, 1.5f)
             hintBanner.isClickable = true
             hintBanner.setOnClickListener {
                 hideHint()
@@ -1169,16 +1343,17 @@ class KidHubOverlay(
         } else {
             hintBanner.text = message
             hintBanner.background = roundCard(Color.argb(220, 15, 23, 42), "#4ADE32", 14f, 1.5f)
+            hintDismissBtn.background = roundCard(Color.argb(220, 15, 23, 42), "#64748B", 20f, 1.5f)
             hintBanner.isClickable = false
             hintBanner.setOnClickListener(null)
         }
-        hintBanner.visibility = VISIBLE
+        hintBannerRow.visibility = VISIBLE
     }
 
     fun hideHint() {
         hintBanner.isClickable = false
         hintBanner.setOnClickListener(null)
-        hintBanner.visibility = GONE
+        hintBannerRow.visibility = GONE
     }
 
     private fun styleTab(view: TextView, active: Boolean) {
@@ -1199,6 +1374,22 @@ class KidHubOverlay(
             1.8f,
         )
     }
+
+    private fun makeCloseBtn(a11yId: String, strokeHex: String, onClick: () -> Unit): TextView =
+        TextView(context).apply {
+            text = "✕"
+            contentDescription = a11yId
+            textSize = 14f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#FFFFFF"))
+            val sz = (OverlayLayoutPolicy.MIN_DISMISS_TOUCH_DP * density).toInt()
+            minWidth = sz
+            minHeight = sz
+            layoutParams = LinearLayout.LayoutParams(sz, sz)
+            background = roundCard(Color.argb(220, 15, 23, 42), strokeHex, 20f, 1.5f)
+            setOnClickListener { onClick() }
+        }
 
     private fun makeSmallBtn(label: String, fillHex: String, a11yId: String, onClick: () -> Unit): TextView =
         TextView(context).apply {

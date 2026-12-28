@@ -82,5 +82,18 @@ class MinecraftSurvivalVrSpecTest {
             MinecraftByoaStatus(true, "cvrmc-byoa/v1", 16, true)
         }
         assertTrue(badFallback.message!!.contains("fallbackCc0Active"))
+
+        val negMob = org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+            MinecraftByoaStatus(false, "cvrmc-byoa/v1", -1, true)
+        }
+        assertTrue(negMob.message!!.contains("0..16"))
+
+        val overMob = org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+            MinecraftByoaStatus(false, "cvrmc-byoa/v1", 17, true)
+        }
+        assertTrue(overMob.message!!.contains("0..16"))
+
+        val partialUnloaded = MinecraftByoaStatus(false, "cvrmc-byoa/v1", 16, true)
+        assertEquals(16, partialUnloaded.verifiedMobCount)
     }
 }

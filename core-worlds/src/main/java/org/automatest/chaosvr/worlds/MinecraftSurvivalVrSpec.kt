@@ -33,6 +33,10 @@ data class MinecraftByoaStatus(
                 "loaded BYOA pack must verify all $REQUIRED_CANONICAL_MOBS canonical mobs"
             }
             require(!fallbackCc0Active) { "fallbackCc0Active must be false when packLoaded is true" }
+        } else {
+            require(verifiedMobCount in 0..REQUIRED_CANONICAL_MOBS) {
+                "verifiedMobCount must be in 0..$REQUIRED_CANONICAL_MOBS when packLoaded is false"
+            }
         }
     }
 

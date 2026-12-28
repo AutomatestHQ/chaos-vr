@@ -338,6 +338,9 @@ class MainActivity : Activity() {
             onDownloadExperience = { _, remote ->
                 startCompanionDownload(remote, experiencesDir())
             },
+            onPlaySavedExperience = { item, remote ->
+                playSavedExperience(item, remote)
+            },
             onStreamExtraExperience = { remote ->
                 session.selectCustomExperience(remote.id, remote.stereoMode)
                 enterVrModeForActivePillar()
@@ -350,6 +353,9 @@ class MainActivity : Activity() {
             },
             onDownloadMovie = { remote ->
                 startCompanionDownload(remote, moviesDir())
+            },
+            onPlaySavedMovie = { remote ->
+                playSavedMovie(remote)
             },
             onEnhanceMovie = { remote ->
                 triggerRemoteEnhance("movies", remote)
@@ -1088,11 +1094,90 @@ class MainActivity : Activity() {
         hubOverlay.showHint(hint, lastPlaybackRetry)
     }
 
+    private fun playSavedExperience(item: VrExperienceItem, remote: CompanionMediaItem) {
+        refreshLocalLibraries()
+        val curated = ExperienceCatalog.ALL_EXPERIENCES.firstOrNull { !it.isBuiltInProcedural && it.id == item.id }
+        if (curated != null) {
+            val local = ExperienceCatalog.matchLocalFile(curated, cachedLocalExperiences)
+            if (local != null) {
+                session.selectExperience(curated.id)
+                hubOverlay.showHint("Already saved offline — playing ${curated.title}")
+                enterVrModeForActivePillar()
+                return
+            }
+        } else {
+            val localExtra = cachedLocalExperiences.firstOrNull {
+                it.videoFile.name.equals(remote.filename, ignoreCase = true)
+            }
+            if (localExtra != null) {
+                session.selectCustomExperience(remote.id, localExtra.detectedStereoMode)
+                hubOverlay.showHint("Already saved offline — playing ${remote.title}")
+                enterVrModeForActivePillar()
+                return
+            }
+        }
+        startCompanionDownload(remote, experiencesDir())
+    }
+
+    private fun playSavedMovie(remote: CompanionMediaItem) {
+        refreshLocalLibraries()
+        val localMovie = cachedLocalMovies.firstOrNull {
+            it.videoFile.name.equals(remote.filename, ignoreCase = true)
+        }
+        if (localMovie != null) {
+            session.selectPillar(ChaosPillar.CINEMA)
+            hubOverlay.showHint("Already saved offline — playing ${remote.title}")
+            if (playLocalMovie(localMovie)) {
+                enterVrModeForActivePillar()
+            }
+            return
+        }
+        startCompanionDownload(remote, moviesDir())
+    }
+
+    private fun playExistingOfflineItem(item: CompanionMediaItem, destDir: File, safeName: String) {
+        if (destDir.absolutePath == experiencesDir().absolutePath) {
+            val curated = ExperienceCatalog.ALL_EXPERIENCES.firstOrNull {
+                !it.isBuiltInProcedural && ExperienceCatalog.matchCompanionItem(it, listOf(item)) != null
+            }
+            if (curated != null && ExperienceCatalog.matchLocalFile(curated, cachedLocalExperiences) != null) {
+                session.selectExperience(curated.id)
+                enterVrModeForActivePillar()
+                return
+            }
+            val localExtra = cachedLocalExperiences.firstOrNull {
+                it.videoFile.name.equals(safeName, ignoreCase = true)
+            }
+            if (localExtra != null) {
+                session.selectCustomExperience(item.id, localExtra.detectedStereoMode)
+                enterVrModeForActivePillar()
+                return
+            }
+        } else {
+            val localMovie = cachedLocalMovies.firstOrNull {
+                it.videoFile.name.equals(safeName, ignoreCase = true)
+            }
+            if (localMovie != null) {
+                session.selectPillar(ChaosPillar.CINEMA)
+                if (playLocalMovie(localMovie)) {
+                    enterVrModeForActivePillar()
+                }
+            }
+        }
+    }
+
     private fun startCompanionDownload(item: CompanionMediaItem, destDir: File) {
-        val client = companionClient ?: return
         if (item.filename.contains('\\')) return
         val safeName = File(item.filename).name
         if (safeName.isEmpty() || safeName == "." || safeName == "..") return
+        val existing = File(destDir, safeName)
+        if (DownloadProgressFormatter.isExistingFileReady(existing.isFile, existing.length(), item.sizeBytes)) {
+            refreshLocalLibraries()
+            hubOverlay.showHint("Already saved offline — playing ${item.title}")
+            playExistingOfflineItem(item, destDir, safeName)
+            return
+        }
+        val client = companionClient ?: return
         val dlKey = DownloadProgressFormatter.downloadKey(item.kind, safeName)
         val attemptId = downloadAttemptSeq.incrementAndGet()
         if (activeDownloads.putIfAbsent(dlKey, attemptId) != null) return

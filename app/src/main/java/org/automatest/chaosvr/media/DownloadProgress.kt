@@ -25,8 +25,21 @@ data class DownloadProgressSnapshot(
  * Pure formatting and callback-throttling helpers for live download progress UI.
  */
 object DownloadProgressFormatter {
+    enum class SaveActionKind { PLAY_LOCAL, DOWNLOAD, DISABLED }
+
     const val MIN_CALLBACK_INTERVAL_MS = 150L
     private const val BYTES_PER_MIB = 1024.0 * 1024.0
+
+    fun isExistingFileReady(isFile: Boolean, existingLengthBytes: Long, expectedSizeBytes: Long): Boolean =
+        isFile && existingLengthBytes > 0L && (expectedSizeBytes <= 0L || existingLengthBytes == expectedSizeBytes)
+
+    fun resolveSaveAction(isDownloading: Boolean, isSavedReady: Boolean, hasError: Boolean): SaveActionKind =
+        when {
+            isDownloading -> SaveActionKind.DISABLED
+            hasError -> SaveActionKind.DOWNLOAD
+            isSavedReady -> SaveActionKind.PLAY_LOCAL
+            else -> SaveActionKind.DOWNLOAD
+        }
 
     fun shouldEmit(
         lastPercent: Int?,

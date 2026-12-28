@@ -51,12 +51,37 @@ class ParentDrawerView(
             }
         }
 
+        val headerRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
         val header = TextView(context).apply {
             text = "Parent Controls"
             textSize = 20f
             typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
             setTextColor(Color.parseColor("#FFFFFF"))
         }
+        val closeXBtn = TextView(context).apply {
+            text = "✕"
+            contentDescription = "parent_close_x_btn"
+            textSize = 18f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#FFFFFF"))
+            val sz = (48f * density).toInt()
+            minWidth = sz
+            minHeight = sz
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#0F172A"))
+                cornerRadius = 24f * density
+                setStroke((2f * density).toInt(), Color.parseColor("#64748B"))
+            }
+            setOnClickListener { onCloseLock() }
+        }
+        headerRow.addView(View(context).apply { layoutParams = LinearLayout.LayoutParams((48f * density).toInt(), 1) })
+        headerRow.addView(header, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+        headerRow.addView(closeXBtn)
 
         statusVal = TextView(context).apply {
             text = "Thermal: NOMINAL • Dad Co-Pilot: Offline Ready"
@@ -168,7 +193,7 @@ class ParentDrawerView(
         })
         actionsRow.addView(closeBtn)
 
-        card.addView(header)
+        card.addView(headerRow, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         card.addView(statusVal)
         card.addView(ipdRow)
         card.addView(parallaxRow)

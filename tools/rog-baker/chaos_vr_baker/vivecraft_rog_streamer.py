@@ -11,7 +11,6 @@ from pathlib import Path
 
 OPENTRACK_UDP_STRUCT = struct.Struct("<6d")
 HOST_VRAM_CEILING_MIB = 4740
-ROG_VRAM_GUARD_MIB = HOST_VRAM_CEILING_MIB
 HOST_THERMAL_MAX_C = 90.0
 HOST_THERMAL_GATE_TRIPPED = "HOST_THERMAL_GATE_TRIPPED"
 DUALSENSE_USB_BT_IDS: tuple[str, ...] = ("054C:0CE6", "054C:0DF2", "054C:09CC")
@@ -36,6 +35,8 @@ def quat_to_opentrack_euler_deg(q: ImuHeadQuat, yaw_zero_deg: float = 0.0) -> tu
     vals = (q.qx, q.qy, q.qz, q.qw, yaw_zero_deg)
     if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in vals):
         raise ValueError("Quaternion and yaw_zero_deg must be finite numbers")
+    if abs(yaw_zero_deg) > 360.0:
+        raise ValueError("yaw_zero_deg must be within [-360, 360] degrees")
     norm = math.hypot(q.qx, q.qy, q.qz, q.qw)
     if not math.isfinite(norm) or norm < 1e-6:
         raise ValueError("Quaternion norm must be finite and non-zero")

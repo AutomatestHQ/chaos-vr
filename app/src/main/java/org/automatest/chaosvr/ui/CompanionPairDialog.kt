@@ -3,8 +3,13 @@ package org.automatest.chaosvr.ui
 
 import android.app.AlertDialog
 import android.content.Context
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.view.Gravity
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.TextView
 import org.automatest.chaosvr.media.CompanionPairingConfig
 
 /**
@@ -20,6 +25,36 @@ object CompanionPairDialog {
     ) {
         val density = context.resources.displayMetrics.density
         val pad = (16f * density).toInt()
+        val titleRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(pad, (12f * density).toInt(), (10f * density).toInt(), (4f * density).toInt())
+        }
+        val titleText = TextView(context).apply {
+            text = "Pair Companion Computer"
+            textSize = 18f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#FFFFFF"))
+        }
+        val closeBtn = TextView(context).apply {
+            text = "✕"
+            contentDescription = "companion_pair_close_x"
+            textSize = 16f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#FFFFFF"))
+            val sz = (44f * density).toInt()
+            minWidth = sz
+            minHeight = sz
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#0F172A"))
+                cornerRadius = 22f * density
+                setStroke((1.5f * density).toInt(), Color.parseColor("#64748B"))
+            }
+        }
+        titleRow.addView(titleText, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        titleRow.addView(closeBtn)
+
         val box = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(pad, pad, pad, pad)
@@ -34,7 +69,7 @@ object CompanionPairDialog {
         box.addView(uriField)
 
         val dialog = AlertDialog.Builder(context)
-            .setTitle("Pair Companion Computer")
+            .setCustomTitle(titleRow)
             .setMessage("Paste the pinned pairing URI printed by chaos-vr-baker --serve:")
             .setView(box)
             .setPositiveButton("Connect") { _, _ ->
@@ -48,6 +83,7 @@ object CompanionPairDialog {
             }
             .setNegativeButton("Cancel", null)
             .create()
+        closeBtn.setOnClickListener { dialog.dismiss() }
         dialog.setOnShowListener {
             if (!uriField.text.isNullOrEmpty()) {
                 uriField.requestFocus()
