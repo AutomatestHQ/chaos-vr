@@ -412,14 +412,14 @@ class ChaosVrSessionController {
         markLocalMoviePrepared(localFileKey)
     }
 
-    fun markLocalMoviePrepared(fileKey: String?) {
-        val norm = CinemaPreferencesState.normalizeKey(fileKey) ?: return
+    fun markLocalMoviePrepared(fileKey: String?) = synchronized(resumeLock) {
+        val norm = CinemaPreferencesState.normalizeKey(fileKey) ?: return@synchronized
         preparedLocalMovies = (preparedLocalMovies + norm).toSortedSet()
     }
 
-    fun isLocalMoviePrepared(fileKey: String?): Boolean {
-        val norm = CinemaPreferencesState.normalizeKey(fileKey) ?: return false
-        return preparedLocalMovies.contains(norm)
+    fun isLocalMoviePrepared(fileKey: String?): Boolean = synchronized(resumeLock) {
+        val norm = CinemaPreferencesState.normalizeKey(fileKey) ?: return@synchronized false
+        preparedLocalMovies.contains(norm)
     }
 
     fun setActiveCinemaMediaKey(mediaKey: String?) {

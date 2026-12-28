@@ -85,16 +85,21 @@ def compute_server_proof(token: str, spki_sha256: str, nonce: str, request_path:
 
 
 def validate_tunnel_url(raw: str | None) -> str:
-    """Accept only clean https:// origin URLs without credentials or query strings."""
+    """Accept only clean https:// origin URLs without credentials, paths, or query strings."""
     cleaned = (raw or "").strip().rstrip("/")
     if not cleaned:
         return ""
     parsed = urllib.parse.urlsplit(cleaned)
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid HTTPS tunnel URL port: {cleaned!r}") from exc
     if (
         parsed.scheme.lower() != "https"
         or not parsed.hostname
         or parsed.username is not None
         or parsed.password is not None
+        or parsed.path
         or parsed.query
         or parsed.fragment
     ):
@@ -645,9 +650,9 @@ class CompanionState:
         if base is None:
             return None
         decoded = urllib.parse.unquote(filename)
-        if not decoded or "/" in decoded or "\\" in decoded or ".." in decoded or "\x00" in decoded:
+        if not decoded or decoded.startswith(".") or "/" in decoded or "\\" in decoded or ".." in decoded or "\x00" in decoded:
             return None
-        if decoded.startswith(".") or not _SAFE_NAME_RE.match(decoded):
+        if not _SAFE_NAME_RE.match(decoded):
             # Allow simple Unicode filenames only if strictly contained; reject control chars.
             if any(ord(ch) < 32 for ch in decoded):
                 return None

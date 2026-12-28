@@ -215,7 +215,7 @@ def verify_tunnel_health(
     try:
         with opener.open(req, timeout=timeout_s) as resp:
             status = getattr(resp, "status", 200)
-            body = resp.read().decode("utf-8", errors="replace")
+            body = resp.read(65536).decode("utf-8", errors="replace")
             resp_proof = (resp.headers.get("X-ChaosVR-Server-Proof") or "").strip().lower()
     except (
         urllib.error.HTTPError,
@@ -255,7 +255,7 @@ def verify_tunnel_health(
             "detail": "Server identity proof header missing.",
         }
     expected_proof = compute_server_proof(token, expected_pin, nonce, health_path)
-    if not hmac.compare_digest(resp_proof, expected_proof):
+    if not hmac.compare_digest(resp_proof.encode("utf-8"), expected_proof.encode("utf-8")):
         return {
             "ok": False,
             "state": "PROOF_MISMATCH",

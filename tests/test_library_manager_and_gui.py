@@ -251,8 +251,8 @@ class LibraryManagerAndGuiTest(unittest.TestCase):
                         self.status = status
                         self._body = body_bytes
                         self.headers = hdrs
-                    def read(self) -> bytes:
-                        return self._body
+                    def read(self, size: int = -1) -> bytes:
+                        return self._body if size < 0 else self._body[:size]
                     def __enter__(self):
                         return self
                     def __exit__(self, *args):

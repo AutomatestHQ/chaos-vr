@@ -77,6 +77,8 @@ class MainActivity : Activity() {
 
     // CardoO VR Max mechanical Action Button & Touch-Shield state
     private val cardooDebouncer = CardooInputRouter.CardooKeyDebouncer()
+    private val pendingLongPressKeys = mutableSetOf<Int>()
+    private val consumedLongPressKeys = mutableSetOf<Int>()
     private var lastTouchX = 0f
     private var lastTouchY = 0f
     private var draggingOrbit = false
@@ -393,6 +395,8 @@ class MainActivity : Activity() {
         handler.removeCallbacks(holdTickRunnable)
         handler.removeCallbacks(clearAbortFlashRunnable)
         handler.removeCallbacks(pendingSingleTapRunnable)
+        pendingLongPressKeys.clear()
+        consumedLongPressKeys.clear()
         if (::moviePlayer.isInitialized) {
             persistCurrentMovieResume()
             if (moviePlayer.isPlaying()) {
@@ -440,8 +444,15 @@ class MainActivity : Activity() {
             return super.onKeyDown(keyCode, event)
         }
         val repeat = event?.repeatCount ?: 0
-        if (repeat == 0 && CardooInputRouter.routeKeyLongPress(session.activePillar, keyCode) != CardooInputRouter.CardooCommand.None) {
-            event?.startTracking()
+        val hasLongPress = CardooInputRouter.routeKeyLongPress(session.activePillar, keyCode) !=
+            CardooInputRouter.CardooCommand.None
+        if (hasLongPress) {
+            if (repeat == 0) {
+                pendingLongPressKeys.add(keyCode)
+                consumedLongPressKeys.remove(keyCode)
+                event?.startTracking()
+            }
+            return true
         }
         val cmd = cardooDebouncer.routeKeyDown(
             session.activePillar,
@@ -460,7 +471,28 @@ class MainActivity : Activity() {
         if (cmd == CardooInputRouter.CardooCommand.None) {
             return super.onKeyLongPress(keyCode, event)
         }
+        pendingLongPressKeys.remove(keyCode)
+        consumedLongPressKeys.add(keyCode)
         return dispatchCardooKeyCommand(cmd, keyCode, event, repeat = 0)
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
+        if (consumedLongPressKeys.remove(keyCode)) {
+            return true
+        }
+        if (pendingLongPressKeys.remove(keyCode)) {
+            if (event?.isCanceled == true || !session.isVrMode || session.parentDrawerOpen) {
+                return true
+            }
+            val cmd = cardooDebouncer.routeKeyDown(
+                session.activePillar,
+                keyCode,
+                repeatCount = 0,
+                nowMs = System.currentTimeMillis(),
+            )
+            return dispatchCardooKeyCommand(cmd, keyCode, event, repeat = 0)
+        }
+        return super.onKeyUp(keyCode, event)
     }
 
     private fun dispatchCardooKeyCommand(
@@ -914,7 +946,7 @@ class MainActivity : Activity() {
         if (!::moviePlayer.isInitialized) return
         val posMs = moviePlayer.positionMs()
         val durMs = moviePlayer.durationMs()
-        if (posMs > 0L || (durMs > 0L && durMs - posMs <= CinemaPreferencesState.RESUME_COMPLETION_THRESHOLD_MS)) {
+        if (durMs > 0L || posMs > 0L) {
             session.recordCinemaResumePosition(key, posMs, durMs)
             saveCinemaPreferences()
         }

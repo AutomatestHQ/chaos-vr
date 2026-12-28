@@ -9,9 +9,15 @@ namespace chaosvr {
 AcousticSafetyLimiter::AcousticSafetyLimiter(double sensitivity_db_per_mw,
                                              double max_spl_dba,
                                              double stream_volume_gain01)
-    : sensitivity_db_per_mw_(std::clamp(sensitivity_db_per_mw, 70.0, 125.0)),
-      max_spl_dba_(std::clamp(max_spl_dba, 50.0, kMaxSplDba)),
-      stream_volume_gain01_(std::clamp(stream_volume_gain01, 0.0, 1.0)) {
+    : sensitivity_db_per_mw_(std::isfinite(sensitivity_db_per_mw)
+                                 ? std::clamp(sensitivity_db_per_mw, 70.0, 125.0)
+                                 : kDefaultSensitivityDbPerMw),
+      max_spl_dba_(std::isfinite(max_spl_dba)
+                       ? std::clamp(max_spl_dba, 50.0, kMaxSplDba)
+                       : kMaxSplDba),
+      stream_volume_gain01_(std::isfinite(stream_volume_gain01)
+                                ? std::clamp(stream_volume_gain01, 0.0, 1.0)
+                                : 1.0) {
     full_scale_spl_dba_ = sensitivity_db_per_mw_;
 }
 
