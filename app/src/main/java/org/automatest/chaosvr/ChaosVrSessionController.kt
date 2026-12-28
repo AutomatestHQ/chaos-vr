@@ -12,6 +12,10 @@ import org.automatest.chaosvr.media.CinemaStereoMode
 import org.automatest.chaosvr.media.CompanionCatalog
 import org.automatest.chaosvr.media.CompanionPairingConfig
 import org.automatest.chaosvr.media.ExperienceCatalog
+import org.automatest.chaosvr.media.RemotePlayImmersiveMode
+import org.automatest.chaosvr.media.RemotePlaySessionConfig
+import org.automatest.chaosvr.media.RemotePlayTargetApp
+import org.automatest.chaosvr.media.RemotePlayUpscaleTier
 import org.automatest.chaosvr.media.ResonanceHrtfAudioProcessor
 import org.automatest.chaosvr.media.WidevineTierController
 import org.automatest.chaosvr.optics.KidIpdController
@@ -94,6 +98,12 @@ class ChaosVrSessionController {
         private set
     var gazeRecenterEnabled: Boolean = false
         private set
+    var remotePlayConfig: RemotePlaySessionConfig = RemotePlaySessionConfig()
+        private set
+    var remotePlayParentWhitelisted: Boolean = false
+        private set
+    var remotePlayActive: Boolean = false
+        private set
     var cinemaImmersiveFullscreen: Boolean = false
         private set
     private val resumeLock = Any()
@@ -145,6 +155,7 @@ class ChaosVrSessionController {
 
     fun exitVrMode() {
         isVrMode = false
+        remotePlayActive = false
         parentDrawerOpen = false
         touchShield.lock()
     }
@@ -162,6 +173,7 @@ class ChaosVrSessionController {
         if (activeWorld != RestTimerPolicy.REST_SANCTUARY_WORLD) {
             preRestWorld = activeWorld
         }
+        remotePlayActive = false
         restTimer.parentTriggerRest()
         activeWorld = RestTimerPolicy.REST_SANCTUARY_WORLD
         parentDrawerOpen = false
@@ -527,6 +539,37 @@ class ChaosVrSessionController {
         else -> "WARM"
     }
 
+    fun configureRemotePlay(config: RemotePlaySessionConfig): RemotePlaySessionConfig {
+        remotePlayConfig = config.normalized(); return remotePlayConfig
+    }
+
+    fun setRemotePlayParentWhitelist(allowed: Boolean) {
+        remotePlayParentWhitelisted = allowed
+        if (!allowed) remotePlayActive = false
+    }
+
+    fun startRemotePlaySession(target: RemotePlayTargetApp = remotePlayConfig.targetApp): Boolean {
+        if (!remotePlayParentWhitelisted) return false
+        remotePlayConfig = remotePlayConfig.copy(targetApp = target).normalized()
+        remotePlayActive = true
+        enterVrMode()
+        return true
+    }
+
+    fun stopRemotePlaySession() { remotePlayActive = false }
+
+    fun cycleRemotePlayImmersiveMode(): RemotePlayImmersiveMode {
+        val all = RemotePlayImmersiveMode.entries
+        val next = all[(remotePlayConfig.immersiveMode.ordinal + 1) % all.size]
+        remotePlayConfig = remotePlayConfig.copy(immersiveMode = next); return next
+    }
+
+    fun cycleRemotePlayUpscaleTier(): RemotePlayUpscaleTier {
+        val all = RemotePlayUpscaleTier.entries
+        val next = all[(remotePlayConfig.upscaleTier.ordinal + 1) % all.size]
+        remotePlayConfig = remotePlayConfig.copy(upscaleTier = next); return next
+    }
+
     fun updateCinemaPlayback(playing: Boolean, title: String?, channels: Int) {
         cinemaPlaying = playing
         cinemaNowPlaying = title
@@ -538,6 +581,7 @@ class ChaosVrSessionController {
      * menu, and exits black-screen VR mode back to KidHub. Returns true if VR mode was exited.
      */
     fun recoverFromPlaybackError(): Boolean {
+        remotePlayActive = false
         val wasVr = isVrMode
         cinemaPlaying = false
         closeDiegeticMenu()

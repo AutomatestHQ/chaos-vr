@@ -2,6 +2,7 @@
 #ifdef __ANDROID__
 #include <jni.h>
 #include <cstring>
+#include <mutex>
 #include <vector>
 #include "chaosvr/acoustic_limiter.h"
 #include "chaosvr/atw_compositor.h"
@@ -9,9 +10,25 @@
 #include "chaosvr/hrtf_session.h"
 #include "chaosvr/kid_ipd.h"
 #include "chaosvr/version.h"
+#include "chaosvr/remote_play_pipeline.h"
 #include "chaosvr/world_catalog.h"
 
 namespace {
+std::mutex& globalRemotePlayMutex() {
+    static std::mutex mtx;
+    return mtx;
+}
+
+chaosvr::SurroundMatrixUpmixer71& globalRemotePlayUpmixer() {
+    static chaosvr::SurroundMatrixUpmixer71 upmixer;
+    return upmixer;
+}
+
+chaosvr::HrtfAudioSession& globalRemotePlayHrtfSession() {
+    static chaosvr::HrtfAudioSession session;
+    return session;
+}
+
 chaosvr::HrtfAudioSession& globalHrtfSession() {
     static chaosvr::HrtfAudioSession session;
     return session;
@@ -106,5 +123,31 @@ Java_org_automatest_chaosvr_NativeBridge_nativeMixHrtfSurround(
 extern "C" JNIEXPORT void JNICALL
 Java_org_automatest_chaosvr_NativeBridge_nativeResetHrtfSession(JNIEnv* /*env*/, jclass /*clazz*/) {
     globalHrtfSession().reset();
+    std::lock_guard<std::mutex> lock(globalRemotePlayMutex());
+    globalRemotePlayUpmixer().reset();
+    globalRemotePlayHrtfSession().reset();
+}
+
+extern "C" JNIEXPORT jfloatArray JNICALL
+Java_org_automatest_chaosvr_NativeBridge_nativeMixRemotePlaySurround71(
+    JNIEnv* env, jclass /*clazz*/, jint input_channels, jfloatArray interleaved_pcm,
+    jint sample_rate_hz, jfloat qx, jfloat qy, jfloat qz, jfloat qw, jint room_preset) {
+    if (interleaved_pcm == nullptr || input_channels <= 0) return env->NewFloatArray(0);
+    const jsize len = env->GetArrayLength(interleaved_pcm);
+    if (len < input_channels) return env->NewFloatArray(0);
+    std::vector<float> input(static_cast<size_t>(len));
+    env->GetFloatArrayRegion(interleaved_pcm, 0, len, input.data());
+    std::vector<float> out;
+    {
+        std::lock_guard<std::mutex> lock(globalRemotePlayMutex());
+        out = globalRemotePlayUpmixer().processGameAudioToBinaural(
+            static_cast<int>(input_channels), input, static_cast<int>(sample_rate_hz),
+            chaosvr::Quat{qw, qx, qy, qz}, static_cast<int>(room_preset), globalRemotePlayHrtfSession());
+    }
+    jfloatArray result = env->NewFloatArray(static_cast<jsize>(out.size()));
+    if (result != nullptr && !out.empty()) {
+        env->SetFloatArrayRegion(result, 0, static_cast<jsize>(out.size()), out.data());
+    }
+    return result;
 }
 #endif

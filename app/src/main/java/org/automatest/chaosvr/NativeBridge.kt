@@ -155,6 +155,36 @@ object NativeBridge {
         roomPreset: Int,
     ): FloatArray
 
+    fun mixRemotePlaySurround71(
+        inputChannels: Int, interleavedPcm: FloatArray, sampleRateHz: Int,
+        qx: Float, qy: Float, qz: Float, qw: Float, roomPreset: Int,
+    ): FloatArray {
+        if (loaded && inputChannels in setOf(1, 2, 6, 8) && interleavedPcm.size >= inputChannels) {
+            return nativeMixRemotePlaySurround71(inputChannels, interleavedPcm, sampleRateHz, qx, qy, qz, qw, roomPreset)
+        }
+        if (inputChannels == 2 && interleavedPcm.size >= 2) {
+            val frames = interleavedPcm.size / 2
+            val up = FloatArray(frames * 8)
+            for (i in 0 until frames) {
+                val l = interleavedPcm[i * 2]; val r = interleavedPcm[i * 2 + 1]
+                val m = (l + r) * 0.70710677f; val s = (l - r) * 0.70710677f; val b = i * 8
+                up[b] = (0.76f * l - 0.18f * m).coerceIn(-1f, 1f)
+                up[b + 1] = (0.76f * r - 0.18f * m).coerceIn(-1f, 1f)
+                up[b + 2] = (0.68f * m).coerceIn(-1f, 1f); up[b + 3] = (0.45f * m).coerceIn(-1f, 1f)
+                up[b + 4] = (0.55f * s).coerceIn(-1f, 1f); up[b + 5] = (-0.55f * s).coerceIn(-1f, 1f)
+                up[b + 6] = (0.38f * s).coerceIn(-1f, 1f); up[b + 7] = (-0.38f * s).coerceIn(-1f, 1f)
+            }
+            return mixHrtfFallback(8, up, qx, qy, qz, qw, roomPreset)
+        }
+        return mixHrtfFallback(inputChannels, interleavedPcm, qx, qy, qz, qw, roomPreset)
+    }
+
+    @JvmStatic
+    private external fun nativeMixRemotePlaySurround71(
+        inputChannels: Int, interleavedPcm: FloatArray, sampleRateHz: Int,
+        qx: Float, qy: Float, qz: Float, qw: Float, roomPreset: Int,
+    ): FloatArray
+
     @JvmStatic
     private external fun nativeResetHrtfSession()
 }
