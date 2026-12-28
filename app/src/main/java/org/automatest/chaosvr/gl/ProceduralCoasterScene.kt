@@ -108,14 +108,15 @@ object ProceduralCoasterScene {
             cameraHome = Triple(0f, 12f, 0f),
         )
 
-        val steel = Rgb(0.72f, 0.78f, 0.86f)
+        val steel = Rgb(0.76f, 0.82f, 0.90f)
+        val spineSteel = Rgb(0.42f, 0.48f, 0.58f)
         val wood = Rgb(0.42f, 0.26f, 0.14f)
         val emerald = Rgb(0.29f, 0.87f, 0.20f)
         val gold = Rgb(0.98f, 0.82f, 0.32f)
         val pillar = Rgb(0.28f, 0.34f, 0.44f)
         val islandGrass = Rgb(0.20f, 0.52f, 0.22f)
 
-        val verts = FloatArrayList(16384)
+        val verts = FloatArrayList(32768)
         val segments = 128
         val railHalfW = 0.68f
 
@@ -125,39 +126,74 @@ object ProceduralCoasterScene {
             val p0 = sampleTrack(u0)
             val p1 = sampleTrack(u1)
 
-            // Twin steel rails
+            // Twin tubular steel rails
             for (side in floatArrayOf(-railHalfW, railHalfW)) {
                 val ax = p0.px + p0.rx * side
-                val ay = p0.py + p0.ry * side - 0.15f
+                val ay = p0.py + p0.ry * side - 0.14f
                 val az = p0.pz + p0.rz * side
                 val bx = p1.px + p1.rx * side
-                val by = p1.py + p1.ry * side - 0.15f
+                val by = p1.py + p1.ry * side - 0.14f
                 val bz = p1.pz + p1.rz * side
-                verts.addBeam(ax, ay, az, bx, by, bz, 0.10f, steel, 0.22f)
+                verts.addBeam(ax, ay, az, bx, by, bz, 0.12f, steel, 0.26f)
             }
-            // Wooden cross-tie
-            val lx = p0.px - p0.rx * (railHalfW + 0.18f)
-            val ly = p0.py - p0.ry * (railHalfW + 0.18f) - 0.22f
-            val lz = p0.pz - p0.rz * (railHalfW + 0.18f)
-            val rrx = p0.px + p0.rx * (railHalfW + 0.18f)
-            val rry = p0.py + p0.ry * (railHalfW + 0.18f) - 0.22f
-            val rrz = p0.pz + p0.rz * (railHalfW + 0.18f)
-            verts.addBeam(lx, ly, lz, rrx, rry, rrz, 0.10f, wood, 0f)
+            // Central spine truss beam below the rails
+            verts.addBeam(
+                p0.px - p0.ux * 0.52f, p0.py - p0.uy * 0.52f, p0.pz - p0.uz * 0.52f,
+                p1.px - p1.ux * 0.52f, p1.py - p1.uy * 0.52f, p1.pz - p1.uz * 0.52f,
+                0.15f, spineSteel, 0.08f,
+            )
+            // Thicker beveled cross-tie + center gusset
+            val lx = p0.px - p0.rx * (railHalfW + 0.22f)
+            val ly = p0.py - p0.ry * (railHalfW + 0.22f) - 0.24f
+            val lz = p0.pz - p0.rz * (railHalfW + 0.22f)
+            val rrx = p0.px + p0.rx * (railHalfW + 0.22f)
+            val rry = p0.py + p0.ry * (railHalfW + 0.22f) - 0.24f
+            val rrz = p0.pz + p0.rz * (railHalfW + 0.22f)
+            verts.addBeam(lx, ly, lz, rrx, rry, rrz, 0.13f, wood, 0f)
+            verts.addBeam(
+                p0.px, p0.py - 0.24f, p0.pz,
+                p0.px - p0.ux * 0.52f, p0.py - p0.uy * 0.52f, p0.pz - p0.uz * 0.52f,
+                0.08f, spineSteel, 0.05f,
+            )
 
-            // Support towers every 8 segments
+            // Reinforced A-frame support pylons with cross-brace every 8 segments
             if (i % 8 == 0) {
-                verts.addBox(p0.px, p0.py * 0.5f - 2f, p0.pz, 0.55f, p0.py + 4f, 0.55f, pillar, 0f)
+                val topY = p0.py - 0.50f
+                val groundY = -1.6f
+                val footSpread = (2.1f + (topY.coerceAtLeast(1f) * 0.10f))
+                val footLx = p0.px - p0.rx * footSpread
+                val footLz = p0.pz - p0.rz * footSpread
+                val footRx = p0.px + p0.rx * footSpread
+                val footRz = p0.pz + p0.rz * footSpread
+                verts.addBeam(p0.px, topY, p0.pz, footLx, groundY, footLz, 0.24f, pillar, 0f)
+                verts.addBeam(p0.px, topY, p0.pz, footRx, groundY, footRz, 0.24f, pillar, 0f)
+                val midY = (topY + groundY) * 0.5f
+                val midLx = (p0.px + footLx) * 0.5f
+                val midLz = (p0.pz + footLz) * 0.5f
+                val midRx = (p0.px + footRx) * 0.5f
+                val midRz = (p0.pz + footRz) * 0.5f
+                verts.addBeam(midLx, midY, midLz, midRx, midY, midRz, 0.16f, spineSteel, 0.04f)
             }
-            // Glowing emerald speed-portal arches every 16 segments
+            // Sculpted emerald & gold speed-gate arches with chevron crown toppers every 16 segments
             if (i % 16 == 0) {
                 val archCol = if ((i / 16) % 2 == 0) emerald else gold
-                val aL = Triple(p0.px - p0.rx * 2.4f, p0.py - p0.ry * 2.4f, p0.pz - p0.rz * 2.4f)
-                val aR = Triple(p0.px + p0.rx * 2.4f, p0.py + p0.ry * 2.4f, p0.pz + p0.rz * 2.4f)
+                val trimCol = if ((i / 16) % 2 == 0) gold else emerald
+                val aL = Triple(p0.px - p0.rx * 2.5f, p0.py - p0.ry * 2.5f, p0.pz - p0.rz * 2.5f)
+                val aR = Triple(p0.px + p0.rx * 2.5f, p0.py + p0.ry * 2.5f, p0.pz + p0.rz * 2.5f)
                 val tL = Triple(aL.first + p0.ux * 3.8f, aL.second + p0.uy * 3.8f, aL.third + p0.uz * 3.8f)
                 val tR = Triple(aR.first + p0.ux * 3.8f, aR.second + p0.uy * 3.8f, aR.third + p0.uz * 3.8f)
-                verts.addBeam(aL.first, aL.second, aL.third, tL.first, tL.second, tL.third, 0.18f, archCol, 0.92f)
-                verts.addBeam(aR.first, aR.second, aR.third, tR.first, tR.second, tR.third, 0.18f, archCol, 0.92f)
+                val apex = Triple(
+                    (tL.first + tR.first) * 0.5f + p0.ux * 1.15f,
+                    (tL.second + tR.second) * 0.5f + p0.uy * 1.15f,
+                    (tL.third + tR.third) * 0.5f + p0.uz * 1.15f,
+                )
+                verts.addBeam(aL.first, aL.second, aL.third, tL.first, tL.second, tL.third, 0.20f, archCol, 0.92f)
+                verts.addBeam(aR.first, aR.second, aR.third, tR.first, tR.second, tR.third, 0.20f, archCol, 0.92f)
                 verts.addBeam(tL.first, tL.second, tL.third, tR.first, tR.second, tR.third, 0.22f, archCol, 0.95f)
+                // Chevron crown topper
+                verts.addBeam(tL.first, tL.second, tL.third, apex.first, apex.second, apex.third, 0.16f, trimCol, 0.98f)
+                verts.addBeam(tR.first, tR.second, tR.third, apex.first, apex.second, apex.third, 0.16f, trimCol, 0.98f)
+                verts.addBox(apex.first, apex.second, apex.third, 0.56f, 0.56f, 0.56f, trimCol, 1.0f)
             }
         }
 
