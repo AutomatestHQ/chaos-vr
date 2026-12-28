@@ -18,11 +18,12 @@ data class VrExperienceItem(
 )
 
 /**
- * Curated 11-item VR Experience catalog matching the Companion server's Top-10 rides
- * plus Experience #11 built-in procedural 3D VR rollercoaster.
+ * Curated 10-item VR Experience catalog: #1-#9 published YouTube VR experiences
+ * (#1 = 01-hyper-rollercoaster / TJ5WOsZuwvQ) plus #10 built-in procedural 3D VR rollercoaster.
+ * Any extra user-imported Companion rides are appended dynamically via [extraCompanionExperiences].
  */
 object ExperienceCatalog {
-    const val PROCEDURAL_COASTER_ID = "11-emerald-sky-coaster"
+    const val PROCEDURAL_COASTER_ID = "10-emerald-sky-coaster"
     const val PLAYER_360_WORLD_SLUG = "experience-360-player"
 
     val ALL_EXPERIENCES: List<VrExperienceItem> = listOf(
@@ -35,9 +36,8 @@ object ExperienceCatalog {
         VrExperienceItem(7, "07-skydiving-cloud-flight", "3D Skydiving Flight", "flight", "Freefall through clouds in 3D", CinemaStereoMode.VR360_SBS),
         VrExperienceItem(8, "08-dragon-castle-flight", "Dragon Castle Flight VR180", "fantasy", "VR180 3D castle skies & dragons", CinemaStereoMode.VR180_SBS),
         VrExperienceItem(9, "09-giant-whale-encounter", "Giant Whale Encounter 3D", "ocean", "Face-to-face deep ocean wonder", CinemaStereoMode.VR360_SBS),
-        VrExperienceItem(10, "10-forest-canopy-coaster", "Forest Canopy Roller Coaster", "jungle", "Wind through sunlit treetops", CinemaStereoMode.VR360_MONO),
         VrExperienceItem(
-            11,
+            10,
             PROCEDURAL_COASTER_ID,
             "Emerald Sky Coaster",
             "rollercoaster",
@@ -69,5 +69,17 @@ object ExperienceCatalog {
                 it.filename.lowercase().startsWith(prefix) ||
                 it.filename.lowercase().startsWith(numPrefix)
         }
+    }
+
+    /**
+     * Returns any Companion experiences beyond the curated #1-#9 YouTube set
+     * so user-imported rides appear dynamically without hardcoding a 10th YouTube entry.
+     */
+    fun extraCompanionExperiences(remoteItems: List<CompanionMediaItem>): List<CompanionMediaItem> {
+        val curatedItems = ALL_EXPERIENCES.filter { !it.isBuiltInProcedural }
+        val matchedKeys = curatedItems.mapNotNull { exp ->
+            matchCompanionItem(exp, remoteItems)?.let { it.filename.lowercase() }
+        }.toSet()
+        return remoteItems.filter { it.filename.lowercase() !in matchedKeys }
     }
 }

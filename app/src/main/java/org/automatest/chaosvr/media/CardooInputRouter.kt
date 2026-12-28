@@ -33,7 +33,9 @@ object CardooInputRouter {
     const val DIEGETIC_SLOT_COUNT = 5
 
     const val MEDIUM_HOLD_MIN_MS = 700L
-    const val MEDIUM_HOLD_MAX_MS = 1_800L
+    const val MEDIUM_HOLD_MAX_MS = 999L
+    const val RECENTER_HOLD_MIN_MS = 1_000L
+    const val RECENTER_HOLD_MAX_MS = 1_800L
     const val DEFAULT_MIN_KEY_INTERVAL_MS = 180L
     const val DEFAULT_DOUBLE_CLICK_WINDOW_MS = 450L
     const val DEFAULT_CONTACT_BOUNCE_MS = 35L
@@ -212,6 +214,13 @@ object CardooInputRouter {
 
     fun isMediumHoldDiegeticToggle(heldMs: Long): Boolean =
         heldMs in MEDIUM_HOLD_MIN_MS..MEDIUM_HOLD_MAX_MS
+
+    /**
+     * Hands-free CardoO Action Button recenter window (1.0s-1.8s hold in VR mode),
+     * strictly disjoint from both short diegetic toggle and 5s Parent-Lock hold.
+     */
+    fun isHoldRecenter(heldMs: Long): Boolean =
+        heldMs in RECENTER_HOLD_MIN_MS..RECENTER_HOLD_MAX_MS
 
     fun diegeticSlotLabel(slot: Int, immersiveFullscreen: Boolean): String = when (slot.coerceIn(0, DIEGETIC_SLOT_COUNT - 1)) {
         DIEGETIC_SLOT_LOOK -> "LOOK"

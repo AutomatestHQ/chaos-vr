@@ -34,6 +34,7 @@ from chaos_vr_baker.companion_server import (
     ensure_pinned_tls_cert,
     read_tunnel_state,
     redact_tunnel_output,
+    thumbnail_crop_filter,
     validate_tunnel_url,
     write_tunnel_state,
 )
@@ -345,6 +346,188 @@ class CompanionServerTest(unittest.TestCase):
             self.assertEqual(meta["stereo_mode"], "FULL_SBS")
             self.assertTrue(meta["enhanced"])
             self.assertEqual(meta["audio_channels"], 6)
+
+    def test_thumb_endpoint_auth_crop_cache_and_traversal(self) -> None:
+        self.assertIn("crop=iw/2:ih:0:0", thumbnail_crop_filter("VR360_SBS"))
+        self.assertIn("crop=iw/2:ih:0:0", thumbnail_crop_filter("HALF_SBS"))
+        self.assertIn("crop=iw:ih/2:0:0", thumbnail_crop_filter("VR360_OU"))
+        self.assertIn("crop=iw:ih/2:0:0", thumbnail_crop_filter("FULL_OU"))
+        self.assertNotIn("crop=iw/2", thumbnail_crop_filter("VR360_MONO"))
+        self.assertNotIn("crop=iw:ih/2", thumbnail_crop_filter("VR360_MONO"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cert_dir = root / "tls"
+            movies_dir = root / "movies"
+            exp_dir = root / "experiences"
+            thumbs_dir = root / "thumbs"
+            movies_dir.mkdir()
+            exp_dir.mkdir()
+            (movies_dir / "hero.hsbs.mp4").write_bytes(b"FAKEVIDEO")
+
+            cert_path, _, pin_hex = ensure_pinned_tls_cert(cert_dir, san_ips=["127.0.0.1"])
+            server = CompanionServer(
+                movies_dir, exp_dir, host="127.0.0.1", port=0, cert_dir=cert_dir, thumbs_dir=thumbs_dir,
+            )
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            fake_jpeg = b"\xff\xd8\xff\xe0MOCKJPEG\xff\xd9"
+            extract_calls = 0
+
+            def _fake_which(name: str) -> str | None:
+                return f"/usr/bin/{name}" if name in ("ffmpeg", "ffprobe") else None
+
+            def _fake_run(cmd, **kwargs):
+                nonlocal extract_calls
+                if Path(str(cmd[0])).name == "ffmpeg":
+                    extract_calls += 1
+                    Path(cmd[-1]).write_bytes(fake_jpeg)
+                    return mock.Mock(returncode=0, stdout="", stderr="")
+                return mock.Mock(returncode=0, stdout="40.0\n", stderr="")
+
+            try:
+                client_ctx = ssl.create_default_context(cafile=str(cert_path))
+                client_ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+                base = f"https://127.0.0.1:{server.port}"
+                headers = {"X-ChaosVR-Token": server.token}
+
+                # Catalog emits thumb_path
+                cat_req = urllib.request.Request(f"{base}/api/v1/catalog", headers=headers)
+                with urllib.request.urlopen(cat_req, context=client_ctx, timeout=5) as resp:
+                    cat = json.loads(resp.read().decode("utf-8"))
+                thumb_path = cat["movies"][0]["thumb_path"]
+                self.assertEqual(thumb_path, "/api/v1/thumb/movies/hero.hsbs.mp4")
+
+                # Missing token -> 401
+                with self.assertRaises(urllib.error.HTTPError) as ctx_401:
+                    urllib.request.urlopen(f"{base}{thumb_path}", context=client_ctx, timeout=5)
+                self.assertEqual(ctx_401.exception.code, 401)
+
+                # Traversal -> 403/404
+                trav_req = urllib.request.Request(f"{base}/api/v1/thumb/movies/..%2F..%2Fetc%2Fpasswd", headers=headers)
+                with self.assertRaises(urllib.error.HTTPError) as ctx_trav:
+                    urllib.request.urlopen(trav_req, context=client_ctx, timeout=5)
+                self.assertIn(ctx_trav.exception.code, (400, 403, 404))
+
+                # Authenticated fetch extracts once, returns server proof + SPKI, and hits disk cache on 2nd request
+                nonce = "11223344556677889900aabbccddeeff"
+                with mock.patch("chaos_vr_baker.companion_server.shutil.which", side_effect=_fake_which), \
+                     mock.patch("chaos_vr_baker.companion_server.subprocess.run", side_effect=_fake_run):
+                    req1 = urllib.request.Request(f"{base}{thumb_path}", headers={**headers, "X-ChaosVR-Nonce": nonce})
+                    with urllib.request.urlopen(req1, context=client_ctx, timeout=5) as r1:
+                        self.assertEqual(r1.status, 200)
+                        self.assertEqual(r1.headers["Content-Type"], "image/jpeg")
+                        self.assertEqual(r1.headers["X-ChaosVR-SPKI"], pin_hex)
+                        self.assertEqual(
+                            r1.headers["X-ChaosVR-Server-Proof"],
+                            compute_server_proof(server.token, pin_hex, nonce, thumb_path),
+                        )
+                        self.assertEqual(r1.read(), fake_jpeg)
+                    req2 = urllib.request.Request(f"{base}{thumb_path}", headers=headers)
+                    with urllib.request.urlopen(req2, context=client_ctx, timeout=5) as r2:
+                        self.assertEqual(r2.read(), fake_jpeg)
+                self.assertEqual(extract_calls, 1)
+            finally:
+                server.shutdown()
+
+    def test_cloudflared_tunnel_adoption_and_stale_pid_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cert_dir = Path(tmp) / "tls"
+            live_url = "https://adopt-me-vr.trycloudflare.com"
+            write_tunnel_state(cert_dir, live_url, "quick", ready=True, last_event="registered", pid=42424)
+            saved = read_tunnel_state(cert_dir)
+            self.assertEqual(saved["pid"], 42424)
+
+            mgr = CloudflaredTunnelManager(8765, cert_dir=cert_dir, quick_tunnel=True)
+            with mock.patch("chaos_vr_baker.companion_server._is_live_cloudflared_pid", return_value=True), \
+                 mock.patch("chaos_vr_baker.companion_server.subprocess.Popen") as popen_mock:
+                got = mgr.start(timeout_s=1.0)
+            self.assertEqual(got, live_url)
+            self.assertTrue(mgr._adopted_tunnel)
+            popen_mock.assert_not_called()
+
+            # stop() on an adopted tunnel detaches without wiping cloudflared-tunnel.json
+            mgr.stop()
+            still_saved = read_tunnel_state(cert_dir)
+            self.assertEqual(still_saved["tunnel_url"], live_url)
+            self.assertEqual(still_saved["pid"], 42424)
+
+            # Stale PID falls back cleanly to spawning a fresh cloudflared supervisor
+            mgr2 = CloudflaredTunnelManager(8765, cert_dir=cert_dir, quick_tunnel=True)
+            with mock.patch("chaos_vr_baker.companion_server._is_live_cloudflared_pid", return_value=False), \
+                 mock.patch("chaos_vr_baker.companion_server.threading.Thread") as thread_mock:
+                mgr2._ready_event.set()
+                mgr2.start(timeout_s=0.1)
+            self.assertFalse(mgr2._adopted_tunnel)
+            thread_mock.assert_called_once()
+
+    def test_is_live_cloudflared_pid_checks_bool_uid_exact_basename_and_url_forms(self) -> None:
+        from chaos_vr_baker.companion_server import _is_live_cloudflared_pid
+
+        self.assertFalse(_is_live_cloudflared_pid(True, 8765))  # bool rejected
+        self.assertFalse(_is_live_cloudflared_pid(1, 8765))
+        fake_stat = mock.Mock(st_uid=os.getuid())
+        other_uid_stat = mock.Mock(st_uid=os.getuid() + 1)
+
+        with mock.patch("chaos_vr_baker.companion_server.os.stat", return_value=other_uid_stat), \
+             mock.patch("chaos_vr_baker.companion_server.os.kill"):
+            self.assertFalse(_is_live_cloudflared_pid(12345, 8765))
+
+        with mock.patch("chaos_vr_baker.companion_server.os.stat", return_value=fake_stat), \
+             mock.patch("chaos_vr_baker.companion_server.os.kill"), \
+             mock.patch.object(Path, "read_bytes", return_value=b"/usr/bin/fake-cloudflared\x00--url\x00https://127.0.0.1:8765\x00"):
+            self.assertFalse(_is_live_cloudflared_pid(12345, 8765))
+
+        with mock.patch("chaos_vr_baker.companion_server.os.stat", return_value=fake_stat), \
+             mock.patch("chaos_vr_baker.companion_server.os.kill"), \
+             mock.patch.object(Path, "read_bytes", return_value=b"/usr/bin/cloudflared\x00tunnel\x00--url\x00https://127.0.0.1:8765\x00"):
+            self.assertTrue(_is_live_cloudflared_pid(12345, 8765))
+
+        with mock.patch("chaos_vr_baker.companion_server.os.stat", return_value=fake_stat), \
+             mock.patch("chaos_vr_baker.companion_server.os.kill"), \
+             mock.patch.object(Path, "read_bytes", return_value=b"/usr/bin/cloudflared\x00--url=https://127.0.0.1:8765\x00"):
+            self.assertTrue(_is_live_cloudflared_pid(12345, 8765))
+
+    def test_thumb_negative_cache_and_symlink_escape_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            movies = root / "movies"
+            exps = root / "experiences"
+            thumbs = root / "thumbs"
+            movies.mkdir()
+            exps.mkdir()
+            outside = root / "secret.mp4"
+            outside.write_bytes(b"SECRET")
+            link = movies / "escape.mp4"
+            link.symlink_to(outside)
+            bad = movies / "corrupt.mp4"
+            bad.write_bytes(b"NOTAVIDEO")
+
+            state = CompanionState(movies, exps, "a" * 64, "b" * 32, cert_dir=root / "tls", thumbs_dir=thumbs)
+            self.assertIsNone(state.resolve_safe_file("movies", "escape.mp4"))
+            self.assertIsNone(state.resolve_safe_file("movies", "a\\b.mp4"))
+            self.assertIsNone(state.resolve_safe_file("movies", "a\x00b.mp4"))
+
+            ff_calls = 0
+
+            def _fail_run(cmd, **kwargs):
+                nonlocal ff_calls
+                if Path(str(cmd[0])).name == "ffmpeg":
+                    ff_calls += 1
+                    return mock.Mock(returncode=1, stdout="", stderr="bad")
+                return mock.Mock(returncode=0, stdout="0\n", stderr="")
+
+            def _which(name: str) -> str | None:
+                return f"/usr/bin/{name}" if name in ("ffmpeg", "ffprobe") else None
+
+            with mock.patch("chaos_vr_baker.companion_server.shutil.which", side_effect=_which), \
+                 mock.patch("chaos_vr_baker.companion_server.subprocess.run", side_effect=_fail_run):
+                self.assertIsNone(state.get_or_create_thumbnail("movies", bad))
+                first_calls = ff_calls
+                self.assertGreater(first_calls, 0)
+                # Second call inside negative-cache TTL must NOT re-spawn ffmpeg
+                self.assertIsNone(state.get_or_create_thumbnail("movies", bad))
+                self.assertEqual(ff_calls, first_calls)
 
 
 if __name__ == "__main__":

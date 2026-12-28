@@ -14,6 +14,7 @@ import socket
 import ssl
 import subprocess
 import threading
+import time
 import urllib.parse
 from collections import deque
 from datetime import datetime, timezone
@@ -48,12 +49,87 @@ CONTENT_TYPES: dict[str, str] = {
 
 STREAM_CHUNK_BYTES = 256 * 1024
 DEFAULT_CERT_DIR = Path.home() / ".config" / "chaos-vr" / "companion-tls"
+DEFAULT_THUMBS_DIR = Path.home() / ".cache" / "chaos-vr" / "thumbs"
+MAX_THUMB_BYTES = 512 * 1024
+MAX_THUMB_CACHE_FILES = 128
+THUMB_FAIL_TTL_S = 60.0
 TUNNEL_STATE_FILENAME = "cloudflared-tunnel.json"
 TUNNEL_LOG_RING_MAXLEN = 40
 _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9._ -]+$")
 _TRYCLOUDFLARE_URL_RE = re.compile(
     r"https://(?!api\.)[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)+\.trycloudflare\.com"
 )
+_SBS_MODES: frozenset[str] = frozenset({"VR360_SBS", "VR180_SBS", "HALF_SBS", "FULL_SBS"})
+_OU_MODES: frozenset[str] = frozenset({"VR360_OU", "HALF_OU", "FULL_OU"})
+
+
+def thumbnail_crop_filter(stereo_mode: str, width: int = 480, height: int = 270) -> str:
+    """Build an ffmpeg single-eye 16:9 crop+scale filter for SBS/OU/mono video frames."""
+    mode = (stereo_mode or "").strip().upper()
+    scale_crop = f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}"
+    if mode in _SBS_MODES:
+        return f"crop=iw/2:ih:0:0,{scale_crop}"
+    if mode in _OU_MODES:
+        return f"crop=iw:ih/2:0:0,{scale_crop}"
+    return scale_crop
+
+
+def _probe_duration_s(path: Path) -> float:
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        return 0.0
+    try:
+        proc = subprocess.run(
+            [
+                ffprobe, "-v", "error",
+                "-show_entries", "format=duration",
+                "-of", "default=noprint_wrappers=1:nokey=1",
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return 0.0
+        val = float((proc.stdout or "").strip() or 0.0)
+        return val if val > 0.0 else 0.0
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return 0.0
+
+
+def _is_live_cloudflared_pid(pid: int, local_port: int) -> bool:
+    """Return True iff pid belongs to this UID, is alive, and runs cloudflared targeting local_port."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 1:
+        return False
+    proc_dir = Path(f"/proc/{pid}")
+    try:
+        st = os.stat(proc_dir)
+        if st.st_uid != os.getuid():
+            return False
+        os.kill(pid, 0)
+        raw = (proc_dir / "cmdline").read_bytes()
+    except OSError:
+        return False
+    try:
+        stat_txt = (proc_dir / "stat").read_text(encoding="utf-8", errors="ignore")
+        rparen = stat_txt.rfind(") ")
+        if rparen >= 0 and stat_txt[rparen + 2 : rparen + 3] == "Z":
+            return False
+    except OSError:
+        pass
+    argv = [part.decode("utf-8", errors="ignore") for part in raw.split(b"\x00") if part]
+    if not argv or Path(argv[0]).name.lower() != "cloudflared":
+        return False
+    target = f"https://127.0.0.1:{local_port}"
+    target_eq = f"--url={target}"
+    for idx, tok in enumerate(argv):
+        if tok == target_eq:
+            return True
+        if tok == "--url" and idx + 1 < len(argv) and argv[idx + 1] == target:
+            return True
+    return False
 _TUNNEL_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(r"(?i)(TUNNEL_TOKEN|CHAOSVR_CLOUDFLARED_TOKEN|token|secret|password|api[_-]?key)\s*[:=]\s*['\"]?([^\s'\";,]+)"),
@@ -125,19 +201,22 @@ def write_tunnel_state(
     *,
     ready: bool | None = None,
     last_event: str = "",
+    pid: int | None = None,
 ) -> Path:
     cdir = cert_dir.expanduser().resolve()
     cdir.mkdir(parents=True, exist_ok=True)
     os.chmod(cdir, 0o700)
     path = cdir / TUNNEL_STATE_FILENAME
     eff_ready = bool(tunnel_url) if ready is None else bool(ready)
-    payload = {
+    payload: dict[str, object] = {
         "tunnel_url": tunnel_url,
         "mode": mode,
         "ready": eff_ready,
         "last_event": redact_tunnel_output(last_event) if last_event else "",
         "updated_utc": datetime.now(tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
+    if pid is not None and pid > 1:
+        payload["pid"] = int(pid)
     raw = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
     tmp_path = cdir / f".{TUNNEL_STATE_FILENAME}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
     fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -189,6 +268,8 @@ class CloudflaredTunnelManager:
         self.tunnel_url = ""
         self.mode = "disabled"
         self._proc: subprocess.Popen[str] | None = None
+        self._adopted_tunnel: bool = False
+        self._adopted_pid: int | None = None
         self._stop_event = threading.Event()
         self._lock = threading.Lock()
         self._ready_event = threading.Event()
@@ -249,6 +330,28 @@ class CloudflaredTunnelManager:
             return cmd, env, "quick"
         return [], env, "disabled"
 
+    def _try_adopt_live_quick_tunnel(self) -> str:
+        saved = read_tunnel_state(self.cert_dir)
+        saved_url = str(saved.get("tunnel_url", "")).strip()
+        saved_pid = saved.get("pid")
+        saved_mode = str(saved.get("mode", "")).strip()
+        if saved_mode != "quick" or not saved_url or not isinstance(saved_pid, int):
+            return ""
+        if not _TRYCLOUDFLARE_URL_RE.fullmatch(saved_url):
+            return ""
+        if not _is_live_cloudflared_pid(saved_pid, self.local_port):
+            return ""
+        ev = f"adopted live cloudflared tunnel pid={saved_pid}"
+        with self._lock:
+            self.mode = "quick"
+            self.tunnel_url = saved_url
+            self._adopted_tunnel = True
+            self._adopted_pid = saved_pid
+            self._last_event = ev
+            self._output_ring.append(ev)
+            self._ready_event.set()
+        return saved_url
+
     def start(self, timeout_s: float = 25.0) -> str:
         cmd, env, mode = self.build_command_and_env()
         if mode == "disabled":
@@ -256,8 +359,14 @@ class CloudflaredTunnelManager:
                 self.mode = "disabled"
                 self._last_event = "disabled"
             return ""
+        if mode == "quick":
+            adopted_url = self._try_adopt_live_quick_tunnel()
+            if adopted_url:
+                return adopted_url
         with self._lock:
             self.mode = mode
+            self._adopted_tunnel = False
+            self._adopted_pid = None
         if mode == "named" and self.named_tunnel_url:
             with self._lock:
                 self.tunnel_url = self.named_tunnel_url
@@ -344,6 +453,7 @@ class CloudflaredTunnelManager:
                                         mode,
                                         ready=True,
                                         last_event=redacted,
+                                        pid=proc.pid,
                                     )
                                 self._ready_event.set()
                     elif mode == "named" and "registered tunnel connection" in redacted.lower():
@@ -357,6 +467,7 @@ class CloudflaredTunnelManager:
                                 mode,
                                 ready=bool(url),
                                 last_event=redacted,
+                                pid=proc.pid,
                             )
                             self._ready_event.set()
                     if self._stop_event.is_set():
@@ -384,7 +495,16 @@ class CloudflaredTunnelManager:
         self._stop_event.set()
         with self._lock:
             proc = self._proc
+            adopted = self._adopted_tunnel
             self._proc = None
+        if adopted and proc is None:
+            # Preserve an adopted live tunnel across companion restarts (KillMode=process).
+            with self._lock:
+                self.mode = "detached"
+                self._last_event = "detached from adopted tunnel"
+                self._active_token = ""
+                self._ready_event.clear()
+            return
         self._terminate_proc(proc)
         with self._lock:
             self.tunnel_url = ""
@@ -602,16 +722,26 @@ class CompanionState:
         token: str,
         cert_dir: Path = DEFAULT_CERT_DIR,
         tunnel_manager: CloudflaredTunnelManager | None = None,
+        thumbs_dir: Path = DEFAULT_THUMBS_DIR,
     ) -> None:
         self.movies_dir = movies_dir.expanduser().resolve()
         self.experiences_dir = experiences_dir.expanduser().resolve()
+        self.thumbs_dir = thumbs_dir.expanduser().resolve()
         self.movies_dir.mkdir(parents=True, exist_ok=True)
         self.experiences_dir.mkdir(parents=True, exist_ok=True)
+        self.thumbs_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self.thumbs_dir, 0o700)
+        except OSError:
+            pass
         self.spki_sha256 = spki_sha256
         self.token = token
         self.cert_dir = cert_dir
         self.tunnel_manager = tunnel_manager
         self._lock = threading.Lock()
+        self._thumb_lock = threading.Lock()
+        self._thumb_key_locks: dict[str, list[object]] = {}
+        self._thumb_fail_until: dict[str, float] = {}
         self._sha_cache: dict[tuple[str, int, int], str] = {}
         self._enhance_jobs: dict[str, dict[str, object]] = {}
 
@@ -721,9 +851,136 @@ class CompanionState:
                 "audio_channels": audio_channels,
                 "stream_path": f"/api/v1/media/{kind}/{encoded_name}",
                 "download_path": f"/api/v1/media/{kind}/{encoded_name}",
+                "thumb_path": f"/api/v1/thumb/{kind}/{encoded_name}",
                 "sha256": sha_val,
             })
         return items
+
+    def _prune_thumb_cache(self) -> None:
+        try:
+            dated: list[tuple[float, Path]] = []
+            for p in self.thumbs_dir.iterdir():
+                if p.name.startswith(".") or p.suffix != ".jpg":
+                    continue
+                try:
+                    if p.is_file():
+                        dated.append((p.stat().st_mtime, p))
+                except OSError:
+                    continue
+            if len(dated) <= MAX_THUMB_CACHE_FILES:
+                return
+            dated.sort(key=lambda item: item[0])
+            for _, old in dated[: len(dated) - MAX_THUMB_CACHE_FILES]:
+                try:
+                    old.unlink()
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+    def _record_thumb_failure(self, cache_key: str) -> None:
+        now = time.monotonic()
+        with self._thumb_lock:
+            self._thumb_fail_until[cache_key] = now + THUMB_FAIL_TTL_S
+            if len(self._thumb_fail_until) > MAX_THUMB_CACHE_FILES * 2:
+                self._thumb_fail_until = {
+                    k: v for k, v in self._thumb_fail_until.items() if v > now
+                }
+                while len(self._thumb_fail_until) > MAX_THUMB_CACHE_FILES * 2:
+                    oldest_key = min(self._thumb_fail_until, key=self._thumb_fail_until.get)  # type: ignore[arg-type]
+                    self._thumb_fail_until.pop(oldest_key, None)
+
+    def get_or_create_thumbnail(self, kind: str, target: Path) -> Path | None:
+        """Return a disk-cached 480x270 single-eye JPEG preview extracted via ffmpeg."""
+        try:
+            st = target.stat()
+        except OSError:
+            return None
+        meta = self._read_meta(target)
+        stereo = str(meta.get("stereo_mode") or detect_stereo_mode(target.name)).upper()
+        cache_key = hashlib.sha256(
+            f"{kind}|{target.name}|{st.st_size}|{st.st_mtime_ns}|{stereo}".encode("utf-8")
+        ).hexdigest()[:24]
+        out_path = self.thumbs_dir / f"{cache_key}.jpg"
+        try:
+            if out_path.is_file() and 0 < out_path.stat().st_size <= MAX_THUMB_BYTES:
+                return out_path
+        except OSError:
+            pass
+        now = time.monotonic()
+        with self._thumb_lock:
+            fail_until = self._thumb_fail_until.get(cache_key, 0.0)
+            if fail_until > now:
+                return None
+            if fail_until:
+                self._thumb_fail_until.pop(cache_key, None)
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            self._record_thumb_failure(cache_key)
+            return None
+        with self._thumb_lock:
+            entry = self._thumb_key_locks.get(cache_key)
+            if entry is None:
+                entry = [threading.Lock(), 0]
+                self._thumb_key_locks[cache_key] = entry
+            entry[1] = int(entry[1]) + 1  # type: ignore[arg-type]
+            key_lock: threading.Lock = entry[0]  # type: ignore[assignment]
+        try:
+            with key_lock:
+                try:
+                    if out_path.is_file() and 0 < out_path.stat().st_size <= MAX_THUMB_BYTES:
+                        return out_path
+                except OSError:
+                    pass
+                with self._thumb_lock:
+                    if self._thumb_fail_until.get(cache_key, 0.0) > time.monotonic():
+                        return None
+                vf = thumbnail_crop_filter(stereo, 480, 270)
+                dur = _probe_duration_s(target)
+                seek_candidates = [max(1.0, dur * 0.15)] if dur > 2.0 else [8.0, 0.0]
+                if seek_candidates[0] > 0.0 and 0.0 not in seek_candidates:
+                    seek_candidates.append(0.0)
+                self.thumbs_dir.mkdir(parents=True, exist_ok=True)
+                for seek_s in seek_candidates:
+                    tmp_path = self.thumbs_dir / f".{cache_key}.{os.getpid()}.{secrets.token_hex(4)}.tmp.jpg"
+                    try:
+                        proc = subprocess.run(
+                            [
+                                ffmpeg, "-y", "-nostdin", "-loglevel", "error",
+                                "-ss", f"{seek_s:.2f}",
+                                "-i", str(target),
+                                "-frames:v", "1",
+                                "-vf", vf,
+                                "-q:v", "4",
+                                str(tmp_path),
+                            ],
+                            capture_output=True,
+                            timeout=20,
+                            check=False,
+                        )
+                        if proc.returncode == 0 and tmp_path.is_file() and 0 < tmp_path.stat().st_size <= MAX_THUMB_BYTES:
+                            os.replace(str(tmp_path), str(out_path))
+                            self._prune_thumb_cache()
+                            with self._thumb_lock:
+                                self._thumb_fail_until.pop(cache_key, None)
+                            return out_path
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+                    finally:
+                        try:
+                            if tmp_path.exists():
+                                tmp_path.unlink()
+                        except OSError:
+                            pass
+                self._record_thumb_failure(cache_key)
+                return None
+        finally:
+            with self._thumb_lock:
+                cur = self._thumb_key_locks.get(cache_key)
+                if cur is not None:
+                    cur[1] = int(cur[1]) - 1  # type: ignore[arg-type]
+                    if int(cur[1]) <= 0:  # type: ignore[arg-type]
+                        self._thumb_key_locks.pop(cache_key, None)
 
     def catalog(self) -> dict[str, object]:
         return {
@@ -895,6 +1152,33 @@ def _make_handler(state: CompanionState) -> type[BaseHTTPRequestHandler]:
                         break
                     remaining -= len(chunk)
 
+        def _handle_thumb(self, kind: str, filename: str) -> None:
+            if ".." in urllib.parse.unquote(filename):
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "forbidden_path"})
+                return
+            target = state.resolve_safe_file(kind, filename)
+            if target is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "media_not_found"})
+                return
+            thumb_path = state.get_or_create_thumbnail(kind, target)
+            if thumb_path is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "thumbnail_unavailable"})
+                return
+            try:
+                data = thumb_path.read_bytes()
+            except OSError:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "thumbnail_unavailable"})
+                return
+            path_only = urllib.parse.urlsplit(self.path).path
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Cache-Control", "private, max-age=86400")
+            self.send_header("Content-Length", str(len(data)))
+            self._attach_server_proof(path_only)
+            self.end_headers()
+            if self.command != "HEAD":
+                self._write_bytes(data)
+
         def do_HEAD(self) -> None:
             parsed = urllib.parse.urlsplit(self.path)
             if not self._is_authorized():
@@ -903,6 +1187,9 @@ def _make_handler(state: CompanionState) -> type[BaseHTTPRequestHandler]:
             parts = [p for p in parsed.path.split("/") if p]
             if len(parts) == 5 and parts[:3] == ["api", "v1", "media"]:
                 self._handle_media(parts[3], parts[4])
+                return
+            if len(parts) == 5 and parts[:3] == ["api", "v1", "thumb"]:
+                self._handle_thumb(parts[3], parts[4])
                 return
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
 
@@ -933,6 +1220,9 @@ def _make_handler(state: CompanionState) -> type[BaseHTTPRequestHandler]:
             parts = [p for p in parsed.path.split("/") if p]
             if len(parts) == 5 and parts[:3] == ["api", "v1", "media"]:
                 self._handle_media(parts[3], parts[4])
+                return
+            if len(parts) == 5 and parts[:3] == ["api", "v1", "thumb"]:
+                self._handle_thumb(parts[3], parts[4])
                 return
             if ".." in urllib.parse.unquote(parsed.path):
                 self._send_json(HTTPStatus.FORBIDDEN, {"error": "forbidden_path"})
@@ -968,6 +1258,7 @@ class CompanionServer:
         host: str = "0.0.0.0",
         port: int = 8765,
         cert_dir: Path = DEFAULT_CERT_DIR,
+        thumbs_dir: Path = DEFAULT_THUMBS_DIR,
     ) -> None:
         self.host = host
         self.cert_dir = cert_dir
@@ -980,6 +1271,7 @@ class CompanionServer:
             self.spki_sha256,
             self.token,
             cert_dir=cert_dir,
+            thumbs_dir=thumbs_dir,
         )
         self.httpd = ThreadingHTTPServer((host, port), _make_handler(self.state))
 

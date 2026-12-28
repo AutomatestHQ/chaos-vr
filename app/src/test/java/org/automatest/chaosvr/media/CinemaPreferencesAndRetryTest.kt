@@ -17,6 +17,7 @@ class CinemaPreferencesAndRetryTest {
             sgsrEnabled = false,
             interpEnabled = true,
             surroundPreset = 2,
+            reclineMode = true,
             preparedLocalFiles = setOf("My Movie 3D.mp4", "/storage/movies/demo,clip.mkv"),
         )
         val raw = original.serialize()
@@ -25,13 +26,15 @@ class CinemaPreferencesAndRetryTest {
         assertFalse(parsed.sgsrEnabled)
         assertTrue(parsed.interpEnabled)
         assertEquals(2, parsed.surroundPreset)
+        assertTrue(parsed.reclineMode)
         assertEquals(setOf("My Movie 3D.mp4", "demo,clip.mkv"), parsed.preparedLocalFiles)
 
-        val fallback = CinemaPreferencesState.deserialize("not-valid\nsurroundPreset=99\nimmersiveFullscreen=oops")
+        val fallback = CinemaPreferencesState.deserialize("not-valid\nsurroundPreset=99\nimmersiveFullscreen=oops\nreclineMode=bad")
         assertFalse(fallback.immersiveFullscreen)
         assertTrue(fallback.sgsrEnabled)
         assertTrue(fallback.interpEnabled)
         assertEquals(2, fallback.surroundPreset)
+        assertFalse(fallback.reclineMode)
         assertTrue(fallback.preparedLocalFiles.isEmpty())
     }
 

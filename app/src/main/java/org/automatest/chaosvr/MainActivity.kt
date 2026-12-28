@@ -5,6 +5,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
+import android.hardware.display.DisplayManager
 import android.net.Uri
 import android.opengl.GLSurfaceView
 import android.os.Build
@@ -40,6 +41,7 @@ import org.automatest.chaosvr.safety.RestMode
 import org.automatest.chaosvr.safety.ShieldState
 import org.automatest.chaosvr.ui.CompanionPairDialog
 import org.automatest.chaosvr.ui.KidHubOverlay
+import org.automatest.chaosvr.ui.MediaThumbnailLoader
 import org.automatest.chaosvr.ui.ParentDrawerView
 import org.automatest.chaosvr.ui.RestSanctuaryOverlay
 import org.automatest.chaosvr.ui.SafeRetroAudioEngine
@@ -69,11 +71,25 @@ class MainActivity : Activity() {
     private lateinit var shieldRing: TouchShieldRingView
     private lateinit var restOverlay: RestSanctuaryOverlay
     private lateinit var parentDrawer: ParentDrawerView
+    private lateinit var thumbnailLoader: MediaThumbnailLoader
+
+    private val displayManager by lazy { getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager }
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = Unit
+        override fun onDisplayRemoved(displayId: Int) = Unit
+        override fun onDisplayChanged(displayId: Int) {
+            if (displayId == Display.DEFAULT_DISPLAY || displayId == currentDisplayId()) {
+                updateDisplayRotation()
+            }
+        }
+    }
 
     private var cachedLocalMovies: List<LocalMovieItem> = emptyList()
     private var cachedLocalExperiences: List<LocalMovieItem> = emptyList()
     private var companionClient: CompanionLanClient? = null
-    private var companionStatusText: String = "Companion Movies Folder: Not connected"
+    private var companionStatusText: String = "Companion: Not paired — tap PAIR"
+    @Volatile private var catalogFetchInFlight = false
+    private val catalogFetchEpoch = AtomicLong(0L)
     private val downloadProgress = ConcurrentHashMap<String, Int>()
     private val activeDownloads = ConcurrentHashMap.newKeySet<String>()
     private val playbackEpoch = AtomicLong(0L)
@@ -105,13 +121,13 @@ class MainActivity : Activity() {
             val nowMs = System.currentTimeMillis()
             val heldMs = nowMs - vrButtonDownMs
             val unlocked = session.touchShield.onHoldTick(nowMs)
-            // Keep VR 100% zero-HUD on brief taps/walks; show ring only on deliberate >= 650ms hold.
+            // Keep VR 100% zero-HUD on brief taps/walks/recenter holds; show mono 5s Parent-Lock ring only past 1.85s.
             if (session.isVrMode && heldMs >= 450L && heldMs < 650L && session.activePillar == ChaosPillar.LOOK && !vrWalkTriggered) {
                 vrWalkTriggered = true
                 imuDriver.walkForwardPulse(0.65f)
                 renderer.triggerWalkVignettePulse()
             }
-            if (!session.isVrMode || heldMs >= 650L) {
+            if (!session.isVrMode || heldMs >= 1_850L) {
                 shieldRing.update(
                     session.touchShield.state,
                     session.touchShield.holdProgress(nowMs),
@@ -172,6 +188,7 @@ class MainActivity : Activity() {
         cinemaBridge.prepareLocalUri("cas://01-caliber-obsidian-cinema", isDrmProtected = false, hasEglProtectedExt = false)
 
         audioEngine = SafeRetroAudioEngine(session.acousticBus)
+        thumbnailLoader = MediaThumbnailLoader(this)
         imuDriver = ImuSensorDriver(this)
         updateDisplayRotation()
         moviePlayer = CinemaMoviePlayer(this, imuDriver) { playing, title, channels ->
@@ -266,12 +283,21 @@ class MainActivity : Activity() {
                 audioEngine.playWorldSwitch()
             },
             onStreamExperience = { item, remote ->
-                session.selectExperience(item.id)
+                if (ExperienceCatalog.ALL_EXPERIENCES.any { it.id == item.id }) {
+                    session.selectExperience(item.id)
+                } else {
+                    session.selectCustomExperience(remote.id, remote.stereoMode)
+                }
                 enterVrModeForActivePillar(streamOverride = remote)
             },
             onDownloadExperience = { _, remote ->
                 startCompanionDownload(remote, experiencesDir())
             },
+            onStreamExtraExperience = { remote ->
+                session.selectCustomExperience(remote.id, remote.stereoMode)
+                enterVrModeForActivePillar()
+            },
+            onRefreshCompanion = ::refreshOrPairCompanion,
             onConnectCompanion = { showCompanionPairingDialog() },
             onStreamMovie = { remote ->
                 session.selectPillar(ChaosPillar.CINEMA)
@@ -301,6 +327,13 @@ class MainActivity : Activity() {
             onToggleCinemaViewMode = {
                 session.toggleCinemaImmersiveFullscreen()
                 syncCinemaParamsToRenderer()
+                audioEngine.playWorldSwitch()
+                syncHubData()
+            },
+            onToggleRecline = {
+                val on = session.toggleCinemaReclineMode()
+                imuDriver.setReclineMode(on && session.activePillar == ChaosPillar.CINEMA)
+                saveCinemaPreferences()
                 audioEngine.playWorldSwitch()
                 syncHubData()
             },
@@ -351,6 +384,7 @@ class MainActivity : Activity() {
             },
             onParentHoldStart = ::startParentHold,
             onParentHoldEnd = ::endParentHold,
+            thumbnailLoader = thumbnailLoader,
         )
         root.addView(hubOverlay, matchParent())
 
@@ -414,13 +448,21 @@ class MainActivity : Activity() {
         super.onResume()
         enableImmersiveSticky()
         updateDisplayRotation()
+        displayManager?.registerDisplayListener(displayListener, handler)
         refreshLocalLibraries()
+        if (companionClient != null &&
+            session.companionCatalog.movies.isEmpty() &&
+            session.companionCatalog.experiences.isEmpty()
+        ) {
+            fetchCompanionCatalogAsync()
+        }
         imuDriver.start()
         glView.onResume()
         handler.postDelayed(sessionTickRunnable, 1000L)
     }
 
     override fun onPause() {
+        displayManager?.unregisterDisplayListener(displayListener)
         handler.removeCallbacks(sessionTickRunnable)
         handler.removeCallbacks(holdTickRunnable)
         handler.removeCallbacks(clearAbortFlashRunnable)
@@ -441,6 +483,9 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         ioPool.shutdownNow()
+        if (::thumbnailLoader.isInitialized) {
+            thumbnailLoader.shutdown()
+        }
         if (::moviePlayer.isInitialized) {
             moviePlayer.release()
         }
@@ -675,6 +720,12 @@ class MainActivity : Activity() {
                         openParentDrawer()
                         return true
                     }
+                    if (CardooInputRouter.isHoldRecenter(heldMs) && ev.actionMasked == MotionEvent.ACTION_UP) {
+                        imuDriver.recenter()
+                        renderer.triggerFeedbackCue(CardooInputRouter.FeedbackCueKind.RECENTER)
+                        audioEngine.playBeaconChime()
+                        return true
+                    }
                     if (CardooInputRouter.isMediumHoldDiegeticToggle(heldMs) && ev.actionMasked == MotionEvent.ACTION_UP) {
                         val open = session.toggleDiegeticMenu()
                         renderer.diegeticMenuOpen = open
@@ -820,12 +871,47 @@ class MainActivity : Activity() {
         renderer.vrStereoMode = true
         renderer.requestWorldSwitch(session.activeWorld)
         syncCinemaParamsToRenderer()
+        imuDriver.setReclineMode(session.cinemaReclineMode && session.activePillar == ChaosPillar.CINEMA)
+        imuDriver.recenter()
         syncOverlays()
 
         if (streamOverride != null) {
             playCompanionStream(streamOverride)
         } else if (session.activePillar == ChaosPillar.EXPERIENCE) {
-            playExperienceMediaIfAvailable(ExperienceCatalog.byId(session.activeExperienceId))
+            val isCurated = ExperienceCatalog.ALL_EXPERIENCES.any { it.id == session.activeExperienceId }
+            if (isCurated) {
+                playExperienceMediaIfAvailable(ExperienceCatalog.byId(session.activeExperienceId))
+            } else {
+                val extra = session.companionCatalog.experiences.firstOrNull { it.id == session.activeExperienceId }
+                if (extra != null) {
+                    val localExtra = cachedLocalExperiences.firstOrNull {
+                        it.videoFile.name.equals(extra.filename, ignoreCase = true)
+                    }
+                    if (localExtra != null) {
+                        persistCurrentMovieResume()
+                        session.setActiveCinemaMediaKey(null)
+                        playbackEpoch.incrementAndGet()
+                        lastPlaybackTitle = extra.title
+                        lastPlaybackRetry = {
+                            session.selectCustomExperience(extra.id, localExtra.detectedStereoMode)
+                            enterVrModeForActivePillar()
+                        }
+                        session.setCinemaStereoMode(localExtra.detectedStereoMode)
+                        syncCinemaParamsToRenderer()
+                        moviePlayer.looping = true
+                        moviePlayer.setRoomPreset(session.cinemaSurroundPreset)
+                        if (!moviePlayer.openAndPlay(file = localExtra.videoFile, title = extra.title)) {
+                            handlePlaybackFailure(extra.title, "OPEN_FAILED")
+                        }
+                    } else {
+                        playCompanionStream(extra)
+                    }
+                } else {
+                    session.selectExperience(ExperienceCatalog.PROCEDURAL_COASTER_ID)
+                    renderer.requestWorldSwitch(session.activeWorld)
+                    playExperienceMediaIfAvailable(ExperienceCatalog.byId(ExperienceCatalog.PROCEDURAL_COASTER_ID))
+                }
+            }
         }
     }
 
@@ -960,32 +1046,55 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun showCompanionPairingDialog() {
-        CompanionPairDialog.show(this, session.companionConfig) { cfg ->
-            saveCompanionConfig(cfg)
-            companionClient = CompanionLanClient(cfg)
-            fetchCompanionCatalogAsync()
+    private fun refreshOrPairCompanion() {
+        if (companionClient != null) {
+            fetchCompanionCatalogAsync(force = true)
+        } else {
+            showCompanionPairingDialog()
         }
     }
 
-    private fun fetchCompanionCatalogAsync() {
+    private fun showCompanionPairingDialog() {
+        val currentCfg = companionClient?.config ?: session.companionConfig
+        CompanionPairDialog.show(
+            context = this,
+            existing = currentCfg,
+            onPaired = { cfg ->
+                saveCompanionConfig(cfg)
+                companionClient = CompanionLanClient(cfg)
+                fetchCompanionCatalogAsync(force = true)
+            },
+            onClear = ::clearCompanionConfig,
+        )
+    }
+
+    private fun fetchCompanionCatalogAsync(force: Boolean = false) {
         val client = companionClient ?: return
-        companionStatusText = "Connecting to ${client.config.host}:${client.config.port}..."
+        if (!force && catalogFetchInFlight) return
+        val epoch = catalogFetchEpoch.incrementAndGet()
+        catalogFetchInFlight = true
+        val cfg = client.config
+        companionStatusText = "Companion: Connecting to ${cfg.displayEndpointLabel(null)}..."
         syncHubData()
         ioPool.execute {
             try {
                 val cat = client.fetchCatalog()
                 runOnUiThread {
-                    session.setCompanionState(client.config, cat)
+                    if (companionClient !== client || epoch != catalogFetchEpoch.get()) return@runOnUiThread
+                    catalogFetchInFlight = false
+                    session.setCompanionState(cfg, cat)
                     val mode = client.activeTransportLabel()
-                    companionStatusText = "Companion Connected via $mode (${cat.movies.size} movies, ${cat.experiences.size} rides)"
+                    val endpoint = cfg.displayEndpointLabel(mode)
+                    companionStatusText = "Companion: $mode • $endpoint (${cat.movies.size} movies, ${cat.experiences.size} rides)"
                     hubOverlay.hideHint()
                     syncHubData()
                 }
             } catch (err: Throwable) {
                 runOnUiThread {
-                    session.setCompanionState(client.config, CompanionCatalog(emptyList(), emptyList()))
-                    companionStatusText = "Companion offline (${client.config.host}:${client.config.port}) [${err.javaClass.simpleName}]"
+                    if (companionClient !== client || epoch != catalogFetchEpoch.get()) return@runOnUiThread
+                    catalogFetchInFlight = false
+                    session.setCompanionState(cfg, CompanionCatalog(emptyList(), emptyList()))
+                    companionStatusText = "Companion: Offline • ${cfg.displayEndpointLabel(null)} [${err.javaClass.simpleName}]"
                     syncHubData()
                 }
             }
@@ -1003,7 +1112,25 @@ class MainActivity : Activity() {
 
     private fun saveCompanionConfig(cfg: CompanionPairingConfig) {
         val prefs = getSharedPreferences("chaos_vr_companion", Context.MODE_PRIVATE)
-        prefs.edit().putString("pairing_uri", cfg.toPairingUri()).apply()
+        prefs.edit().putString("pairing_uri", cfg.toPairingUri()).commit()
+        val prev = session.companionConfig
+        val sameServer = prev != null &&
+            prev.spkiPinHex.equals(cfg.spkiPinHex, ignoreCase = true) &&
+            prev.host.equals(cfg.host, ignoreCase = true) &&
+            prev.port == cfg.port
+        val nextCat = if (sameServer) session.companionCatalog else CompanionCatalog(emptyList(), emptyList())
+        session.setCompanionState(cfg, nextCat)
+    }
+
+    private fun clearCompanionConfig() {
+        val prefs = getSharedPreferences("chaos_vr_companion", Context.MODE_PRIVATE)
+        prefs.edit().remove("pairing_uri").commit()
+        catalogFetchEpoch.incrementAndGet()
+        catalogFetchInFlight = false
+        companionClient = null
+        session.setCompanionState(null, CompanionCatalog(emptyList(), emptyList()))
+        companionStatusText = "Companion: Not paired — tap PAIR"
+        syncHubData()
     }
 
     private fun loadCinemaPreferences() {
@@ -1131,11 +1258,8 @@ class MainActivity : Activity() {
             selectedId = session.activeExperienceId,
             localFiles = cachedLocalExperiences,
             remoteItems = session.companionCatalog.experiences,
-            connectedLabel = if (session.companionCatalog.experiences.isNotEmpty()) {
-                "10 Companion Rides (${session.companionCatalog.experiences.size} online) + #11 Built-In 3D"
-            } else {
-                "10 Curated Rides + #11 Built-In 3D Coaster (${cachedLocalExperiences.size} offline)"
-            },
+            connectedLabel = companionStatusText,
+            companionClient = companionClient,
         )
         hubOverlay.updateCinemaPanel(
             statusText = companionStatusText,
@@ -1143,12 +1267,14 @@ class MainActivity : Activity() {
             localMovies = cachedLocalMovies,
             stereoMode = session.cinemaStereoMode,
             immersiveFullscreen = session.cinemaImmersiveFullscreen,
+            reclineOn = session.cinemaReclineMode,
             sgsrOn = session.cinemaSgsrEnabled,
             interpOn = session.cinemaInterpEnabled,
             surroundLabel = session.cinemaSurroundLabel(),
             downloadProgress = downloadProgress,
             preparedLocalMovies = session.preparedLocalMovies,
             resumePositionsMs = session.cinemaResumePositionsMs,
+            companionClient = companionClient,
         )
     }
 
@@ -1206,6 +1332,9 @@ class MainActivity : Activity() {
         renderer.cinemaInterpEnabled = session.cinemaInterpEnabled
         renderer.cinemaParallaxDeg = session.parallaxDeg
         renderer.cinemaImmersiveFullscreen = session.cinemaImmersiveFullscreen
+        if (::imuDriver.isInitialized) {
+            imuDriver.setReclineMode(session.cinemaReclineMode && session.activePillar == ChaosPillar.CINEMA)
+        }
         saveCinemaPreferences()
     }
 
@@ -1217,6 +1346,12 @@ class MainActivity : Activity() {
             sessionCapMin = session.restTimer.sessionCapMinutes,
             thermalLabel = session.thermalLabel,
         )
+    }
+
+    @Suppress("DEPRECATION")
+    private fun currentDisplayId(): Int {
+        val disp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display else windowManager.defaultDisplay
+        return disp?.displayId ?: Display.DEFAULT_DISPLAY
     }
 
     @Suppress("DEPRECATION")

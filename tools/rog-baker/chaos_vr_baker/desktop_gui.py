@@ -2,10 +2,14 @@
 """Native tkinter GUI for managing Chaos VR Companion movies, rides, and server status."""
 from __future__ import annotations
 
+import hashlib
 import hmac
 import http.client
 import json
+import math
+import os
 import secrets
+import shutil
 import socket
 import ssl
 import subprocess
@@ -20,6 +24,8 @@ from tkinter import filedialog, messagebox, ttk
 
 from .companion_server import (
     DEFAULT_CERT_DIR,
+    DEFAULT_THUMBS_DIR,
+    _probe_duration_s,
     build_pairing_uri,
     compute_server_proof,
     detect_local_lan_ips,
@@ -27,6 +33,7 @@ from .companion_server import (
     ensure_pinned_tls_cert,
     read_tunnel_state,
     redact_tunnel_output,
+    thumbnail_crop_filter,
     validate_tunnel_url,
 )
 from .library_manager import ChaosVrLibraryManager
@@ -43,6 +50,148 @@ TEXT_WHITE = "#FFFFFF"
 TEXT_MUTED = "#CBD5E1"
 
 SERVICE_NAME = "chaos-vr-companion.service"
+_MAX_GUI_PREVIEW_BYTES = 512 * 1024
+_MAX_GUI_CACHE_FILES = 64
+
+
+def _safe_int(value: object) -> int:
+    if isinstance(value, bool) or value in (None, ""):
+        return 0
+    try:
+        return int(value)  # type: ignore[arg-type]
+    except (ValueError, TypeError):
+        return 0
+
+
+def _safe_float(value: object) -> float:
+    if isinstance(value, bool) or value in (None, ""):
+        return 0.0
+    try:
+        val = float(value)  # type: ignore[arg-type]
+        return val if math.isfinite(val) else 0.0
+    except (ValueError, TypeError):
+        return 0.0
+
+
+def build_media_preview_info(item: dict[str, object]) -> dict[str, str]:
+    """Build display strings for the Desktop GUI preview poster panel."""
+    path = Path(str(item.get("path", "")))
+    meta: dict[str, object] = {}
+    meta_file = path.with_suffix(".meta.json") if path.name else None
+    if meta_file is not None and meta_file.is_file():
+        try:
+            loaded = json.loads(meta_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                meta = loaded
+        except (OSError, json.JSONDecodeError):
+            meta = {}
+    title = str(meta.get("title") or item.get("title") or item.get("filename") or "Untitled")
+    stereo = str(meta.get("stereo_mode") or item.get("stereo_mode") or "UNKNOWN")
+    width = _safe_int(meta.get("width"))
+    height = _safe_int(meta.get("height"))
+    fps = _safe_float(meta.get("fps"))
+    res_part = f"{width}x{height}" if width > 0 and height > 0 else "Unknown res"
+    fps_part = f"{fps:.0f} fps" if fps > 0.0 else "Unknown fps"
+    specs = f"{res_part} • {fps_part} • {stereo}"
+    yt_id = str(meta.get("youtube_id") or "").strip()
+    source_url = str(meta.get("source_url") or "").strip()
+    if yt_id:
+        source = f"YouTube ID: {yt_id}"
+    elif source_url:
+        source = f"Source: {source_url}"
+    else:
+        source = f"Local: {path.name or item.get('filename', '')}"
+    return {
+        "title": title,
+        "specs": specs,
+        "source": source,
+        "stereo_mode": stereo,
+    }
+
+
+def render_preview_png_bytes(
+    video_path: Path,
+    stereo_mode: str,
+    *,
+    width: int = 320,
+    height: int = 180,
+    cache_dir: Path = DEFAULT_THUMBS_DIR,
+) -> bytes | None:
+    """Extract a single-eye PNG preview frame cached on disk (zero required pip deps)."""
+    try:
+        if not video_path.is_file():
+            return None
+        st = video_path.stat()
+    except OSError:
+        return None
+    mode = (stereo_mode or "").upper()
+    key = hashlib.sha256(
+        f"gui|{video_path.name}|{st.st_size}|{st.st_mtime_ns}|{mode}|{width}x{height}".encode("utf-8")
+    ).hexdigest()[:24]
+    cdir = cache_dir.expanduser().resolve()
+    cdir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(cdir, 0o700)
+    except OSError:
+        pass
+    out_png = cdir / f"gui-{key}.png"
+    try:
+        if out_png.is_file() and 0 < out_png.stat().st_size <= _MAX_GUI_PREVIEW_BYTES:
+            return out_png.read_bytes()
+    except OSError:
+        pass
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return None
+    vf = thumbnail_crop_filter(mode, width, height)
+    dur = _probe_duration_s(video_path)
+    seek_candidates = [max(1.0, dur * 0.15)] if dur > 2.0 else [8.0, 0.0]
+    if seek_candidates[0] > 0.0 and 0.0 not in seek_candidates:
+        seek_candidates.append(0.0)
+    for seek_s in seek_candidates:
+        tmp_png = cdir / f".gui-{key}.{os.getpid()}.{secrets.token_hex(4)}.tmp.png"
+        try:
+            proc = subprocess.run(
+                [
+                    ffmpeg, "-y", "-nostdin", "-loglevel", "error",
+                    "-ss", f"{seek_s:.2f}",
+                    "-i", str(video_path),
+                    "-frames:v", "1",
+                    "-vf", vf,
+                    str(tmp_png),
+                ],
+                capture_output=True,
+                timeout=20,
+                check=False,
+            )
+            if proc.returncode == 0 and tmp_png.is_file() and 0 < tmp_png.stat().st_size <= _MAX_GUI_PREVIEW_BYTES:
+                os.replace(str(tmp_png), str(out_png))
+                dated: list[tuple[float, Path]] = []
+                for p in cdir.iterdir():
+                    if not p.name.startswith("gui-") or p.suffix != ".png":
+                        continue
+                    try:
+                        if p.is_file():
+                            dated.append((p.stat().st_mtime, p))
+                    except OSError:
+                        continue
+                if len(dated) > _MAX_GUI_CACHE_FILES:
+                    dated.sort(key=lambda item: item[0])
+                    for _, old in dated[: len(dated) - _MAX_GUI_CACHE_FILES]:
+                        try:
+                            old.unlink()
+                        except OSError:
+                            pass
+                return out_png.read_bytes()
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        finally:
+            try:
+                if tmp_png.exists():
+                    tmp_png.unlink()
+            except OSError:
+                pass
+    return None
 
 
 def _fmt_size(num_bytes: int) -> str:
@@ -323,6 +472,10 @@ class ChaosVrCompanionApp:
         self.manager = ChaosVrLibraryManager()
         self._busy = False
         self._verifying_tunnel = False
+        self._preview_photos: dict[str, tk.PhotoImage] = {}
+        self._preview_tokens: dict[str, int] = {"movies": 0, "experiences": 0}
+        self._rows_by_kind: dict[str, dict[str, dict[str, object]]] = {"movies": {}, "experiences": {}}
+        self._preview_widgets: dict[str, tuple[tk.Label, tk.StringVar, tk.StringVar, tk.StringVar]] = {}
 
         self.status_var = tk.StringVar(value="Ready.")
         self.srv_var = tk.StringVar(value="CHECKING...")
@@ -407,9 +560,13 @@ class ChaosVrCompanionApp:
         nb.add(movies_tab, text="Movies Library")
         nb.add(exp_tab, text="VR Experiences")
 
-        # Movies Tree
-        self.movies_tree = self._make_tree(movies_tab, ("filename", "stereo", "size", "status"))
-        self.movies_tree.pack(fill="both", expand=True, padx=8, pady=8)
+        # Movies Tree + live preview poster panel
+        m_body = tk.Frame(movies_tab, bg=BG_DARK)
+        m_body.pack(fill="both", expand=True, padx=8, pady=8)
+        self.movies_tree = self._make_tree(m_body, ("filename", "stereo", "size", "status"))
+        self.movies_tree.pack(side="left", fill="both", expand=True)
+        self._build_preview_panel(m_body, "movies").pack(side="right", fill="y", padx=(8, 0))
+        self.movies_tree.bind("<<TreeviewSelect>>", lambda _e: self._on_select_media("movies"))
 
         m_btns = tk.Frame(movies_tab, bg=BG_DARK)
         m_btns.pack(fill="x", padx=8, pady=(0, 8))
@@ -431,8 +588,12 @@ class ChaosVrCompanionApp:
         fmt.pack(side="left", padx=6)
         self._btn(imp, "Import URL & Enhance", self._import_exp_url, bg=EMERALD_BG, border=EMERALD_HI).pack(side="left", padx=4)
 
-        self.exp_tree = self._make_tree(exp_tab, ("filename", "stereo", "size", "status"))
-        self.exp_tree.pack(fill="both", expand=True, padx=8, pady=6)
+        e_body = tk.Frame(exp_tab, bg=BG_DARK)
+        e_body.pack(fill="both", expand=True, padx=8, pady=6)
+        self.exp_tree = self._make_tree(e_body, ("filename", "stereo", "size", "status"))
+        self.exp_tree.pack(side="left", fill="both", expand=True)
+        self._build_preview_panel(e_body, "experiences").pack(side="right", fill="y", padx=(8, 0))
+        self.exp_tree.bind("<<TreeviewSelect>>", lambda _e: self._on_select_media("experiences"))
 
         e_btns = tk.Frame(exp_tab, bg=BG_DARK)
         e_btns.pack(fill="x", padx=8, pady=(0, 8))
@@ -441,6 +602,92 @@ class ChaosVrCompanionApp:
         self._btn(e_btns, "Sync Top 10 Curated Rides", self._sync_top_10).pack(side="left", padx=3)
         self._btn(e_btns, "Remove from Library", lambda: self._remove_selected("experiences")).pack(side="right", padx=3)
         self._btn(e_btns, "Delete from Disk", lambda: self._delete_selected("experiences"), bg=GARNET_DEL, fg=TEXT_WHITE, border=BORDER_SLATE).pack(side="right", padx=3)
+
+    def _build_preview_panel(self, parent: tk.Widget, kind: str) -> tk.Frame:
+        panel = tk.Frame(
+            parent,
+            bg=CARD_BG,
+            highlightthickness=1,
+            highlightbackground=BORDER_SLATE,
+            padx=10,
+            pady=10,
+            width=344,
+        )
+        panel.pack_propagate(False)
+        tk.Label(panel, text="LIVE PREVIEW (SINGLE EYE 16:9)", bg=CARD_BG, fg=EMERALD_HI, font=("Sans", 9, "bold")).pack(anchor="w")
+        img_lbl = tk.Label(
+            panel,
+            text="Select an item to preview",
+            bg=BG_DARK,
+            fg=TEXT_MUTED,
+            width=40,
+            height=10,
+            highlightthickness=1,
+            highlightbackground=BORDER_SLATE,
+        )
+        img_lbl.pack(fill="x", pady=(8, 10))
+        title_var = tk.StringVar(value="No selection")
+        specs_var = tk.StringVar(value="—")
+        source_var = tk.StringVar(value="—")
+        tk.Label(panel, textvariable=title_var, bg=CARD_BG, fg=TEXT_WHITE, font=("Sans", 11, "bold"), wraplength=316, justify="left").pack(anchor="w")
+        tk.Label(panel, textvariable=specs_var, bg=CARD_BG, fg=EMERALD_HI, font=("Sans", 9, "bold"), wraplength=316, justify="left").pack(anchor="w", pady=(4, 2))
+        tk.Label(panel, textvariable=source_var, bg=CARD_BG, fg=TEXT_MUTED, font=("Sans", 9), wraplength=316, justify="left").pack(anchor="w")
+        self._preview_widgets[kind] = (img_lbl, title_var, specs_var, source_var)
+        return panel
+
+    def _on_select_media(self, kind: str) -> None:
+        tree = self.movies_tree if kind == "movies" else self.exp_tree
+        sel = tree.selection()
+        if not sel:
+            return
+        vals = tree.item(sel[0], "values")
+        fname = str(vals[0]) if vals else None
+        if not fname:
+            return
+        row = self._rows_by_kind.get(kind, {}).get(fname)
+        if row is None:
+            return
+        widgets = self._preview_widgets.get(kind)
+        if widgets is None:
+            return
+        img_lbl, title_var, specs_var, source_var = widgets
+        info = build_media_preview_info(row)
+        title_var.set(info["title"])
+        specs_var.set(info["specs"])
+        source_var.set(info["source"])
+        img_lbl.configure(image="", text="Loading preview...")
+        self._preview_photos.pop(kind, None)
+
+        token = self._preview_tokens.get(kind, 0) + 1
+        self._preview_tokens[kind] = token
+        video_path = Path(str(row.get("path", "")))
+        stereo = info["stereo_mode"]
+
+        def _worker() -> None:
+            png_bytes = render_preview_png_bytes(video_path, stereo, width=320, height=180)
+            try:
+                self.root.after(0, lambda data=png_bytes, tok=token: self._apply_preview_bytes(kind, tok, data))
+            except (tk.TclError, RuntimeError):
+                pass
+
+        threading.Thread(target=_worker, name=f"preview-{kind}", daemon=True).start()
+
+    def _apply_preview_bytes(self, kind: str, token: int, png_bytes: bytes | None) -> None:
+        if self._preview_tokens.get(kind) != token:
+            return
+        widgets = self._preview_widgets.get(kind)
+        if widgets is None:
+            return
+        img_lbl = widgets[0]
+        if not png_bytes:
+            img_lbl.configure(image="", text="Preview unavailable (ffmpeg missing or unreadable)")
+            return
+        try:
+            photo = tk.PhotoImage(data=png_bytes)
+            self._preview_photos[kind] = photo
+            img_lbl.configure(image=photo, text="")
+        except tk.TclError:
+            img_lbl.configure(image="", text="Preview decode failed")
 
     def _make_tree(self, parent: tk.Widget, cols: tuple[str, ...]) -> ttk.Treeview:
         tree = ttk.Treeview(parent, columns=cols, show="headings", selectmode="browse")
@@ -525,15 +772,19 @@ class ChaosVrCompanionApp:
         t_url = str(t_state.get("tunnel_url", "")).strip()
         net_label = f"Internet: {t_url}" if t_url else "Internet: OFF"
         self.srv_var.set(f"Server: {'RUNNING' if active else 'STOPPED'}  |  {net_label}  |  Movies: {self.manager.movies_dir}  |  Rides: {self.manager.experiences_dir}")
-        self._reload_tree(self.movies_tree, self.manager.list_items("movies"))
-        self._reload_tree(self.exp_tree, self.manager.list_items("experiences"))
+        self._reload_tree(self.movies_tree, "movies", self.manager.list_items("movies"))
+        self._reload_tree(self.exp_tree, "experiences", self.manager.list_items("experiences"))
 
-    def _reload_tree(self, tree: ttk.Treeview, rows: list[dict[str, object]]) -> None:
+    def _reload_tree(self, tree: ttk.Treeview, kind: str, rows: list[dict[str, object]]) -> None:
         for iid in tree.get_children():
             tree.delete(iid)
+        mapping: dict[str, dict[str, object]] = {}
         for row in rows:
+            fname = str(row["filename"])
+            mapping[fname] = row
             status = "3D+ Enhanced" if row["enhanced"] else "Ready"
-            tree.insert("", "end", values=(row["filename"], row["stereo_mode"], _fmt_size(int(row["size_bytes"])), status))
+            tree.insert("", "end", values=(fname, row["stereo_mode"], _fmt_size(int(row["size_bytes"])), status))
+        self._rows_by_kind[kind] = mapping
 
     def _selected_filename(self, kind: str) -> str | None:
         tree = self.movies_tree if kind == "movies" else self.exp_tree

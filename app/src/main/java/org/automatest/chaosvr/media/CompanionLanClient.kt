@@ -33,6 +33,19 @@ data class CompanionPairingConfig(
 
     fun normalizedTunnelUrl(): String? = validateTunnelUrl(tunnelUrl)
 
+    /**
+     * Returns the user-facing endpoint label: prefers the saved Internet tunnel hostname
+     * when connected via Internet or when transport is not yet established (offline/connecting),
+     * and shows the LAN host:port when actively connected over LAN or when no tunnel is saved.
+     */
+    fun displayEndpointLabel(activeTransport: String? = null): String {
+        val tunnelHost = normalizedTunnelUrl()?.removePrefix("https://")?.trimEnd('/')
+        if (tunnelHost != null && (activeTransport.isNullOrBlank() || activeTransport.equals("Internet", ignoreCase = true))) {
+            return tunnelHost
+        }
+        return "$host:$port"
+    }
+
     fun toPairingUri(): String {
         val h = URLEncoder.encode(host, "UTF-8")
         val p = URLEncoder.encode(spkiPinHex.lowercase(), "UTF-8")
@@ -99,6 +112,7 @@ data class CompanionMediaItem(
     val streamPath: String,
     val downloadPath: String,
     val sha256: String,
+    val thumbPath: String = "",
 )
 
 data class CompanionCatalog(
@@ -372,6 +386,47 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
         }
     }
 
+    /**
+     * Fetches an authenticated single-eye 16:9 JPEG poster from `/api/v1/thumb/<kind>/<file>`,
+     * enforcing full LAN SPKI pin / Tunnel HMAC server proof and a strict byte cap (default 512 KB).
+     */
+    fun fetchThumbnailBytes(thumbPath: String, maxBytes: Int = MAX_THUMB_BYTES): ByteArray {
+        require(isValidRemoteThumbPath(thumbPath)) { "Invalid thumbnail path" }
+        require(maxBytes in 1..MAX_THUMB_BYTES) { "Invalid thumbnail cap" }
+        val (conn, _) = openAuthenticatedConnection(thumbPath)
+        try {
+            val code = conn.responseCode
+            if (code != 200) {
+                throw IOException("Thumbnail HTTP $code")
+            }
+            val declared = conn.contentLengthLong
+            if (declared > maxBytes.toLong()) {
+                throw IOException("Thumbnail exceeded cap: $declared > $maxBytes")
+            }
+            val out = java.io.ByteArrayOutputStream()
+            conn.inputStream.use { input ->
+                val buf = ByteArray(16 * 1024)
+                var total = 0
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    total += n
+                    if (total > maxBytes) {
+                        throw IOException("Thumbnail stream exceeded cap: $maxBytes")
+                    }
+                    out.write(buf, 0, n)
+                }
+            }
+            val bytes = out.toByteArray()
+            if (bytes.isEmpty()) {
+                throw IOException("Empty thumbnail response")
+            }
+            return bytes
+        } finally {
+            conn.disconnect()
+        }
+    }
+
     fun downloadFile(
         item: CompanionMediaItem,
         destDir: File,
@@ -478,7 +533,56 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
 
     companion object {
         const val DEFAULT_LAN_RETRY_COOLDOWN_MS = 30_000L
+        const val MAX_THUMB_BYTES = 512 * 1024
         internal val DEFAULT_RETRY_BACKOFF_MS = longArrayOf(150L, 350L)
+
+        fun isValidRemoteThumbPath(thumbPath: String): Boolean {
+            if (!thumbPath.startsWith("/api/v1/thumb/")) return false
+            if (thumbPath.contains('?') || thumbPath.contains('#') || thumbPath.contains('\\') ||
+                thumbPath.contains("..") || thumbPath.any { it.code < 32 }
+            ) {
+                return false
+            }
+            val decoded = try {
+                URLDecoder.decode(thumbPath, "UTF-8")
+            } catch (_: Throwable) {
+                return false
+            }
+            if (!decoded.startsWith("/api/v1/thumb/") || decoded.contains('%') ||
+                decoded.contains('?') || decoded.contains('#') || decoded.contains('\\') ||
+                decoded.contains("..") || decoded.any { it.code < 32 }
+            ) {
+                return false
+            }
+            val parts = decoded.substringAfter("/api/v1/thumb/").split('/')
+            return parts.size == 2 &&
+                (parts[0] == "movies" || parts[0] == "experiences") &&
+                parts[1].isNotBlank() &&
+                !parts[1].startsWith('.')
+        }
+
+        /**
+         * Returns [x, y, width, height] for extracting a single eye from SBS/OU frames.
+         */
+        fun singleEyeCropBounds(srcWidth: Int, srcHeight: Int, stereoMode: CinemaStereoMode): IntArray {
+            val w = srcWidth.coerceAtLeast(1)
+            val h = srcHeight.coerceAtLeast(1)
+            return when (stereoMode) {
+                CinemaStereoMode.VR360_SBS,
+                CinemaStereoMode.VR180_SBS,
+                CinemaStereoMode.HALF_SBS,
+                CinemaStereoMode.FULL_SBS -> intArrayOf(0, 0, (w / 2).coerceAtLeast(1), h)
+                CinemaStereoMode.VR360_OU,
+                CinemaStereoMode.HALF_OU,
+                CinemaStereoMode.FULL_OU -> intArrayOf(0, 0, w, (h / 2).coerceAtLeast(1))
+                else -> intArrayOf(0, 0, w, h)
+            }
+        }
+
+        fun thumbCacheKey(sourceId: String): String {
+            val digest = MessageDigest.getInstance("SHA-256").digest(sourceId.toByteArray(Charsets.UTF_8))
+            return digest.take(12).joinToString("") { "%02x".format(it) }
+        }
 
         fun redactedErrorTag(err: Throwable): String {
             val simple = err.javaClass.simpleName.ifBlank { "Error" }
@@ -623,6 +727,7 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
                     streamPath = streamPath,
                     downloadPath = downloadPath,
                     sha256 = obj["sha256"]?.toString().orEmpty(),
+                    thumbPath = obj["thumb_path"]?.toString().orEmpty(),
                 )
             }
             return out

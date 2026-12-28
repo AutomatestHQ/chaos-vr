@@ -16,6 +16,7 @@ object CompanionPairDialog {
         context: Context,
         existing: CompanionPairingConfig?,
         onPaired: (CompanionPairingConfig) -> Unit,
+        onClear: () -> Unit = {},
     ) {
         val density = context.resources.displayMetrics.density
         val pad = (16f * density).toInt()
@@ -28,10 +29,11 @@ object CompanionPairDialog {
             setText(existing?.toPairingUri().orEmpty())
             setSingleLine(false)
             maxLines = 4
+            setSelectAllOnFocus(true)
         }
         box.addView(uriField)
 
-        AlertDialog.Builder(context)
+        val dialog = AlertDialog.Builder(context)
             .setTitle("Pair Companion Computer")
             .setMessage("Paste the pinned pairing URI printed by chaos-vr-baker --serve:")
             .setView(box)
@@ -41,7 +43,17 @@ object CompanionPairDialog {
                     onPaired(cfg)
                 }
             }
+            .setNeutralButton("Clear") { _, _ ->
+                onClear()
+            }
             .setNegativeButton("Cancel", null)
-            .show()
+            .create()
+        dialog.setOnShowListener {
+            if (!uriField.text.isNullOrEmpty()) {
+                uriField.requestFocus()
+                uriField.selectAll()
+            }
+        }
+        dialog.show()
     }
 }

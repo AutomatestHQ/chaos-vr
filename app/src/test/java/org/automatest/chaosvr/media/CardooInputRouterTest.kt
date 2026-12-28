@@ -44,10 +44,18 @@ class CardooInputRouterTest {
     }
 
     @Test
-    fun detectsMediumHoldAndLabelsAllFiveDiegeticSlots() {
+    fun detectsMediumHoldAndDisjointRecenterHoldAndLabelsFiveSlots() {
         assertFalse(CardooInputRouter.isMediumHoldDiegeticToggle(300L))
         assertTrue(CardooInputRouter.isMediumHoldDiegeticToggle(900L))
+        assertFalse(CardooInputRouter.isMediumHoldDiegeticToggle(1000L))
         assertFalse(CardooInputRouter.isMediumHoldDiegeticToggle(2500L))
+        // Recenter window (1.0s-1.8s) is strictly disjoint from both menu toggle and 5s Parent-Lock
+        assertFalse(CardooInputRouter.isHoldRecenter(999L))
+        assertTrue(CardooInputRouter.isHoldRecenter(1000L))
+        assertTrue(CardooInputRouter.isHoldRecenter(1400L))
+        assertTrue(CardooInputRouter.isHoldRecenter(1800L))
+        assertFalse(CardooInputRouter.isHoldRecenter(1801L))
+        assertFalse(CardooInputRouter.isHoldRecenter(5000L))
         assertEquals("LOOK", CardooInputRouter.diegeticSlotLabel(0, false))
         assertEquals("EXPERIENCE", CardooInputRouter.diegeticSlotLabel(1, false))
         assertEquals("CINEMA", CardooInputRouter.diegeticSlotLabel(2, false))

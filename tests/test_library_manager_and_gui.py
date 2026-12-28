@@ -351,6 +351,56 @@ class LibraryManagerAndGuiTest(unittest.TestCase):
                 spawned[0].join(timeout=5.0)
             self.assertFalse(app._verifying_tunnel)
 
+    def test_gui_preview_info_and_png_extraction_cache(self) -> None:
+        import json as _json
+        from chaos_vr_baker.desktop_gui import build_media_preview_info, render_preview_png_bytes
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vid = root / "01-hyper-rollercoaster.360-sbs.mp4"
+            vid.write_bytes(b"FAKEVIDEO")
+            vid.with_suffix(".meta.json").write_text(
+                _json.dumps({
+                    "title": "Hyper VR Roller Coaster",
+                    "stereo_mode": "VR360_SBS",
+                    "width": 3840,
+                    "height": 1920,
+                    "fps": 60.0,
+                    "youtube_id": "TJ5WOsZuwvQ",
+                }),
+                encoding="utf-8",
+            )
+            info = build_media_preview_info({"path": str(vid), "filename": vid.name})
+            self.assertEqual(info["title"], "Hyper VR Roller Coaster")
+            self.assertIn("3840x1920", info["specs"])
+            self.assertIn("60 fps", info["specs"])
+            self.assertIn("VR360_SBS", info["specs"])
+            self.assertEqual(info["source"], "YouTube ID: TJ5WOsZuwvQ")
+
+            cache_dir = root / "cache"
+            fake_png = b"\x89PNG\r\n\x1a\nMOCKPNG"
+            calls = 0
+
+            def _fake_which(name: str) -> str | None:
+                return f"/usr/bin/{name}" if name in ("ffmpeg", "ffprobe") else None
+
+            def _fake_run(cmd, **kwargs):
+                nonlocal calls
+                if Path(str(cmd[0])).name == "ffmpeg":
+                    calls += 1
+                    self.assertIn("crop=iw/2:ih:0:0", cmd[cmd.index("-vf") + 1])
+                    Path(cmd[-1]).write_bytes(fake_png)
+                    return mock.Mock(returncode=0, stdout="", stderr="")
+                return mock.Mock(returncode=0, stdout="12.0\n", stderr="")
+
+            with mock.patch("chaos_vr_baker.desktop_gui.shutil.which", side_effect=_fake_which), \
+                 mock.patch("chaos_vr_baker.desktop_gui.subprocess.run", side_effect=_fake_run):
+                b1 = render_preview_png_bytes(vid, "VR360_SBS", cache_dir=cache_dir)
+                b2 = render_preview_png_bytes(vid, "VR360_SBS", cache_dir=cache_dir)
+            self.assertEqual(b1, fake_png)
+            self.assertEqual(b2, fake_png)
+            self.assertEqual(calls, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
