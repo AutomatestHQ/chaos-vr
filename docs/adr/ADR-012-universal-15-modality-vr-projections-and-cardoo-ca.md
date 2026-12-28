@@ -1,0 +1,9 @@
+<!-- SPDX-License-Identifier: MIT -->
+# ADR-012: Universal 15-Modality VR-Glasses Projections & CardoO 40mm Lateral Chromatic Aberration Pre-Warp
+
+- **Status:** Accepted (`Wave W8` / `[CVR-OMNI-EXP-E1]`)
+- **Context:** `Chaos VR` (`v1.20261228.13`) renders 11 baseline `CinemaStereoMode` projections (`FLAT_2D`..`VR360_OU`) on **CardoO VR Max** (`CEGVRH06`, `40 mm` HD resin aspherical lenses, `90-100 deg` FOV, `60-70 mm` mechanical IPD + `50-70 mm` software kid IPD, BT V5.3 stereo, 1 physical Action Button). Real-world VR media and interactive experiences expose four projection/optical gaps: (1) YouTube 4K/8K 360 streams use **Equi-Angular Cubemap (`VR360_EAC` `3x2` mono and `VR360_EAC_OU` stacked stereo)** rather than equirectangular UV, causing twisted cube-edge seams; (2) VR180 cameras emit **Equidistant Dual-Fisheye (`VR180_FISHEYE_SBS`)** (`r = f * theta`); (3) iPhone Spatial Video & Android XR emit **Multiview-HEVC (`MV_HEVC_SPATIAL`)** requiring dual-view extraction (`view:0`, `view:1`) and a feathered floating comfort window; (4) `40 mm` resin lenses introduce lateral RGB chromatic dispersion near `35-50 deg` eccentricity while `.cvr3d` sidecars enable seated `RGBD_6DOF_PARALLAX` micro-parallax (`<= 1.5 deg`).
+- **Decision:**
+  1. Add `VR360_EAC`, `VR360_EAC_OU`, `VR180_FISHEYE_SBS`, `MV_HEVC_SPATIAL`, and `RGBD_6DOF_PARALLAX` to the native C++20/GLES 3.2 pipeline (`omni_projection_math.hpp`, `omni_eac_fisheye_rgbd.frag`) and Kotlin catalog (`OmniExperienceModality.kt`).
+  2. Implement per-channel RGB Brown-Conrady pre-warp `p'_c = p * s_c * (1 + k1*r^2 + k2*r^4)` with default CardoO 40mm dispersion scales `(s_R=0.992, s_G=1.000, s_B=1.011)` and half-texel seam clamping on EAC cubemap faces.
+  3. Preserve `ADR-007` COPPA Zero-Egress invariance (`0` `CAMERA`, `0` `RECORD_AUDIO` permissions): spatial orientation peeks use open-visor / hardware comfort breaks rather than camera passthrough.
