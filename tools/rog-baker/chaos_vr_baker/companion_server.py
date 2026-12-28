@@ -779,7 +779,7 @@ class CompanionState:
                     self._enhance_jobs[job_key] = {
                         "job": job_key,
                         "status": "failed",
-                        "error": str(exc),
+                        "error": redact_tunnel_output(str(exc), secret_values=(self.token,)),
                     }
 
         threading.Thread(target=_worker, name=f"enhance-{target.stem}", daemon=True).start()

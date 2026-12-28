@@ -228,8 +228,128 @@ class LibraryManagerAndGuiTest(unittest.TestCase):
                 self.assertTrue(res_ok["https_ok"])
                 self.assertNotIn(server.token, str(res_ok["detail"]))
                 self.assertIn("1 movies", str(res_ok["detail"]))
+
+                # 4. Missing SPKI pin fails closed (and missing token does not mutate disk)
+                pin_path = cert_dir / "spki.sha256"
+                saved_pin = pin_path.read_text(encoding="utf-8")
+                pin_path.unlink()
+                res_no_pin = verify_tunnel_health(cert_dir, ssl_context=client_ctx, timeout_s=5.0)
+                self.assertFalse(res_no_pin["ok"])
+                self.assertEqual(res_no_pin["state"], "MISSING_PIN")
+                pin_path.write_text(saved_pin, encoding="utf-8")
+
+                empty_cert_dir = root / "empty_tls"
+                write_tunnel_state(empty_cert_dir, f"https://127.0.0.1:{server.port}", "quick", ready=True)
+                res_no_tok = verify_tunnel_health(empty_cert_dir, ssl_context=client_ctx, timeout_s=5.0)
+                self.assertFalse(res_no_tok["ok"])
+                self.assertEqual(res_no_tok["state"], "MISSING_TOKEN")
+                self.assertFalse((empty_cert_dir / "token.hex").exists())
+
+                # 5. Missing/tampered server proof fails closed
+                class _FakeResp:
+                    def __init__(self, body_bytes: bytes, hdrs: dict[str, str], status: int = 200) -> None:
+                        self.status = status
+                        self._body = body_bytes
+                        self.headers = hdrs
+                    def read(self) -> bytes:
+                        return self._body
+                    def __enter__(self):
+                        return self
+                    def __exit__(self, *args):
+                        return False
+
+                fake_opener = mock.Mock()
+                fake_opener.open.return_value = _FakeResp(b'{"status":"ok","movies_count":1,"experiences_count":0}', {})
+                with mock.patch("chaos_vr_baker.desktop_gui.urllib.request.build_opener", return_value=fake_opener):
+                    res_no_proof = verify_tunnel_health(cert_dir, ssl_context=client_ctx, timeout_s=5.0)
+                self.assertFalse(res_no_proof["ok"])
+                self.assertEqual(res_no_proof["state"], "PROOF_MISSING")
+
+                fake_opener.open.return_value = _FakeResp(
+                    b'{"status":"ok","movies_count":1,"experiences_count":0}',
+                    {"X-ChaosVR-Server-Proof": "0" * 64},
+                )
+                with mock.patch("chaos_vr_baker.desktop_gui.urllib.request.build_opener", return_value=fake_opener):
+                    res_bad_proof = verify_tunnel_health(cert_dir, ssl_context=client_ctx, timeout_s=5.0)
+                self.assertFalse(res_bad_proof["ok"])
+                self.assertEqual(res_bad_proof["state"], "PROOF_MISMATCH")
+
+                # 6. Malformed counts JSON fails closed as BAD_RESPONSE
+                orig_compute = __import__("chaos_vr_baker.desktop_gui", fromlist=["compute_server_proof"]).compute_server_proof
+                with mock.patch("chaos_vr_baker.desktop_gui.secrets.token_hex", return_value="a" * 32):
+                    valid_proof = orig_compute(server.token, saved_pin.strip().lower(), "a" * 32, "/api/v1/health")
+                    fake_opener.open.return_value = _FakeResp(
+                        b'{"status":"ok","movies_count":"not-an-int","experiences_count":0}',
+                        {"X-ChaosVR-Server-Proof": valid_proof},
+                    )
+                    with mock.patch("chaos_vr_baker.desktop_gui.urllib.request.build_opener", return_value=fake_opener):
+                        res_bad_cnt = verify_tunnel_health(cert_dir, ssl_context=client_ctx, timeout_s=5.0)
+                self.assertFalse(res_bad_cnt["ok"])
+                self.assertEqual(res_bad_cnt["state"], "BAD_RESPONSE")
             finally:
                 server.shutdown()
+
+            # 7. HTTP 302 redirect MUST NOT be followed (prevents X-ChaosVR-Token leak)
+            from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+            redirect_targets_hit: list[str] = []
+
+            class _RedirectHandler(BaseHTTPRequestHandler):
+                def log_message(self, format: str, *args: object) -> None:
+                    return
+                def do_GET(self) -> None:
+                    if self.path == "/api/v1/health":
+                        self.send_response(302)
+                        self.send_header("Location", "/leaked")
+                        self.end_headers()
+                    else:
+                        redirect_targets_hit.append(self.headers.get("X-ChaosVR-Token", ""))
+                        self.send_response(200)
+                        self.end_headers()
+
+            r_srv = ThreadingHTTPServer(("127.0.0.1", 0), _RedirectHandler)
+            r_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            r_ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+            r_ctx.load_cert_chain(certfile=str(cert_dir / "leaf-cert.pem"), keyfile=str(cert_dir / "leaf-key.pem"))
+            r_srv.socket = r_ctx.wrap_socket(r_srv.socket, server_side=True)
+            r_port = int(r_srv.server_address[1])
+            rt = threading.Thread(target=r_srv.serve_forever, daemon=True)
+            rt.start()
+            try:
+                write_tunnel_state(cert_dir, f"https://127.0.0.1:{r_port}", "quick", ready=True)
+                client_ctx = ssl.create_default_context(cafile=str(cert_dir / "leaf-cert.pem"))
+                client_ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+                res_redir = verify_tunnel_health(cert_dir, ssl_context=client_ctx, timeout_s=5.0)
+                self.assertFalse(res_redir["ok"])
+                self.assertEqual(res_redir["state"], "UNREACHABLE")
+                self.assertEqual(redirect_targets_hit, [])
+            finally:
+                r_srv.shutdown()
+                r_srv.server_close()
+
+            # 8. _verify_tunnel always clears _verifying_tunnel even if verify_tunnel_health raises unexpectedly
+            mod = importlib.import_module("chaos_vr_baker.desktop_gui")
+            app = mod.ChaosVrCompanionApp.__new__(mod.ChaosVrCompanionApp)
+            app._verifying_tunnel = False
+            app.tunnel_indicator_var = mock.Mock()
+            app.status_var = mock.Mock()
+            app.tunnel_indicator_lbl = None
+            app.root = mock.Mock()
+            app.root.after.side_effect = lambda _ms, fn: fn()
+
+            spawned: list[threading.Thread] = []
+            real_thread = threading.Thread
+
+            def _track_t(*args, **kwargs):
+                th = real_thread(*args, **kwargs)
+                spawned.append(th)
+                return th
+
+            with mock.patch("chaos_vr_baker.desktop_gui.threading.Thread", side_effect=_track_t), \
+                 mock.patch("chaos_vr_baker.desktop_gui.verify_tunnel_health", side_effect=RuntimeError("boom")):
+                app._verify_tunnel()
+                self.assertEqual(len(spawned), 1)
+                spawned[0].join(timeout=5.0)
+            self.assertFalse(app._verifying_tunnel)
 
 
 if __name__ == "__main__":

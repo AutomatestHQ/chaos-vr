@@ -94,7 +94,11 @@ double ResonanceHrtfMixer::mixBlock(ChannelLayout layout,
         reset();
     }
 
-    const float yaw = headYawRad(head_pose.normalized());
+    const bool pose_finite = std::isfinite(head_pose.w) && std::isfinite(head_pose.x) &&
+                             std::isfinite(head_pose.y) && std::isfinite(head_pose.z);
+    const Quat safe_pose = pose_finite ? head_pose.normalized() : Quat{};
+    const float raw_yaw = headYawRad(safe_pose);
+    const float yaw = std::isfinite(raw_yaw) ? raw_yaw : 0.0f;
     const float reflection_gain = (preset_ == RoomPreset::Dry) ? 0.02f
                                 : (preset_ == RoomPreset::Warm) ? 0.08f
                                 : 0.14f;
@@ -132,19 +136,26 @@ double ResonanceHrtfMixer::mixBlock(ChannelLayout layout,
             const float gr = do_ramp
                 ? (prev_gain_r_[cu] + (gain_r[cu] - prev_gain_r_[cu]) * ramp_t)
                 : gain_r[cu];
-            const float sample = interleaved_pcm[i * static_cast<size_t>(ch) + cu];
+            const float raw_sample = interleaved_pcm[i * static_cast<size_t>(ch) + cu];
+            const float sample = std::isfinite(raw_sample) ? raw_sample : 0.0f;
             l += sample * gl;
             r += sample * gr;
         }
+        if (!std::isfinite(l)) l = 0.0f;
+        if (!std::isfinite(r)) r = 0.0f;
         // Persistent cinema early-reflection delay line + gentle cross-feed.
-        const float delayed_l = delay_left_[delay_idx_];
-        const float delayed_r = delay_right_[delay_idx_];
-        delay_left_[delay_idx_] = l + delayed_l * (reflection_gain * 0.5f);
-        delay_right_[delay_idx_] = r + delayed_r * (reflection_gain * 0.5f);
+        const float delayed_l = std::isfinite(delay_left_[delay_idx_]) ? delay_left_[delay_idx_] : 0.0f;
+        const float delayed_r = std::isfinite(delay_right_[delay_idx_]) ? delay_right_[delay_idx_] : 0.0f;
+        const float next_l = l + delayed_l * (reflection_gain * 0.5f);
+        const float next_r = r + delayed_r * (reflection_gain * 0.5f);
+        delay_left_[delay_idx_] = std::isfinite(next_l) ? next_l : 0.0f;
+        delay_right_[delay_idx_] = std::isfinite(next_r) ? next_r : 0.0f;
         delay_idx_ = (delay_idx_ + 1) % kEarlyReflectionDelaySamples;
 
-        out_preview[i].left = l + delayed_r * reflection_gain + r * (reflection_gain * 0.5f);
-        out_preview[i].right = r + delayed_l * reflection_gain + l * (reflection_gain * 0.5f);
+        const float out_l = l + delayed_r * reflection_gain + r * (reflection_gain * 0.5f);
+        const float out_r = r + delayed_l * reflection_gain + l * (reflection_gain * 0.5f);
+        out_preview[i].left = std::isfinite(out_l) ? out_l : 0.0f;
+        out_preview[i].right = std::isfinite(out_r) ? out_r : 0.0f;
     }
 
     prev_gain_l_ = gain_l;

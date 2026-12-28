@@ -158,4 +158,43 @@ class VoxelSandboxGridTest {
         session.resetVoxelFort()
         assertEquals(VoxelKind.AIR, session.voxelGrid.getBlock(0, 1, 1))
     }
+
+    @Test
+    fun concurrentUiMutationsAndGlMeshingRemainThreadSafe() {
+        val grid = VoxelSandboxGrid()
+        val errors = java.util.concurrent.ConcurrentLinkedQueue<Throwable>()
+        val writer = Thread {
+            try {
+                for (i in 0 until 80) {
+                    val x = (i % 7) - 3
+                    grid.placeBlock(x, 2, 2, VoxelKind.OBSIDIAN_BRICK)
+                    grid.placeBlock(x, 3, 2, VoxelKind.AQUA_CRYSTAL)
+                    grid.undo()
+                    grid.mineBlock(x, 2, 2)
+                    if (i % 20 == 0) {
+                        val snap = grid.serialize()
+                        assertTrue(grid.deserialize(snap))
+                    }
+                }
+            } catch (t: Throwable) {
+                errors.add(t)
+            }
+        }
+        val reader = Thread {
+            try {
+                for (i in 0 until 80) {
+                    val mesh = grid.buildCulledMesh()
+                    assertEquals(0, mesh.size % 10)
+                    grid.raycast(0.5f, 1.5f, 3.5f, 0f, 0f, -1f, maxDist = 12f)
+                }
+            } catch (t: Throwable) {
+                errors.add(t)
+            }
+        }
+        writer.start()
+        reader.start()
+        writer.join(5_000L)
+        reader.join(5_000L)
+        assertTrue("Concurrent voxel access failed: $errors", errors.isEmpty())
+    }
 }

@@ -2,6 +2,8 @@
 """Native tkinter GUI for managing Chaos VR Companion movies, rides, and server status."""
 from __future__ import annotations
 
+import hmac
+import http.client
 import json
 import secrets
 import socket
@@ -98,6 +100,19 @@ def format_action_error(action: str, exc: BaseException) -> dict[str, str]:
     }
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Fail closed on 3xx responses so X-ChaosVR-Token is never forwarded across redirects."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            "Redirects disallowed for authenticated health probe",
+            headers,
+            fp,
+        )
+
+
 def verify_tunnel_health(
     cert_dir: Path = DEFAULT_CERT_DIR,
     *,
@@ -144,15 +159,44 @@ def verify_tunnel_health(
             "detail": redact_tunnel_output(f"DNS lookup failed for {hostname}: {exc}"),
         }
 
-    token = ensure_auth_token(cdir)
-    nonce = secrets.token_hex(16)
+    token_file = cdir / "token.hex"
     pin_file = cdir / "spki.sha256"
-    expected_pin = pin_file.read_text(encoding="utf-8").strip().lower() if pin_file.is_file() else ""
+    try:
+        token = token_file.read_text(encoding="utf-8").strip() if token_file.is_file() else ""
+        expected_pin = pin_file.read_text(encoding="utf-8").strip().lower() if pin_file.is_file() else ""
+    except OSError as exc:
+        return {
+            "ok": False,
+            "state": "CREDENTIAL_ERROR",
+            "dns_ok": True,
+            "https_ok": False,
+            "tunnel_url": tunnel_url,
+            "detail": redact_tunnel_output(f"Failed reading companion credentials: {exc}"),
+        }
+    if len(token) < 32:
+        return {
+            "ok": False,
+            "state": "MISSING_TOKEN",
+            "dns_ok": True,
+            "https_ok": False,
+            "tunnel_url": tunnel_url,
+            "detail": "Companion auth token missing; start the companion server first.",
+        }
+    if len(expected_pin) != 64:
+        return {
+            "ok": False,
+            "state": "MISSING_PIN",
+            "dns_ok": True,
+            "https_ok": False,
+            "tunnel_url": tunnel_url,
+            "detail": "Companion SPKI pin missing; start the companion server first.",
+        }
 
+    nonce = secrets.token_hex(16)
     ctx = ssl_context
     if ctx is None:
         ctx = ssl.create_default_context()
-        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_3
 
     health_path = "/api/v1/health"
     req = urllib.request.Request(
@@ -163,13 +207,24 @@ def verify_tunnel_health(
         },
         method="GET",
     )
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPSHandler(context=ctx),
+        _NoRedirectHandler(),
+    )
     t0 = time.monotonic()
     try:
-        with urllib.request.urlopen(req, context=ctx, timeout=timeout_s) as resp:
+        with opener.open(req, timeout=timeout_s) as resp:
             status = getattr(resp, "status", 200)
             body = resp.read().decode("utf-8", errors="replace")
             resp_proof = (resp.headers.get("X-ChaosVR-Server-Proof") or "").strip().lower()
-    except (urllib.error.HTTPError, urllib.error.URLError, ssl.SSLError, OSError) as exc:
+    except (
+        urllib.error.HTTPError,
+        urllib.error.URLError,
+        http.client.HTTPException,
+        ssl.SSLError,
+        TimeoutError,
+        OSError,
+    ) as exc:
         return {
             "ok": False,
             "state": "UNREACHABLE",
@@ -190,17 +245,25 @@ def verify_tunnel_health(
             "detail": redact_tunnel_output(f"Unexpected HTTP {status} from {hostname}", secret_values=(token,)),
         }
 
-    if expected_pin and resp_proof:
-        expected_proof = compute_server_proof(token, expected_pin, nonce, health_path)
-        if resp_proof != expected_proof:
-            return {
-                "ok": False,
-                "state": "PROOF_MISMATCH",
-                "dns_ok": True,
-                "https_ok": False,
-                "tunnel_url": tunnel_url,
-                "detail": "Server identity proof mismatch.",
-            }
+    if not resp_proof:
+        return {
+            "ok": False,
+            "state": "PROOF_MISSING",
+            "dns_ok": True,
+            "https_ok": False,
+            "tunnel_url": tunnel_url,
+            "detail": "Server identity proof header missing.",
+        }
+    expected_proof = compute_server_proof(token, expected_pin, nonce, health_path)
+    if not hmac.compare_digest(resp_proof, expected_proof):
+        return {
+            "ok": False,
+            "state": "PROOF_MISMATCH",
+            "dns_ok": True,
+            "https_ok": False,
+            "tunnel_url": tunnel_url,
+            "detail": "Server identity proof mismatch.",
+        }
 
     try:
         payload = json.loads(body)
@@ -223,8 +286,18 @@ def verify_tunnel_health(
             "detail": f"Health status not ok on {hostname}.",
         }
 
-    movies = int(payload.get("movies_count") or 0)
-    rides = int(payload.get("experiences_count") or 0)
+    try:
+        movies = int(payload.get("movies_count") or 0)
+        rides = int(payload.get("experiences_count") or 0)
+    except (ValueError, TypeError):
+        return {
+            "ok": False,
+            "state": "BAD_RESPONSE",
+            "dns_ok": True,
+            "https_ok": False,
+            "tunnel_url": tunnel_url,
+            "detail": f"Invalid catalog counts in health response from {hostname}.",
+        }
     return {
         "ok": True,
         "state": "HEALTHY",
@@ -412,7 +485,18 @@ class ChaosVrCompanionApp:
         self.status_var.set("Verifying tunnel DNS and HTTPS health...")
 
         def _worker() -> None:
-            result = verify_tunnel_health(DEFAULT_CERT_DIR)
+            try:
+                result = verify_tunnel_health(DEFAULT_CERT_DIR)
+            except Exception as exc:
+                err = format_action_error("verify tunnel", exc)
+                result = {
+                    "ok": False,
+                    "state": "ERROR",
+                    "dns_ok": False,
+                    "https_ok": False,
+                    "tunnel_url": "",
+                    "detail": err["display"],
+                }
             self.root.after(0, lambda res=result: self._finish_verify_tunnel(res))
 
         threading.Thread(target=_worker, name="verify-tunnel", daemon=True).start()

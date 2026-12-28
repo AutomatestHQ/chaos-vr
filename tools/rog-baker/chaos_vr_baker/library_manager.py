@@ -62,10 +62,12 @@ def _slugify(raw: str) -> str:
 
 
 def _atomic_copy_file(src: Path, dest: Path) -> None:
-    """Copy to a hidden .import.part staging file in the destination dir and atomically replace."""
+    """Copy to a hidden .import.part staging file, fsync, and atomically replace."""
     tmp_dest = dest.parent / f".{dest.name}.{os.getpid()}.{secrets.token_hex(4)}.import.part"
     try:
         shutil.copy2(str(src), str(tmp_dest))
+        with tmp_dest.open("rb") as fh:
+            os.fsync(fh.fileno())
         os.replace(str(tmp_dest), str(dest))
     except BaseException:
         try:

@@ -1414,7 +1414,7 @@ void main() {
         } else if (uCueShape == 2) {
             shapeMask = smoothstep(0.15, 0.45, -p.x);
         } else if (uCueShape == 3) {
-            shapeMask = smoothstep(0.55, 0.35, abs(p.x)) * smoothstep(0.68, 0.82, abs(p.y));
+            shapeMask = (1.0 - smoothstep(0.35, 0.55, abs(p.x))) * smoothstep(0.68, 0.82, abs(p.y));
         }
         float alpha = clamp((band * 0.85 + glow) * shapeMask * uHot, 0.0, 0.88);
         outColor = vec4(uCueColor, alpha);

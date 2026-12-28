@@ -255,9 +255,9 @@ class CinemaMoviePlayer(
                 hasLocalFile -> mp.setDataSource(requireNotNull(req.file).absolutePath)
                 req.uri != null -> mp.setDataSource(context, req.uri)
             }
-            configurePlayer(mp, surface, gen, req.title, req.startPositionMs) {
+            configurePlayer(mp, surface, gen, req.title, req.startPositionMs) { resumeMs ->
                 surroundDecoder.looping = coordinator.looping
-                surroundDecoder.start(req.file, req.uri)
+                surroundDecoder.start(req.file, req.uri, initialSeekMs = resumeMs)
             }
             val displaced = installPlayerIfCurrent(gen, mp, videoDs = null, audioDs = null)
             if (displaced == null) {
@@ -324,9 +324,9 @@ class CinemaMoviePlayer(
             val streamAudio = audioDs
             mp = MediaPlayer()
             mp.setDataSource(videoDs)
-            configurePlayer(mp, surface, gen, req.title, req.startPositionMs) {
+            configurePlayer(mp, surface, gen, req.title, req.startPositionMs) { resumeMs ->
                 surroundDecoder.looping = coordinator.looping
-                surroundDecoder.startStream(streamAudio)
+                surroundDecoder.startStream(streamAudio, initialSeekMs = resumeMs)
             }
             val displaced = installPlayerIfCurrent(gen, mp, videoDs, audioDs)
             if (displaced == null) {
@@ -384,7 +384,7 @@ class CinemaMoviePlayer(
         gen: Long,
         title: String,
         startPositionMs: Long,
-        startSurround: () -> Boolean,
+        startSurround: (resumeMs: Long) -> Boolean,
     ) {
         mp.setSurface(surface)
         mp.isLooping = coordinator.looping
@@ -423,8 +423,14 @@ class CinemaMoviePlayer(
                 safeReleaseMediaPlayer(prepared)
                 return@setOnPreparedListener
             }
+            val durMs = try {
+                prepared.duration.toLong().coerceAtLeast(0L)
+            } catch (_: Throwable) {
+                0L
+            }
+            val resumeMs = CinemaPlaybackCoordinator.resolveResumeStartMs(startPositionMs, durMs)
             val hrtfStarted = try {
-                startSurround()
+                startSurround(resumeMs)
             } catch (_: Throwable) {
                 false
             }
@@ -441,18 +447,9 @@ class CinemaMoviePlayer(
                     prepared.setVolume(0.12f, 0.12f)
                 }
                 prepared.isLooping = coordinator.looping
-                val durMs = try {
-                    prepared.duration.toLong().coerceAtLeast(0L)
-                } catch (_: Throwable) {
-                    0L
-                }
-                val resumeMs = CinemaPlaybackCoordinator.resolveResumeStartMs(startPositionMs, durMs)
                 if (resumeMs > 0L) {
                     try {
                         prepared.seekTo(resumeMs, MediaPlayer.SEEK_CLOSEST_SYNC)
-                        if (hrtfStarted) {
-                            surroundDecoder.seekToMs(resumeMs)
-                        }
                         onResumeApplied?.invoke(title, resumeMs)
                     } catch (_: Throwable) {
                     }
@@ -514,6 +511,7 @@ class CinemaMoviePlayer(
     }
 
     fun togglePlayPause(): Boolean {
+        if (!coordinator.isPrepared()) return false
         val nowPlaying: Boolean = synchronized(playerLock) {
             val mp = mediaPlayer ?: return false
             try {

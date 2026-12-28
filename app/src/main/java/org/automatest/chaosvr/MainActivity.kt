@@ -174,10 +174,15 @@ class MainActivity : Activity() {
             onVideoSizeChanged = { width, height ->
                 renderer.requestVideoFboResize(width, height)
             }
-            onCompletion = { _ ->
-                session.clearCinemaResumePosition(session.cinemaActiveMediaKey)
-                saveCinemaPreferences()
-                runOnUiThread { syncHubData() }
+            onCompletion = { finishedTitle ->
+                runOnUiThread {
+                    val key = session.cinemaActiveMediaKey
+                    if (key != null && (finishedTitle == null || session.cinemaNowPlaying == finishedTitle)) {
+                        session.clearCinemaResumePosition(key)
+                        saveCinemaPreferences()
+                    }
+                    syncHubData()
+                }
             }
             onResumeApplied = { _, _ ->
                 renderer.triggerFeedbackCue(CardooInputRouter.FeedbackCueKind.RESUME)
@@ -301,10 +306,12 @@ class MainActivity : Activity() {
                 }
             },
             onTogglePlayPauseCinema = {
-                moviePlayer.togglePlayPause()
-                persistCurrentMovieResume()
-                renderer.triggerFeedbackCue(CardooInputRouter.FeedbackCueKind.PLAY_PAUSE)
-                syncHubData()
+                if (session.cinemaActiveMediaKey != null || moviePlayer.isPlaying()) {
+                    moviePlayer.togglePlayPause()
+                    persistCurrentMovieResume()
+                    renderer.triggerFeedbackCue(CardooInputRouter.FeedbackCueKind.PLAY_PAUSE)
+                    syncHubData()
+                }
             },
             onPlayVr = { enterVrModeForActivePillar() },
             onToggleExplore = { audioEngine.playWorldSwitch() },
@@ -417,6 +424,7 @@ class MainActivity : Activity() {
             session.setCinemaStereoMode(CinemaLibraryManager.detectStereoMode(name))
             session.setActiveCinemaMediaKey(name)
             syncCinemaParamsToRenderer()
+            moviePlayer.looping = false
             moviePlayer.setRoomPreset(session.cinemaSurroundPreset)
             moviePlayer.openAndPlay(
                 uri = uri,
@@ -432,13 +440,35 @@ class MainActivity : Activity() {
             return super.onKeyDown(keyCode, event)
         }
         val repeat = event?.repeatCount ?: 0
+        if (repeat == 0 && CardooInputRouter.routeKeyLongPress(session.activePillar, keyCode) != CardooInputRouter.CardooCommand.None) {
+            event?.startTracking()
+        }
         val cmd = cardooDebouncer.routeKeyDown(
             session.activePillar,
             keyCode,
             repeat,
             System.currentTimeMillis(),
         )
-        return when (cmd) {
+        return dispatchCardooKeyCommand(cmd, keyCode, event, repeat)
+    }
+
+    override fun onKeyLongPress(keyCode: Int, event: KeyEvent?): Boolean {
+        if (!session.isVrMode || session.parentDrawerOpen) {
+            return super.onKeyLongPress(keyCode, event)
+        }
+        val cmd = CardooInputRouter.routeKeyLongPress(session.activePillar, keyCode)
+        if (cmd == CardooInputRouter.CardooCommand.None) {
+            return super.onKeyLongPress(keyCode, event)
+        }
+        return dispatchCardooKeyCommand(cmd, keyCode, event, repeat = 0)
+    }
+
+    private fun dispatchCardooKeyCommand(
+        cmd: CardooInputRouter.CardooCommand,
+        keyCode: Int,
+        event: KeyEvent?,
+        repeat: Int,
+    ): Boolean = when (cmd) {
             CardooInputRouter.CardooCommand.CycleHotbar -> {
                 val all = BastionSlot.values()
                 session.selectHotbarSlot(all[(session.activeSlot.ordinal + 1) % all.size])
@@ -524,7 +554,6 @@ class MainActivity : Activity() {
                 true
             }
             CardooInputRouter.CardooCommand.None -> if (repeat > 0) true else super.onKeyDown(keyCode, event)
-        }
     }
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
@@ -728,6 +757,8 @@ class MainActivity : Activity() {
     }
 
     private fun playExperienceMediaIfAvailable(item: VrExperienceItem) {
+        persistCurrentMovieResume()
+        session.setActiveCinemaMediaKey(null)
         if (item.isBuiltInProcedural) {
             if (moviePlayer.isPlaying()) moviePlayer.togglePlayPause()
             return
@@ -736,6 +767,7 @@ class MainActivity : Activity() {
         if (local != null) {
             session.setCinemaStereoMode(local.detectedStereoMode)
             syncCinemaParamsToRenderer()
+            moviePlayer.looping = true
             moviePlayer.setRoomPreset(session.cinemaSurroundPreset)
             moviePlayer.openAndPlay(file = local.videoFile, title = item.title)
             return
@@ -749,14 +781,16 @@ class MainActivity : Activity() {
     private fun playCompanionStream(item: CompanionMediaItem) {
         val client = companionClient ?: return
         persistCurrentMovieResume()
+        val isMovie = session.activePillar == ChaosPillar.CINEMA
         session.setCinemaStereoMode(item.stereoMode)
-        session.setActiveCinemaMediaKey(item.filename)
+        session.setActiveCinemaMediaKey(if (isMovie) item.filename else null)
         syncCinemaParamsToRenderer()
+        moviePlayer.looping = !isMovie
         moviePlayer.setRoomPreset(session.cinemaSurroundPreset)
         moviePlayer.openAndPlayStream(
             dataSourceFactory = { PinnedHttpsMediaDataSource(client, item.streamPath, item.sizeBytes) },
             title = item.title,
-            startPositionMs = session.resumePositionFor(item.filename),
+            startPositionMs = if (isMovie) session.resumePositionFor(item.filename) else 0L,
         )
     }
 
@@ -1013,6 +1047,7 @@ class MainActivity : Activity() {
         session.setCinemaStereoMode(item.detectedStereoMode)
         session.setActiveCinemaMediaKey(item.videoFile.name)
         syncCinemaParamsToRenderer()
+        moviePlayer.looping = false
         moviePlayer.setRoomPreset(session.cinemaSurroundPreset)
         moviePlayer.openAndPlay(
             file = item.videoFile,

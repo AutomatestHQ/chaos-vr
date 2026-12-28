@@ -27,7 +27,9 @@ std::vector<float> HrtfAudioSession::mixBlock(int channel_count,
                                               int sample_rate_hz,
                                               const Quat& head_pose,
                                               int room_preset) {
-    if (channel_count <= 0 || interleaved_pcm.size() < static_cast<size_t>(channel_count)) {
+    const bool supported_channels =
+        (channel_count == 1 || channel_count == 2 || channel_count == 6 || channel_count == 8);
+    if (!supported_channels || interleaved_pcm.size() < static_cast<size_t>(channel_count)) {
         return {};
     }
     const ChannelLayout layout = layoutFromChannels(channel_count);

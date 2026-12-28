@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 #include "chaosvr/hrtf_mixer.h"
@@ -97,6 +98,36 @@ int main() {
     }
     CVR_CHECK(switched_energy < 1e-6f);
     CVR_CHECK(std::fabs(session.currentLimiterGain() - 1.0) < 1e-6);
+
+    // 6. Unsupported channel layouts (e.g. 3ch, 5ch) rejected cleanly without misinterpretation.
+    std::vector<float> bad_ch(30, 0.2f);
+    CVR_CHECK(session.mixBlock(3, bad_ch, 48000, Quat{}, 1).empty());
+    CVR_CHECK(session.mixBlock(5, bad_ch, 48000, Quat{}, 1).empty());
+
+    // 7. NaN/Inf PCM samples and non-finite head quaternion must NEVER poison persistent DSP state
+    //    or bypass the mandatory 82 dBA brickwall ceiling.
+    session.reset();
+    std::vector<float> poison_block(256 * 6, 0.5f);
+    poison_block[0] = std::numeric_limits<float>::quiet_NaN();
+    poison_block[1] = std::numeric_limits<float>::infinity();
+    poison_block[6] = -std::numeric_limits<float>::infinity();
+    const Quat nan_pose{std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f, 0.0f};
+    const std::vector<float> poisoned_out = session.mixBlock(6, poison_block, 48000, nan_pose, 2);
+    CVR_CHECK(poisoned_out.size() == 256 * 2);
+    for (float s : poisoned_out) {
+        CVR_CHECK(std::isfinite(s));
+        CVR_CHECK(std::fabs(s) <= 0.126f);
+    }
+    // Subsequent clean block must remain finite and audible (limiter not stuck at 0 or NaN).
+    const std::vector<float> clean_after_poison = session.mixBlock(6, hot_block, 48000, Quat{}, 2);
+    CVR_CHECK(clean_after_poison.size() == kBlockFrames * 2);
+    float clean_energy = 0.0f;
+    for (float s : clean_after_poison) {
+        CVR_CHECK(std::isfinite(s));
+        CVR_CHECK(std::fabs(s) <= 0.126f);
+        clean_energy += std::fabs(s);
+    }
+    CVR_CHECK(clean_energy > 1.0f);
 
     return cvr_test::summary("w4_media_hrtf");
 }
