@@ -16,6 +16,7 @@ import re
 import stat
 import tempfile
 import zipfile
+import zlib
 from pathlib import Path
 
 CVRMC_SCHEMA = "cvrmc-byoa/v1"
@@ -27,6 +28,7 @@ MAX_TOTAL_BYOA_BYTES = 64 * 1024 * 1024
 MAX_MANIFEST_BYTES = 1 * 1024 * 1024
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_REMOTE_URI_OR_SCP_RE = re.compile(r"^(?:[A-Za-z][A-Za-z0-9+.-]+:/|//|[^/\\:@]+@[^/\\:]+:)")
 
 CANONICAL_16_ENTITY_TEXTURES: dict[str, tuple[str, ...]] = {
     "steve": (
@@ -68,9 +70,7 @@ CORE_SURVIVAL_BLOCK_TEXTURES: tuple[str, ...] = (
     "assets/minecraft/textures/block/emerald_ore.png",
 )
 
-_ALLOWED_ASSET_PATHS: frozenset[str] = frozenset(
-    rel for paths in CANONICAL_16_ENTITY_TEXTURES.values() for rel in paths
-) | frozenset(CORE_SURVIVAL_BLOCK_TEXTURES)
+_CORE_BLOCK_SET: frozenset[str] = frozenset(CORE_SURVIVAL_BLOCK_TEXTURES)
 
 
 def _entry_exists(path: Path) -> bool:
@@ -149,7 +149,8 @@ def bake_local_byoa_cvrmc(
     """Extracts verified official character/mob & survival block textures into a local 0600 .cvrmc pack."""
     if not isinstance(signing_key, (bytes, bytearray)) or len(signing_key) < 16:
         raise ValueError("signing_key must be >= 16 bytes")
-    if "://" in str(out_cvrmc_path):
+    raw_out = str(out_cvrmc_path)
+    if "://" in raw_out or _REMOTE_URI_OR_SCP_RE.match(raw_out):
         raise PermissionError(f"Refusing remote URI output path for BYOA archive: {out_cvrmc_path}")
     jar_path = official_jar_path.expanduser().resolve()
     out_path = out_cvrmc_path.expanduser().resolve()
@@ -234,7 +235,7 @@ def bake_local_byoa_cvrmc(
                 for rel, raw in sorted(extracted_blobs.items()):
                     out_zf.writestr(rel, raw)
         os.replace(tmp_path, out_path)
-    except Exception:
+    except BaseException:
         if not fd_owned:
             os.close(fd)
         tmp_path.unlink(missing_ok=True)
@@ -297,7 +298,8 @@ def verify_local_byoa_cvrmc(cvrmc_path: Path, signing_key: bytes) -> tuple[bool,
                 return False, "unexpected extra or missing ZIP member"
             total_bytes = 0
             for rel, digest in asset_digests.items():
-                if not isinstance(rel, str) or rel not in _ALLOWED_ASSET_PATHS or not isinstance(digest, str):
+                allowed = rel in entity_paths or rel in _CORE_BLOCK_SET
+                if not isinstance(rel, str) or not allowed or not isinstance(digest, str):
                     return False, f"disallowed asset entry: {rel!r}"
                 blob = _read_validated_png(zf, rel)
                 total_bytes += len(blob)
@@ -305,6 +307,15 @@ def verify_local_byoa_cvrmc(cvrmc_path: Path, signing_key: bytes) -> tuple[bool,
                     return False, "archive exceeds total BYOA size cap"
                 if not hmac.compare_digest(hashlib.sha256(blob).hexdigest(), digest):
                     return False, f"asset SHA-256 mismatch: {rel}"
-    except (OSError, KeyError, ValueError, zipfile.BadZipFile, UnicodeDecodeError, RuntimeError, NotImplementedError) as exc:
+    except (
+        OSError,
+        KeyError,
+        ValueError,
+        zipfile.BadZipFile,
+        UnicodeDecodeError,
+        RuntimeError,
+        NotImplementedError,
+        zlib.error,
+    ) as exc:
         return False, f"corrupt .cvrmc: {exc}"
     return True, "OK"

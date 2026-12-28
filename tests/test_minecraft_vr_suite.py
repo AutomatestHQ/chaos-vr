@@ -142,8 +142,24 @@ class MinecraftVrSuiteTests(unittest.TestCase):
 
             with self.assertRaises(ValueError):
                 bake_local_byoa_cvrmc(jar, jar, key, forbid_git_tree=True)
-            with self.assertRaises(PermissionError):
-                bake_local_byoa_cvrmc(jar, Path("https://example.com/leak.cvrmc"), key, forbid_git_tree=True)
+            for bad_out in (
+                Path("https://example.com/leak.cvrmc"),
+                Path("s3://bucket/leak.cvrmc"),
+                Path("file:///tmp/leak.cvrmc"),
+                Path("user@host:leak.cvrmc"),
+            ):
+                with self.assertRaisesRegex(PermissionError, "remote URI"):
+                    bake_local_byoa_cvrmc(jar, bad_out, key, forbid_git_tree=True)
+
+            # Symlink ZIP member rejected
+            sym_jar = Path(td) / "sym.jar"
+            with zipfile.ZipFile(sym_jar, "w") as zf:
+                zf.writestr("version.json", json.dumps({"id": "1.21.4-sym"}))
+                zi = zipfile.ZipInfo(CANONICAL_16_ENTITY_TEXTURES["steve"][0])
+                zi.external_attr = (stat.S_IFLNK | 0o777) << 16
+                zf.writestr(zi, b"assets/minecraft/textures/entity/steve.png")
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                bake_local_byoa_cvrmc(sym_jar, Path(td) / "sym.cvrmc", key, forbid_git_tree=True)
 
     def test_opentrack_udp_packet_is_48_bytes_little_endian(self) -> None:
         pkt = pack_opentrack_udp_packet(ImuHeadQuat(0.0, 0.0, 0.0, 1.0))
@@ -219,13 +235,14 @@ class MinecraftVrSuiteTests(unittest.TestCase):
 
     def test_opentrack_gimbal_lock_and_large_quat_norm(self) -> None:
         c = math.sqrt(0.5)
-        for yaw_deg in (0.0, 30.0, 45.0, -60.0):
-            cy, sy = math.cos(math.radians(yaw_deg) / 2.0), math.sin(math.radians(yaw_deg) / 2.0)
-            q_up = ImuHeadQuat(c * cy, c * sy, -c * sy, c * cy)
-            pose = unpack_opentrack_udp_packet(pack_opentrack_udp_packet(q_up))
-            self.assertAlmostEqual(pose["pitch_deg"], 90.0, places=4)
-            self.assertAlmostEqual(pose["yaw_deg"], yaw_deg, places=3)
-            self.assertAlmostEqual(pose["roll_deg"], 0.0, places=4)
+        for pitch_sign in (1.0, -1.0):
+            for yaw_deg in (0.0, 30.0, 45.0, -60.0):
+                cy, sy = math.cos(math.radians(yaw_deg) / 2.0), math.sin(math.radians(yaw_deg) / 2.0)
+                q_pole = ImuHeadQuat(pitch_sign * c * cy, c * sy, -pitch_sign * c * sy, c * cy)
+                pose = unpack_opentrack_udp_packet(pack_opentrack_udp_packet(q_pole))
+                self.assertAlmostEqual(pose["pitch_deg"], pitch_sign * 90.0, places=4)
+                self.assertAlmostEqual(pose["yaw_deg"], yaw_deg, places=3)
+                self.assertAlmostEqual(pose["roll_deg"], 0.0, places=4)
         big = unpack_opentrack_udp_packet(pack_opentrack_udp_packet(ImuHeadQuat(0.0, 1e200, 0.0, 1e200)))
         self.assertAlmostEqual(big["yaw_deg"], 90.0, places=3)
 
