@@ -36,6 +36,9 @@ object CardooInputRouter {
     const val MEDIUM_HOLD_MAX_MS = 999L
     const val RECENTER_HOLD_MIN_MS = 1_000L
     const val RECENTER_HOLD_MAX_MS = 1_800L
+    const val GAZE_RECENTER_PITCH_DEG = -65f
+    const val GAZE_RECENTER_EXIT_PITCH_DEG = -58f
+    const val GAZE_RECENTER_DWELL_MS = 2_000L
     const val DEFAULT_MIN_KEY_INTERVAL_MS = 180L
     const val DEFAULT_DOUBLE_CLICK_WINDOW_MS = 450L
     const val DEFAULT_CONTACT_BOUNCE_MS = 35L
@@ -134,6 +137,62 @@ object CardooInputRouter {
             hasAccepted = false
             lastHeadsetHookMs = 0L
             hasHeadsetHook = false
+        }
+    }
+
+    data class GazeRecenterSnapshot(
+        val active: Boolean,
+        val progress: Float,
+        val triggered: Boolean,
+    )
+
+    /**
+     * Opt-in look-straight-down 2s nadir dwell tracker for CardoO headsets with stiff buttons.
+     * Fires once per dive and cancels cleanly upon exiting nadir hysteresis band.
+     */
+    class GazeRecenterDwellTracker(
+        private val enterPitchDeg: Float = GAZE_RECENTER_PITCH_DEG,
+        private val exitPitchDeg: Float = GAZE_RECENTER_EXIT_PITCH_DEG,
+        private val dwellMs: Long = GAZE_RECENTER_DWELL_MS,
+    ) {
+        private var dwelling = false
+        private var dwellStartMs = 0L
+        private var triggeredThisDive = false
+
+        fun update(enabled: Boolean, pitchDeg: Float, nowMs: Long): GazeRecenterSnapshot {
+            if (!enabled || !pitchDeg.isFinite()) {
+                reset()
+                return GazeRecenterSnapshot(false, 0f, false)
+            }
+            if (pitchDeg > exitPitchDeg) {
+                reset()
+                return GazeRecenterSnapshot(false, 0f, false)
+            }
+            if (triggeredThisDive) {
+                return GazeRecenterSnapshot(false, 0f, false)
+            }
+            if (!dwelling) {
+                if (pitchDeg <= enterPitchDeg) {
+                    dwelling = true
+                    dwellStartMs = nowMs
+                    return GazeRecenterSnapshot(true, 0f, false)
+                }
+                return GazeRecenterSnapshot(false, 0f, false)
+            }
+            val elapsed = (nowMs - dwellStartMs).coerceAtLeast(0L)
+            val progress = (elapsed.toFloat() / dwellMs.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
+            if (elapsed >= dwellMs) {
+                dwelling = false
+                triggeredThisDive = true
+                return GazeRecenterSnapshot(false, 1f, true)
+            }
+            return GazeRecenterSnapshot(true, progress, false)
+        }
+
+        fun reset() {
+            dwelling = false
+            dwellStartMs = 0L
+            triggeredThisDive = false
         }
     }
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import re
 import secrets
 import ssl
@@ -22,6 +23,8 @@ BEACON_MAX_AGE_MS = 72 * 60 * 60 * 1000
 BEACON_MAX_FUTURE_SKEW_MS = 5 * 60 * 1000
 BEACON_PUBLISH_INTERVAL_S = 12 * 60 * 60
 BEACON_FAILURE_RETRY_S = 5 * 60
+MIN_BEACON_REFRESH_INTERVAL_S = 60
+MAX_BEACON_REFRESH_INTERVAL_S = 72 * 60 * 60
 BEACON_HTTP_TIMEOUT_S = 8.0
 BEACON_MAX_RESPONSE_BYTES = 256 * 1024
 _BEACON_MAX_CT_HEX_LEN = 8192
@@ -31,11 +34,17 @@ _LOWER_HEX_RE = re.compile(r"^[0-9a-f]+$")
 
 
 def validate_tunnel_url(raw: str | None) -> str:
-    """Accept only clean https:// origin URLs without credentials, paths, or query strings."""
-    cleaned = (raw or "").strip().rstrip("/")
+    """Accept only clean https:// origin URLs without credentials, paths, query strings, or control chars."""
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise ValueError("Invalid HTTPS tunnel URL")
+    if any(ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F or ch in ("\u2028", "\u2029", "\\") for ch in raw):
+        raise ValueError("Invalid HTTPS tunnel URL")
+    cleaned = raw.strip().rstrip("/")
     if not cleaned:
         return ""
-    if "?" in cleaned or "#" in cleaned:
+    if "?" in cleaned or "#" in cleaned or any(ch.isspace() for ch in cleaned):
         raise ValueError("Invalid HTTPS tunnel URL")
     try:
         parsed = urllib.parse.urlsplit(cleaned)
@@ -67,6 +76,31 @@ def validate_relay_url(raw: str | None) -> str:
     if not cleaned:
         raise ValueError("Relay URL must be a valid https:// origin")
     return cleaned
+
+
+def _validate_positive_timeout_s(raw: int | float, label: str, *, max_s: float | None = None) -> float:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ValueError(f"Beacon {label} must be a positive finite number")
+    try:
+        val = float(raw)
+    except OverflowError as exc:
+        raise ValueError(f"Beacon {label} must be a positive finite number") from exc
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"Beacon {label} must be a positive finite number")
+    if max_s is not None and val > max_s:
+        raise ValueError(f"Beacon {label} exceeds maximum {max_s}s")
+    return val
+
+
+def validate_beacon_interval_s(raw: int | float) -> float:
+    """Validate bounded CVRB1 beacon refresh interval (60s..72h)."""
+    val = _validate_positive_timeout_s(raw, "refresh interval")
+    if val < MIN_BEACON_REFRESH_INTERVAL_S or val > MAX_BEACON_REFRESH_INTERVAL_S:
+        raise ValueError(
+            f"Beacon refresh interval must be between {MIN_BEACON_REFRESH_INTERVAL_S}s "
+            f"and {MAX_BEACON_REFRESH_INTERVAL_S}s"
+        )
+    return val
 
 
 def _normalize_pin(spki_pin_hex: str) -> str:
@@ -344,8 +378,9 @@ class RendezvousBeaconPublisher:
         self.spki_pin_hex = _normalize_pin(spki_pin_hex)
         self.host = host
         self.port = port
-        self.interval_s = float(interval_s)
-        self.failure_retry_s = float(failure_retry_s)
+        max_wait_s = float(MAX_BEACON_REFRESH_INTERVAL_S)
+        self.interval_s = _validate_positive_timeout_s(interval_s, "interval_s", max_s=max_wait_s)
+        self.failure_retry_s = _validate_positive_timeout_s(failure_retry_s, "failure_retry_s", max_s=max_wait_s)
         self._publish_fn = publish_fn or publish_beacon
         self._on_event = on_event
         self._cond = threading.Condition()

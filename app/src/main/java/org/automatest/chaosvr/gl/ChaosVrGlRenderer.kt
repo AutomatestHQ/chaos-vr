@@ -49,6 +49,18 @@ class ChaosVrGlRenderer(
 
     var onSpriteDissolved: ((totalDissolved: Int) -> Unit)? = null
     var onCinemaSurfaceReady: ((Surface) -> Unit)? = null
+    var onGazeRecenterTriggered: (() -> Unit)? = null
+
+    @Volatile var gazeRecenterEnabled: Boolean = false
+    @Volatile var gazeRecenterSuppressed: Boolean = false
+    private val pendingGazeReset = AtomicBoolean(false)
+    private val gazeRecenterTracker = CardooInputRouter.GazeRecenterDwellTracker()
+    @Volatile private var gazeRecenterProgress: Float = 0f
+
+    fun resetGazeRecenter() {
+        pendingGazeReset.set(true)
+        gazeRecenterProgress = 0f
+    }
 
     @Volatile var cinemaStereoMode: CinemaStereoMode = CinemaStereoMode.REALTIME_2D_TO_3D
     @Volatile var cinemaSgsrEnabled: Boolean = true
@@ -329,6 +341,19 @@ class ChaosVrGlRenderer(
         val frameBlend = computeVideoFrameBlend(nowNs)
         val fadeFrac = computeWorldFade(nowNs)
         val walkVig = computeWalkVignette(nowNs)
+        val resetRequested = pendingGazeReset.getAndSet(false)
+        val gazeSnap = if (resetRequested || !vrStereoMode || diegeticMenuOpen || gazeRecenterSuppressed || !gazeRecenterEnabled) {
+            gazeRecenterTracker.reset()
+            CardooInputRouter.GazeRecenterSnapshot(false, 0f, false)
+        } else {
+            gazeRecenterTracker.update(true, imuDriver.currentPitchDeg(), nowNs / 1_000_000L)
+        }
+        gazeRecenterProgress = if (gazeSnap.active) gazeSnap.progress else 0f
+        if (gazeSnap.triggered && !gazeRecenterSuppressed && !pendingGazeReset.get()) {
+            imuDriver.recenterYawOnly()
+            triggerFeedbackCue(CardooInputRouter.FeedbackCueKind.RECENTER)
+            onGazeRecenterTriggered?.invoke()
+        }
         val theme = currentScene.theme
         GLES30.glViewport(0, 0, surfaceWidth, surfaceHeight)
         GLES30.glClearColor(theme.fogColor.r, theme.fogColor.g, theme.fogColor.b, 1f)
@@ -504,6 +529,7 @@ class ChaosVrGlRenderer(
             if (diegeticMenuOpen) drawDiegeticSwitcherRing(timeS, eyeOffsetM)
             if (showReticle) {
                 drawEyeOverlay(gazeHot = diegeticMenuOpen)
+                if (gazeRecenterProgress > 0.001f) drawGazeRecenterRing(gazeRecenterProgress, aspect)
                 val cueAlpha = computeFeedbackCueAlpha(System.nanoTime())
                 if (cueAlpha > 0.005f) drawPeripheralCue(cueAlpha)
             }
@@ -523,6 +549,7 @@ class ChaosVrGlRenderer(
             if (diegeticMenuOpen) drawDiegeticSwitcherRing(timeS, eyeOffsetM)
             if (showReticle) {
                 drawEyeOverlay(gazeHot = diegeticMenuOpen)
+                if (gazeRecenterProgress > 0.001f) drawGazeRecenterRing(gazeRecenterProgress, aspect)
                 val cueAlpha = computeFeedbackCueAlpha(System.nanoTime())
                 if (cueAlpha > 0.005f) drawPeripheralCue(cueAlpha)
             }
@@ -727,6 +754,7 @@ class ChaosVrGlRenderer(
         // 4. Optional VR vignette + subtle gaze reticle + transient peripheral cue per eye
         if (showReticle) {
             drawEyeOverlay(gazeHot = gazingSpriteIndex >= 0 || gazedVoxelHit != null || diegeticMenuOpen)
+            if (gazeRecenterProgress > 0.001f) drawGazeRecenterRing(gazeRecenterProgress, aspect)
             val cueAlpha = computeFeedbackCueAlpha(System.nanoTime())
             if (cueAlpha > 0.005f) drawPeripheralCue(cueAlpha)
         }
@@ -1097,6 +1125,20 @@ class ChaosVrGlRenderer(
         GLES30.glEnable(GLES30.GL_DEPTH_TEST)
     }
 
+    private fun drawGazeRecenterRing(progress: Float, aspect: Float) {
+        GLES30.glDisable(GLES30.GL_DEPTH_TEST)
+        GLES30.glUseProgram(hudProgram)
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(hudProgram, "uMode"), 3)
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(hudProgram, "uHot"), progress.coerceIn(0f, 1f))
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(hudProgram, "uAspect"), aspect.coerceIn(0.25f, 4f))
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, hudVbo)
+        GLES30.glEnableVertexAttribArray(0)
+        GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 8, 0)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 6)
+        GLES30.glDisableVertexAttribArray(0)
+        GLES30.glEnable(GLES30.GL_DEPTH_TEST)
+    }
+
     private fun drawSeptumDivider(leftW: Int, rightX: Int) {
         val gapX = leftW
         val gapW = (rightX - leftW).coerceAtLeast(4)
@@ -1395,6 +1437,7 @@ uniform int uMode;
 uniform float uHot;
 uniform vec3 uCueColor;
 uniform int uCueShape;
+uniform float uAspect;
 out vec4 outColor;
 
 void main() {
@@ -1403,6 +1446,21 @@ void main() {
         return;
     }
     vec2 p = vUv * 2.0 - 1.0;
+    if (uMode == 3) {
+        // Opt-in 2s look-straight-down gaze-recenter progress ring (clockwise from 12 o'clock)
+        vec2 pa = vec2(p.x * max(uAspect, 0.25), p.y);
+        float d = length(pa);
+        float ringR = 0.11;
+        float track = 1.0 - smoothstep(0.003, 0.014, abs(d - ringR));
+        if (track <= 0.001) discard;
+        float angle = atan(pa.x, pa.y);
+        float normAng = (angle < 0.0) ? (angle + 6.2831853) / 6.2831853 : angle / 6.2831853;
+        float filled = step(normAng, clamp(uHot, 0.0, 1.0));
+        vec3 trackCol = vec3(0.392, 0.455, 0.545);
+        vec3 fillCol = vec3(0.290, 0.871, 0.196);
+        outColor = vec4(mix(trackCol, fillCol, filled), track * mix(0.38, 0.96, filled));
+        return;
+    }
     if (uMode == 2) {
         // Pure-GL peripheral confirmation pulse (outer lens ring 0.76..0.98, zero center clutter)
         float r = length(p);

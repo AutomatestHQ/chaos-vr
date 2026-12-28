@@ -108,6 +108,13 @@ class MainActivity : Activity() {
     private var lastVrTapUpMs = 0L
     private var vrWalkTriggered = false
     private var resumePersistTicks = 0
+    private var pendingScrubTargetMs: Long? = null
+    private var pendingScrubUntilNs: Long = 0L
+
+    private fun clearPendingScrub() {
+        pendingScrubTargetMs = null
+        pendingScrubUntilNs = 0L
+    }
 
     private val pendingSingleTapRunnable = Runnable {
         if (session.isVrMode && !session.parentDrawerOpen) {
@@ -218,6 +225,7 @@ class MainActivity : Activity() {
             }
             onCompletion = { finishedTitle ->
                 runOnUiThread {
+                    clearPendingScrub()
                     val key = session.cinemaActiveMediaKey
                     if (key != null && (finishedTitle == null || session.cinemaNowPlaying == finishedTitle)) {
                         session.clearCinemaResumePosition(key)
@@ -242,6 +250,13 @@ class MainActivity : Activity() {
             }
             onCinemaSurfaceReady = { surface ->
                 moviePlayer.attachSurface(surface)
+            }
+            onGazeRecenterTriggered = {
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed && ::audioEngine.isInitialized) {
+                        audioEngine.playBeaconChime()
+                    }
+                }
             }
         }
 
@@ -359,12 +374,26 @@ class MainActivity : Activity() {
                 syncHubData()
             },
             onSeekCinema = { deltaMs ->
+                clearPendingScrub()
                 if (moviePlayer.seekBy(deltaMs)) {
                     persistCurrentMovieResume()
                     renderer.triggerFeedbackCue(
                         if (deltaMs >= 0L) CardooInputRouter.FeedbackCueKind.SEEK_FORWARD
                         else CardooInputRouter.FeedbackCueKind.SEEK_BACKWARD,
                     )
+                    syncHubData()
+                }
+            },
+            onScrubToCinema = { targetMs ->
+                val durMs = moviePlayer.durationMs()
+                if (moviePlayer.seekTo(targetMs)) {
+                    pendingScrubTargetMs = targetMs
+                    pendingScrubUntilNs = System.nanoTime() + SCRUB_SETTLE_WINDOW_NS
+                    session.cinemaActiveMediaKey?.let { key ->
+                        session.recordCinemaResumePosition(key, targetMs, durMs)
+                        saveCinemaPreferences()
+                    }
+                    hubOverlay.updateCinemaTimeline(targetMs, durMs)
                     syncHubData()
                 }
             },
@@ -414,6 +443,12 @@ class MainActivity : Activity() {
             },
             onSelectCap = { minVal ->
                 session.setSessionCapMinutes(minVal)
+                syncParentDrawer()
+            },
+            onToggleGazeRecenter = {
+                val on = session.toggleGazeRecenter()
+                renderer.gazeRecenterEnabled = on
+                saveCinemaPreferences()
                 syncParentDrawer()
             },
             onTriggerRest = {
@@ -469,6 +504,7 @@ class MainActivity : Activity() {
         handler.removeCallbacks(pendingSingleTapRunnable)
         pendingLongPressKeys.clear()
         consumedLongPressKeys.clear()
+        clearPendingScrub()
         if (::moviePlayer.isInitialized) {
             persistCurrentMovieResume()
             if (moviePlayer.isPlaying()) {
@@ -476,6 +512,9 @@ class MainActivity : Activity() {
             }
         }
         saveVoxelGrid()
+        if (::renderer.isInitialized) {
+            renderer.resetGazeRecenter()
+        }
         glView.onPause()
         imuDriver.stop()
         super.onPause()
@@ -503,6 +542,7 @@ class MainActivity : Activity() {
     }
 
     private fun openPickedMovieUri(uri: Uri, name: String) {
+        clearPendingScrub()
         persistCurrentMovieResume()
         playbackEpoch.incrementAndGet()
         lastPlaybackTitle = name
@@ -649,6 +689,7 @@ class MainActivity : Activity() {
                 true
             }
             CardooInputRouter.CardooCommand.SeekForward -> {
+                clearPendingScrub()
                 if (moviePlayer.seekBy(CardooInputRouter.SEEK_STEP_MS)) {
                     persistCurrentMovieResume()
                 }
@@ -657,6 +698,7 @@ class MainActivity : Activity() {
                 true
             }
             CardooInputRouter.CardooCommand.SeekBackward -> {
+                clearPendingScrub()
                 if (moviePlayer.seekBy(-CardooInputRouter.SEEK_STEP_MS)) {
                     persistCurrentMovieResume()
                 }
@@ -753,7 +795,8 @@ class MainActivity : Activity() {
             MotionEvent.ACTION_DOWN -> {
                 lastTouchX = ev.x
                 lastTouchY = ev.y
-                draggingOrbit = !session.parentDrawerOpen && !parentHoldActive
+                val onScrubber = ::hubOverlay.isInitialized && hubOverlay.isPointInsideTimelineScrubber(ev.rawX, ev.rawY)
+                draggingOrbit = !session.parentDrawerOpen && !parentHoldActive && !onScrubber
             }
             MotionEvent.ACTION_MOVE -> {
                 if (draggingOrbit && !parentHoldActive && ev.pointerCount == 1) {
@@ -916,6 +959,7 @@ class MainActivity : Activity() {
     }
 
     private fun playExperienceMediaIfAvailable(item: VrExperienceItem) {
+        clearPendingScrub()
         persistCurrentMovieResume()
         session.setActiveCinemaMediaKey(null)
         if (item.isBuiltInProcedural) {
@@ -962,6 +1006,7 @@ class MainActivity : Activity() {
             return
         }
         persistCurrentMovieResume()
+        clearPendingScrub()
         playbackEpoch.incrementAndGet()
         val targetPillar = session.activePillar
         val isMovie = targetPillar == ChaosPillar.CINEMA
@@ -986,6 +1031,7 @@ class MainActivity : Activity() {
     }
 
     private fun handlePlaybackFailure(title: String?, reasonTag: String) {
+        clearPendingScrub()
         val displayTitle = title ?: lastPlaybackTitle ?: session.cinemaNowPlaying
         if (::moviePlayer.isInitialized) {
             moviePlayer.release()
@@ -1109,15 +1155,21 @@ class MainActivity : Activity() {
     }
 
     private fun loadSavedCompanionConfig() {
-        val prefs = getSharedPreferences("chaos_vr_companion", Context.MODE_PRIVATE)
-        val raw = prefs.getString("pairing_uri", null)
-        val cfg = if (!raw.isNullOrBlank()) {
-            CompanionPairingConfig.parsePairingUri(raw)
-        } else {
-            loadOwnerSealedCompanionAsset()?.also { sealedCfg ->
-                prefs.edit().putString("pairing_uri", sealedCfg.toPairingUri()).commit()
-            }
-        } ?: return
+        val prefs = getSharedPreferences(CompanionPairingConfig.PREFS_NAME, Context.MODE_PRIVATE)
+        val raw = prefs.getString(CompanionPairingConfig.PREF_KEY_PAIRING_URI, null)
+        val manualUnpaired = prefs.getBoolean(CompanionPairingConfig.PREF_KEY_MANUAL_UNPAIRED, false)
+        val (cfg, autoImported) = CompanionPairingConfig.resolveStartupPairing(
+            savedUri = raw,
+            manualUnpaired = manualUnpaired,
+            loadSealedAsset = ::loadOwnerSealedCompanionAsset,
+        )
+        if (cfg == null) return
+        if (autoImported) {
+            prefs.edit()
+                .putString(CompanionPairingConfig.PREF_KEY_PAIRING_URI, cfg.toPairingUri())
+                .putBoolean(CompanionPairingConfig.PREF_KEY_MANUAL_UNPAIRED, false)
+                .commit()
+        }
         session.setCompanionState(cfg, session.companionCatalog)
         companionClient = CompanionLanClient(cfg)
         fetchCompanionCatalogAsync()
@@ -1132,8 +1184,11 @@ class MainActivity : Activity() {
     }
 
     private fun saveCompanionConfig(cfg: CompanionPairingConfig) {
-        val prefs = getSharedPreferences("chaos_vr_companion", Context.MODE_PRIVATE)
-        prefs.edit().putString("pairing_uri", cfg.toPairingUri()).commit()
+        val prefs = getSharedPreferences(CompanionPairingConfig.PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit()
+            .putString(CompanionPairingConfig.PREF_KEY_PAIRING_URI, cfg.toPairingUri())
+            .putBoolean(CompanionPairingConfig.PREF_KEY_MANUAL_UNPAIRED, false)
+            .commit()
         val prev = session.companionConfig
         val sameServer = prev != null &&
             prev.spkiPinHex.equals(cfg.spkiPinHex, ignoreCase = true) &&
@@ -1144,8 +1199,11 @@ class MainActivity : Activity() {
     }
 
     private fun clearCompanionConfig() {
-        val prefs = getSharedPreferences("chaos_vr_companion", Context.MODE_PRIVATE)
-        prefs.edit().remove("pairing_uri").commit()
+        val prefs = getSharedPreferences(CompanionPairingConfig.PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit()
+            .remove(CompanionPairingConfig.PREF_KEY_PAIRING_URI)
+            .putBoolean(CompanionPairingConfig.PREF_KEY_MANUAL_UNPAIRED, true)
+            .commit()
         catalogFetchEpoch.incrementAndGet()
         catalogFetchInFlight = false
         companionClient = null
@@ -1160,6 +1218,9 @@ class MainActivity : Activity() {
         if (raw != null) {
             session.applyCinemaPreferences(CinemaPreferencesState.deserialize(raw))
             moviePlayer.setRoomPreset(session.cinemaSurroundPreset)
+            if (::renderer.isInitialized) {
+                renderer.gazeRecenterEnabled = session.gazeRecenterEnabled
+            }
         }
         val rawVoxel = prefs.getString(VoxelSandboxGrid.PREF_KEY_VOXEL_GRID, null)
         if (rawVoxel != null) {
@@ -1242,6 +1303,11 @@ class MainActivity : Activity() {
 
     private fun syncOverlays() {
         val restMode = session.restTimer.mode
+        if (::renderer.isInitialized) {
+            val suppressGaze = session.parentDrawerOpen || restMode != RestMode.ACTIVE
+            renderer.gazeRecenterSuppressed = suppressGaze
+            if (suppressGaze) renderer.resetGazeRecenter()
+        }
         when {
             restMode == RestMode.REST_BREAK_20S || restMode == RestMode.SESSION_CAP_REACHED -> {
                 hubOverlay.visibility = View.GONE
@@ -1297,6 +1363,17 @@ class MainActivity : Activity() {
             resumePositionsMs = session.cinemaResumePositionsMs,
             companionClient = companionClient,
         )
+        if (::moviePlayer.isInitialized) {
+            val nowNs = System.nanoTime()
+            val pending = pendingScrubTargetMs
+            val displayPos = if (pending != null && nowNs < pendingScrubUntilNs) {
+                pending
+            } else {
+                clearPendingScrub()
+                moviePlayer.positionMs()
+            }
+            hubOverlay.updateCinemaTimeline(displayPos, moviePlayer.durationMs())
+        }
     }
 
     @Suppress("DEPRECATION")
@@ -1314,6 +1391,7 @@ class MainActivity : Activity() {
     }
 
     private fun playLocalMovie(item: LocalMovieItem): Boolean {
+        clearPendingScrub()
         persistCurrentMovieResume()
         playbackEpoch.incrementAndGet()
         lastPlaybackTitle = item.title
@@ -1353,6 +1431,7 @@ class MainActivity : Activity() {
         renderer.cinemaInterpEnabled = session.cinemaInterpEnabled
         renderer.cinemaParallaxDeg = session.parallaxDeg
         renderer.cinemaImmersiveFullscreen = session.cinemaImmersiveFullscreen
+        renderer.gazeRecenterEnabled = session.gazeRecenterEnabled
         if (::imuDriver.isInitialized) {
             imuDriver.setReclineMode(session.cinemaReclineMode && session.activePillar == ChaosPillar.CINEMA)
         }
@@ -1366,6 +1445,7 @@ class MainActivity : Activity() {
             parallaxDeg = session.parallaxDeg,
             sessionCapMin = session.restTimer.sessionCapMinutes,
             thermalLabel = session.thermalLabel,
+            gazeRecenterEnabled = session.gazeRecenterEnabled,
         )
     }
 
@@ -1416,5 +1496,6 @@ class MainActivity : Activity() {
     companion object {
         private const val REQ_PICK_MOVIE = 4102
         private const val OWNER_COMPANION_ASSET = "owner-companion.uri"
+        private const val SCRUB_SETTLE_WINDOW_NS = 1_200_000_000L
     }
 }

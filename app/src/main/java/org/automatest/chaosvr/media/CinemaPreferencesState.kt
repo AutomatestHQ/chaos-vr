@@ -15,6 +15,7 @@ data class CinemaPreferencesState(
     val interpEnabled: Boolean = true,
     val surroundPreset: Int = 1,
     val reclineMode: Boolean = false,
+    val gazeRecenterEnabled: Boolean = false,
     val preparedLocalFiles: Set<String> = emptySet(),
     val resumePositionsMs: Map<String, Long> = emptyMap(),
 ) {
@@ -70,6 +71,7 @@ data class CinemaPreferencesState(
             "interpEnabled=${norm.interpEnabled}",
             "surroundPreset=${norm.surroundPreset}",
             "reclineMode=${norm.reclineMode}",
+            "gazeRecenterEnabled=${norm.gazeRecenterEnabled}",
             "preparedLocalFiles=$encodedFiles",
             "resumePositionsMs=$encodedResume",
         ).joinToString("\n")
@@ -80,6 +82,29 @@ data class CinemaPreferencesState(
         const val PREF_KEY_CINEMA_STATE = "cinema_prefs_v1"
         const val MAX_RESUME_ENTRIES = 24
         const val RESUME_COMPLETION_THRESHOLD_MS = 5_000L
+        const val SCRUBBER_MAX = 1000
+
+        fun formatTimelineLabel(positionMs: Long, durationMs: Long): String {
+            if (durationMs <= 0L) return "${formatTimeMs(positionMs)} / --:--"
+            val clamped = positionMs.coerceIn(0L, durationMs)
+            return "${formatTimeMs(clamped)} / ${formatTimeMs(durationMs)}"
+        }
+
+        fun positionToProgress(positionMs: Long, durationMs: Long, maxProgress: Int = SCRUBBER_MAX): Int {
+            if (durationMs <= 0L || maxProgress <= 0) return 0
+            val clamped = positionMs.coerceIn(0L, durationMs)
+            return ((clamped.toDouble() / durationMs.toDouble()) * maxProgress.toDouble())
+                .toInt()
+                .coerceIn(0, maxProgress)
+        }
+
+        fun progressToSeekMs(progress: Int, durationMs: Long, maxProgress: Int = SCRUBBER_MAX): Long {
+            if (durationMs <= 0L || maxProgress <= 0) return 0L
+            val clamped = progress.coerceIn(0, maxProgress)
+            return ((clamped.toDouble() / maxProgress.toDouble()) * durationMs.toDouble())
+                .toLong()
+                .coerceIn(0L, durationMs)
+        }
 
         fun normalizeKey(raw: String?): String? {
             val cleaned = raw?.trim()?.substringAfterLast('/')?.substringAfterLast('\\')
@@ -162,6 +187,7 @@ data class CinemaPreferencesState(
                 interpEnabled = kv["interpEnabled"]?.toBooleanStrictOrNull() ?: true,
                 surroundPreset = (kv["surroundPreset"]?.toIntOrNull() ?: 1).coerceIn(0, 2),
                 reclineMode = kv["reclineMode"]?.toBooleanStrictOrNull() ?: false,
+                gazeRecenterEnabled = kv["gazeRecenterEnabled"]?.toBooleanStrictOrNull() ?: false,
                 preparedLocalFiles = prepared,
                 resumePositionsMs = resumes,
             )

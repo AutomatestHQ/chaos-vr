@@ -61,11 +61,36 @@ data class CompanionPairingConfig(
     }
 
     companion object {
+        const val PREFS_NAME = "chaos_vr_companion"
+        const val PREF_KEY_PAIRING_URI = "pairing_uri"
+        const val PREF_KEY_MANUAL_UNPAIRED = "manual_unpaired"
+
+        /**
+         * Decides startup pairing state without silently re-importing owner-companion.uri
+         * after an explicit unpair (manualUnpaired = true).
+         */
+        fun resolveStartupPairing(
+            savedUri: String?,
+            manualUnpaired: Boolean,
+            loadSealedAsset: () -> CompanionPairingConfig?,
+        ): Pair<CompanionPairingConfig?, Boolean> {
+            if (manualUnpaired) return null to false
+            if (!savedUri.isNullOrBlank()) {
+                return parsePairingUri(savedUri) to false
+            }
+            val sealed = loadSealedAsset() ?: return null to false
+            return sealed to true
+        }
+
         fun validateTunnelUrl(raw: String?): String? {
-            val cleaned = raw?.trim()?.trimEnd('/') ?: return null
+            if (raw == null) return null
+            if (raw.any { ch -> ch.code < 32 || ch.code in 0x7F..0x9F || ch == '\u2028' || ch == '\u2029' || ch == '\\' }) {
+                return null
+            }
+            val cleaned = raw.trim().trimEnd('/')
             if (cleaned.isEmpty()) return null
             if (!cleaned.startsWith("https://", ignoreCase = true)) return null
-            if ('?' in cleaned || '#' in cleaned) return null
+            if ('?' in cleaned || '#' in cleaned || cleaned.any { it.isWhitespace() }) return null
             return try {
                 val u = URL(cleaned)
                 if (!u.protocol.equals("https", ignoreCase = true)) return null

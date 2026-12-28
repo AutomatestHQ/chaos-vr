@@ -2,12 +2,14 @@
 """Desktop library manager for Chaos VR movies and custom VR experiences."""
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 from pathlib import Path
 
@@ -61,6 +63,78 @@ def _slugify(raw: str) -> str:
     return cleaned[:80] if cleaned else "vr-item"
 
 
+def _atomic_move_no_overwrite(src: Path, dest: Path) -> None:
+    """Move src -> dest without overwriting existing files or following destination symlinks."""
+    try:
+        os.link(str(src), str(dest))
+    except FileExistsError:
+        raise
+    except OSError as exc:
+        if exc.errno not in (errno.EXDEV, errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP):
+            raise
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        src_fd = os.open(str(src), os.O_RDONLY | nofollow)
+        dest_fd: int | None = None
+        dest_owned = False
+        created_dest = False
+        try:
+            mode = stat.S_IMODE(os.fstat(src_fd).st_mode) & 0o666
+            with os.fdopen(src_fd, "rb") as in_fh:
+                src_fd = -1
+                dest_fd = os.open(str(dest), os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, mode)
+                created_dest = True
+                with os.fdopen(dest_fd, "wb") as out_fh:
+                    dest_owned = True
+                    shutil.copyfileobj(in_fh, out_fh, length=1024 * 1024)
+                    out_fh.flush()
+                    os.fsync(out_fh.fileno())
+        except BaseException:
+            if src_fd >= 0:
+                try:
+                    os.close(src_fd)
+                except OSError:
+                    pass
+            if dest_fd is not None and not dest_owned:
+                try:
+                    os.close(dest_fd)
+                except OSError:
+                    pass
+            if created_dest and (dest.exists() or dest.is_symlink()):
+                try:
+                    dest.unlink()
+                except OSError:
+                    pass
+            raise
+        try:
+            src.unlink()
+        except BaseException:
+            if created_dest:
+                try:
+                    dest.unlink()
+                except OSError:
+                    pass
+            raise
+        return
+    try:
+        src.unlink()
+    except BaseException:
+        try:
+            dest.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _family_dest_name(target: Path, item: Path, suffix_idx: int) -> str:
+    if suffix_idx == 0:
+        return item.name
+    if item == target:
+        return f"{target.stem}-{suffix_idx}{target.suffix}"
+    if item.name.startswith(target.stem):
+        return f"{target.stem}-{suffix_idx}{item.name[len(target.stem):]}"
+    return f"{item.stem}-{suffix_idx}{item.suffix}"
+
+
 def _atomic_copy_file(src: Path, dest: Path) -> None:
     """Copy to a hidden .import.part staging file, fsync, and atomically replace."""
     tmp_dest = dest.parent / f".{dest.name}.{os.getpid()}.{secrets.token_hex(4)}.import.part"
@@ -91,7 +165,8 @@ class ChaosVrLibraryManager:
         base = Path.home() / "ChaosVR"
         self.movies_dir = (movies_dir or base / "Movies").expanduser().resolve()
         self.experiences_dir = (experiences_dir or base / "Experiences").expanduser().resolve()
-        self.archive_dir = (archive_dir or base / ".library_removed").expanduser().resolve()
+        self._archive_root_raw = (archive_dir or base / "Archive").expanduser()
+        self.archive_dir = self._archive_root_raw.resolve()
         self.key_file = key_file
         self.movies_dir.mkdir(parents=True, exist_ok=True)
         self.experiences_dir.mkdir(parents=True, exist_ok=True)
@@ -107,7 +182,10 @@ class ChaosVrLibraryManager:
         base = self._dir_for(kind)
         if not filename or "/" in filename or "\\" in filename or ".." in filename or "\x00" in filename:
             raise ValueError(f"Invalid filename rejected: {filename!r}")
-        cand = (base / filename).resolve()
+        raw_cand = base / filename
+        if raw_cand.is_symlink():
+            raise ValueError(f"Symlink rejected: {filename!r}")
+        cand = raw_cand.resolve()
         try:
             cand.relative_to(base)
         except ValueError as exc:
@@ -125,7 +203,7 @@ class ChaosVrLibraryManager:
         seen: set[Path] = set()
         out: list[Path] = []
         for p in candidates:
-            if p not in seen and p.is_file() and p.parent == media_path.parent:
+            if p not in seen and not p.is_symlink() and p.is_file() and p.parent == media_path.parent:
                 seen.add(p)
                 out.append(p)
         return out
@@ -184,21 +262,53 @@ class ChaosVrLibraryManager:
             "path": str(dest),
         }
 
+    def move_to_archive(self, kind: str, filename: str) -> dict[str, object]:
+        """Non-destructively move a media item and its sidecars into ~/ChaosVR/Archive/<kind>/."""
+        target = self._resolve_strict(kind, filename)
+        if self._archive_root_raw.is_symlink():
+            raise ValueError("Archive directory symlink rejected")
+        dest_dir = self.archive_dir / kind
+        if dest_dir.is_symlink():
+            raise ValueError("Archive destination symlink rejected")
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        resolved_dest_dir = dest_dir.resolve()
+        try:
+            resolved_dest_dir.relative_to(self.archive_dir)
+        except ValueError as exc:
+            raise ValueError("Archive path traversal rejected") from exc
+        family = [target, *self._sidecars_for(target)]
+        for _attempt in range(32):
+            suffix_idx = 0
+            while any(os.path.lexists(resolved_dest_dir / _family_dest_name(target, p, suffix_idx)) for p in family):
+                suffix_idx += 1
+            completed: list[tuple[Path, Path]] = []
+            try:
+                for path in family:
+                    dest = resolved_dest_dir / _family_dest_name(target, path, suffix_idx)
+                    _atomic_move_no_overwrite(path, dest)
+                    completed.append((path, dest))
+                return {
+                    "action": "removed_to_archive",
+                    "kind": kind,
+                    "filename": filename,
+                    "archived": [str(d) for _, d in completed],
+                }
+            except BaseException as exc:
+                rollback_errors: list[str] = []
+                for orig_p, moved_p in reversed(completed):
+                    try:
+                        _atomic_move_no_overwrite(moved_p, orig_p)
+                    except OSError as rb_exc:
+                        rollback_errors.append(f"{moved_p.name}->{orig_p.name}: {rb_exc}")
+                if rollback_errors:
+                    raise RuntimeError(f"Archive rollback failed for {filename}: {'; '.join(rollback_errors)}") from exc
+                if not isinstance(exc, FileExistsError):
+                    raise
+        raise RuntimeError(f"Could not find collision-free archive name for {filename}")
+
     def remove_from_library(self, kind: str, filename: str) -> dict[str, object]:
         """Safely archive a media item and its sidecars out of the active library folder."""
-        target = self._resolve_strict(kind, filename)
-        dest_dir = self.archive_dir / kind
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        moved: list[str] = []
-        for path in [target, *self._sidecars_for(target)]:
-            dest = dest_dir / path.name
-            counter = 1
-            while dest.exists():
-                dest = dest_dir / f"{path.stem}-{counter}{path.suffix}"
-                counter += 1
-            shutil.move(str(path), str(dest))
-            moved.append(str(dest))
-        return {"action": "removed_to_archive", "kind": kind, "filename": filename, "archived": moved}
+        return self.move_to_archive(kind, filename)
 
     def delete_from_disk(self, kind: str, filename: str) -> dict[str, object]:
         """Permanently delete a media item and its sidecars from disk."""

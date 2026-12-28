@@ -26,12 +26,16 @@ from chaos_vr_baker.rendezvous_beacon import (  # noqa: E402
     BEACON_MAX_AGE_MS,
     BEACON_MAX_FUTURE_SKEW_MS,
     BEACON_MAX_RESPONSE_BYTES,
+    BEACON_PUBLISH_INTERVAL_S,
+    MAX_BEACON_REFRESH_INTERVAL_S,
+    MIN_BEACON_REFRESH_INTERVAL_S,
     RendezvousBeaconPublisher,
     _NoRedirectHandler,
     decrypt_beacon,
     derive_beacon_topic,
     encrypt_beacon,
     publish_beacon,
+    validate_beacon_interval_s,
     validate_relay_url,
 )
 
@@ -138,6 +142,14 @@ class RendezvousBeaconTest(unittest.TestCase):
             "https://evil.example:99999",
             "https://[bad-ipv6",
             "https://user:supersecretpass@evil.example",
+            "https://evil.example\r\nInjected: true",
+            "https://evil.example\tbad",
+            "https://evil.example\x00",
+            "https://evil.example\x7f",
+            "https://evil example.com",
+            "https://evil.example\\",
+            "https://evil.example\x85",
+            "https://evil.example\u2028",
             "",
         ):
             with self.assertRaises(ValueError) as ctx_r:
@@ -312,6 +324,40 @@ class RendezvousBeaconTest(unittest.TestCase):
             rc = cli.main(["--serve", "--no-beacon", "--beacon-relay-url", "http://ignored.when.disabled"])
             self.assertEqual(rc, 0)
             self.assertFalse(mock_mgr.call_args.kwargs["beacon_enabled"])
+
+    def test_beacon_refresh_interval_validation_and_cli_flag(self) -> None:
+        self.assertEqual(validate_beacon_interval_s(BEACON_PUBLISH_INTERVAL_S), 43200.0)
+        self.assertEqual(validate_beacon_interval_s(MIN_BEACON_REFRESH_INTERVAL_S), 60.0)
+        self.assertEqual(validate_beacon_interval_s(MAX_BEACON_REFRESH_INTERVAL_S), 259200.0)
+        for bad in (True, False, 0, -5, 59, MAX_BEACON_REFRESH_INTERVAL_S + 1, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                validate_beacon_interval_s(bad)  # type: ignore[arg-type]
+        for bad_pub in (True, False, 0, -5, 10**400, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                RendezvousBeaconPublisher(VEC_TOKEN, VEC_PIN, interval_s=bad_pub)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            RendezvousBeaconPublisher(VEC_TOKEN, VEC_PIN, failure_retry_s=float("nan"))
+        with self.assertRaises(ValueError):
+            RendezvousBeaconPublisher(VEC_TOKEN, VEC_PIN, failure_retry_s=0)
+        with self.assertRaises(ValueError):
+            RendezvousBeaconPublisher(VEC_TOKEN, VEC_PIN, failure_retry_s=True)  # type: ignore[arg-type]
+
+        with self.assertRaises(ValueError):
+            cli.main(["--serve", "--beacon-refresh-interval-s", "10"])
+
+        with mock.patch.object(cli, "CompanionServer") as mock_srv, \
+             mock.patch.object(cli, "CloudflaredTunnelManager") as mock_mgr:
+            inst_srv = mock_srv.return_value
+            inst_srv.port = 8765
+            inst_srv.spki_sha256 = VEC_PIN
+            inst_srv.primary_host = "127.0.0.1"
+            inst_srv.serve_forever.side_effect = KeyboardInterrupt
+            inst_mgr = mock_mgr.return_value
+            inst_mgr.mode = "disabled"
+            inst_mgr.start.return_value = ""
+            rc = cli.main(["--serve", "--beacon-refresh-interval-s", "1800"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(mock_mgr.call_args.kwargs["beacon_interval_s"], 1800.0)
 
 
 if __name__ == "__main__":

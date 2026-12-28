@@ -178,6 +178,53 @@ class ReleaseScriptTest(unittest.TestCase):
             self.assertNotIn(tok, out_buf.getvalue() + err_buf.getvalue())
             self.assertNotIn(pin, out_buf.getvalue() + err_buf.getvalue())
 
+            # Custom --companion-relay-url seals &relay=... cleanly and rejects insecure/dirty URLs.
+            staged_relay, created_relay = rel.stage_owner_companion_asset(
+                repo,
+                tls,
+                host="192.168.100.25",
+                port=8765,
+                relay_url="https://RELAY.EXAMPLE.COM:8443/",
+            )
+            try:
+                sealed_txt = staged_relay.read_text(encoding="utf-8").strip()
+                self.assertIn("relay=https%3A%2F%2Frelay.example.com%3A8443", sealed_txt)
+            finally:
+                rel._cleanup_owner_companion_asset(staged_relay, created_relay)
+
+            for bad_relay in (
+                "",
+                "   ",
+                "http://insecure.example",
+                "https://user:secretpass@evil.example",
+                "https://evil.example\r\nX-Injected: 1",
+                "https://evil.example\x00",
+                "https://evil.example/path",
+                "https://evil.example?q=secret",
+                "https://evil.example\\",
+                "https://evil.example\x85",
+                "https://evil.example\u2028",
+            ):
+                err_r = io.StringIO()
+                with mock.patch.object(rel, "ROOT", repo), redirect_stderr(err_r):
+                    self.assertEqual(
+                        rel.main([
+                            "--version", "1.20261228.0",
+                            "--seal-owner-companion",
+                            "--companion-relay-url", bad_relay,
+                        ]),
+                        2,
+                    )
+                self.assertNotIn("secretpass", err_r.getvalue())
+                self.assertNotIn("X-Injected", err_r.getvalue())
+
+            # --companion-relay-url without --seal-owner-companion fails closed (exit 2).
+            with mock.patch.object(rel, "ROOT", repo), redirect_stderr(io.StringIO()):
+                self.assertEqual(
+                    rel.main(["--version", "1.20261228.0", "--companion-relay-url", "https://relay.example"]),
+                    2,
+                )
+
             # --seal-owner-companion + --skip-gradle must fail closed (exit 2).
             with mock.patch.object(rel, "ROOT", repo), \
                  mock.patch.dict(
@@ -226,6 +273,196 @@ class ReleaseScriptTest(unittest.TestCase):
                 rel.verify_apk_contents(public_apk, require_owner_companion=True)
             with self.assertRaises(RuntimeError):
                 rel.verify_apk_contents(sealed_apk, require_owner_companion=False)
+
+    def test_aapt2_badging_preflight_and_drive_cache_guard(self) -> None:
+        sample_badging = (
+            "package: name='org.automatest.chaosvr' versionCode='100361005' "
+            "versionName='1.20261228.5' platformBuildVersionName='15'\n"
+            "sdkVersion:'29'\n"
+        )
+        self.assertEqual(rel.parse_aapt2_badging(sample_badging), ("1.20261228.5", 100361005))
+        with self.assertRaises(RuntimeError):
+            rel.parse_aapt2_badging("sdkVersion:'29'\n")
+        with self.assertRaises(RuntimeError):
+            rel.parse_aapt2_badging("package: name='org.automatest.chaosvr' versionCode='1'\n")
+
+        fake_apk = Path("/tmp/fake.apk")
+        fake_aapt2 = Path("/usr/bin/aapt2")
+        ok_proc = subprocess.CompletedProcess([], 0, stdout=sample_badging, stderr="")
+        with mock.patch.object(rel.subprocess, "run", return_value=ok_proc):
+            self.assertEqual(
+                rel.verify_apk_badging(
+                    fake_apk,
+                    "1.20261228.5",
+                    100361005,
+                    baseline_version_code=100361004,
+                    aapt2_bin=fake_aapt2,
+                ),
+                ("1.20261228.5", 100361005),
+            )
+            # Downgraded / equal versionCode blocked before/after aapt2
+            with self.assertRaises(RuntimeError):
+                rel.verify_apk_badging(
+                    fake_apk,
+                    "1.20261228.5",
+                    100361005,
+                    baseline_version_code=100361005,
+                    aapt2_bin=fake_aapt2,
+                )
+            with self.assertRaises(RuntimeError):
+                rel.verify_apk_badging(
+                    fake_apk,
+                    "1.20261228.5",
+                    100361004,
+                    baseline_version_code=100361005,
+                    aapt2_bin=fake_aapt2,
+                )
+            # versionName mismatch rejected
+            with self.assertRaises(RuntimeError):
+                rel.verify_apk_badging(
+                    fake_apk,
+                    "1.20261228.6",
+                    100361005,
+                    baseline_version_code=100361004,
+                    aapt2_bin=fake_aapt2,
+                )
+            # versionCode mismatch rejected
+            with self.assertRaises(RuntimeError):
+                rel.verify_apk_badging(
+                    fake_apk,
+                    "1.20261228.5",
+                    100361006,
+                    baseline_version_code=100361004,
+                    aapt2_bin=fake_aapt2,
+                )
+            # Wrong package name rejected
+            bad_pkg_proc = subprocess.CompletedProcess(
+                [], 0, stdout="package: name='evil.pkg' versionCode='100361005' versionName='1.20261228.5'\n", stderr=""
+            )
+            with mock.patch.object(rel.subprocess, "run", return_value=bad_pkg_proc):
+                with self.assertRaises(RuntimeError):
+                    rel.verify_apk_badging(
+                        fake_apk,
+                        "1.20261228.5",
+                        100361005,
+                        baseline_version_code=100361004,
+                        aapt2_bin=fake_aapt2,
+                    )
+            # Non-zero aapt2 exit surfaces stderr cleanly
+            fail_proc = subprocess.CompletedProcess([], 1, stdout="", stderr="corrupt zip")
+            with mock.patch.object(rel.subprocess, "run", return_value=fail_proc):
+                with self.assertRaises(RuntimeError) as ctx_aapt:
+                    rel.verify_apk_badging(
+                        fake_apk,
+                        "1.20261228.5",
+                        100361005,
+                        baseline_version_code=100361004,
+                        aapt2_bin=fake_aapt2,
+                    )
+                self.assertIn("corrupt zip", str(ctx_aapt.exception))
+
+        # CLI preflight fails closed on non-CalVer --version and versionCode <= baseline.
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(rel.main(["--version", "1.2.3", "--baseline-version-code", "0"]), 2)
+            self.assertEqual(rel.main(["--version", "1.abcdefgh.0", "--baseline-version-code", "0"]), 2)
+            self.assertEqual(
+                rel.main([
+                    "--version", "1.20261228.5",
+                    "--baseline-version-code", "100361005",
+                ]),
+                2,
+            )
+
+        # Fresh Drive-ID upload naming & collision guard.
+        sha_a = "1" * 64
+        sha_b = "2" * 64
+        sha_z = "3" * 64
+        names_a = rel.compute_fresh_upload_names("v1.20261228.5", sha_a, sha_z)
+        names_b = rel.compute_fresh_upload_names("v1.20261228.5", sha_b, sha_z)
+        self.assertEqual(names_a["fresh_upload_apk_name"], "chaos-vr-v1.20261228.5-11111111.apk")
+        self.assertEqual(names_a["fresh_upload_zip_name"], "chaos-vr-rog-baker-v1.20261228.5-33333333.zip")
+        self.assertNotEqual(names_a["fresh_upload_apk_name"], names_b["fresh_upload_apk_name"])
+        rel.verify_drive_upload_collision(names_b["fresh_upload_apk_name"], [names_a["fresh_upload_apk_name"]])
+        with self.assertRaises(RuntimeError):
+            rel.verify_drive_upload_collision(
+                names_a["fresh_upload_apk_name"].upper(),
+                [names_a["fresh_upload_apk_name"]],
+            )
+        with self.assertRaises(ValueError):
+            rel.compute_fresh_upload_names("../bad", sha_a)
+        with self.assertRaises(ValueError):
+            rel.compute_fresh_upload_names("1.20261228.5", "not-hex")
+
+        with tempfile.TemporaryDirectory() as td:
+            jpath = Path(td) / "meta.json"
+            jpath.write_text(json.dumps({"fresh_upload_apk_name": names_a["fresh_upload_apk_name"]}), encoding="utf-8")
+            self.assertEqual(rel._load_known_drive_names(jpath), [names_a["fresh_upload_apk_name"]])
+            tpath = Path(td) / "names.txt"
+            tpath.write_text("# comment\n" + names_a["fresh_upload_apk_name"] + "\n", encoding="utf-8")
+            self.assertEqual(rel._load_known_drive_names(tpath), [names_a["fresh_upload_apk_name"]])
+            lpath = Path(td) / "list.json"
+            lpath.write_text(json.dumps([names_a["fresh_upload_apk_name"]]), encoding="utf-8")
+            self.assertEqual(rel._load_known_drive_names(lpath), [names_a["fresh_upload_apk_name"]])
+            # rclone lsjson format extracts Name cleanly, falls back to basename(Path) if Name is empty
+            rcpath = Path(td) / "rclone.json"
+            rcpath.write_text(json.dumps([
+                {"Name": names_a["fresh_upload_apk_name"], "Size": 100},
+                {"Name": "", "Path": "sub/dir/other.apk"},
+            ]), encoding="utf-8")
+            self.assertEqual(
+                rel._load_known_drive_names(rcpath),
+                [names_a["fresh_upload_apk_name"], "other.apk"],
+            )
+            # Double-v prefix rejected cleanly by removeprefix("v")
+            with self.assertRaises(ValueError):
+                rel.compute_fresh_upload_names("vv1.20261228.5", sha_a)
+            # Malformed / unrecognized JSON / non-string / symlink all fail closed
+            bad_obj = Path(td) / "bad_obj.json"
+            bad_obj.write_text(json.dumps({"unexpected": ["x"]}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                rel._load_known_drive_names(bad_obj)
+            bad_list = Path(td) / "bad_list.json"
+            bad_list.write_text(json.dumps([{"NoNameHere": 1}]), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                rel._load_known_drive_names(bad_list)
+            sym = Path(td) / "sym.json"
+            sym.symlink_to(jpath)
+            with self.assertRaises(ValueError):
+                rel._load_known_drive_names(sym)
+            with redirect_stderr(io.StringIO()):
+                self.assertEqual(
+                    rel.main(["--version", "1.20261228.5", "--known-drive-names", str(bad_obj)]),
+                    2,
+                )
+            with redirect_stderr(io.StringIO()):
+                self.assertEqual(
+                    rel.main(["--version", "vv1.20261228.5"]),
+                    2,
+                )
+            fake_apk = Path(td) / "dummy.apk"
+            fake_apk.write_bytes(b"apk")
+            with self.assertRaises(ValueError):
+                rel.verify_apk_badging(
+                    fake_apk,
+                    "v1.20261228.5",
+                    100361005,
+                    baseline_version_code=100361004,
+                )
+            fake_aapt = Path(td) / "fake_aapt2.py"
+            fake_aapt.write_text(
+                "#!/usr/bin/env python3\n"
+                "print(\"package: name='org.automatest.chaosvr' versionCode='100361005' versionName='v1.20261228.5'\")\n",
+                encoding="utf-8",
+            )
+            fake_aapt.chmod(0o755)
+            with self.assertRaises(RuntimeError):
+                rel.verify_apk_badging(
+                    fake_apk,
+                    "1.20261228.5",
+                    100361005,
+                    baseline_version_code=100361004,
+                    aapt2_bin=fake_aapt,
+                )
 
 
 if __name__ == "__main__":

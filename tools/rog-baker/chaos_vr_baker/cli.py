@@ -17,7 +17,14 @@ from .companion_server import (
     CompanionServer,
     DEFAULT_CERT_DIR,
 )
-from .rendezvous_beacon import DEFAULT_BEACON_RELAY_URL, validate_relay_url
+from .rendezvous_beacon import (
+    BEACON_PUBLISH_INTERVAL_S,
+    DEFAULT_BEACON_RELAY_URL,
+    MAX_BEACON_REFRESH_INTERVAL_S,
+    MIN_BEACON_REFRESH_INTERVAL_S,
+    validate_beacon_interval_s,
+    validate_relay_url,
+)
 from .version_resolver import resolve_baker_version
 from .cvr3d_format import DEFAULT_MODEL_ID, MAX_PARALLAX_DEG, verify_cvr3d_sidecar, write_cvr3d_sidecar
 from .desktop_installer import install_desktop_launcher
@@ -146,6 +153,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--tunnel-url", default="", help="Public https:// URL for Named Cloudflare Tunnel")
     parser.add_argument("--no-beacon", action="store_true", help="Disable publishing encrypted rendezvous beacon when tunnel is live")
     parser.add_argument("--beacon-relay-url", default=DEFAULT_BEACON_RELAY_URL, help="HTTPS-only relay origin for encrypted rendezvous beacon")
+    parser.add_argument(
+        "--beacon-refresh-interval-s",
+        type=int,
+        default=BEACON_PUBLISH_INTERVAL_S,
+        help=(
+            f"CVRB1 beacon refresh interval in seconds "
+            f"(default: {BEACON_PUBLISH_INTERVAL_S}, range: {MIN_BEACON_REFRESH_INTERVAL_S}..{MAX_BEACON_REFRESH_INTERVAL_S}; "
+            "5m retry on transient failure)"
+        ),
+    )
     parser.add_argument("--sync-experiences", action="store_true", help="Download and enhance Top-10 VR rides")
     parser.add_argument("--experience-limit", type=int, default=10)
     parser.add_argument("--gui", action="store_true", help="Launch Chaos VR Companion desktop GUI")
@@ -171,6 +188,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.serve:
         eff_relay = validate_relay_url(args.beacon_relay_url) if not args.no_beacon else ""
+        eff_beacon_interval = (
+            validate_beacon_interval_s(args.beacon_refresh_interval_s)
+            if not args.no_beacon
+            else float(BEACON_PUBLISH_INTERVAL_S)
+        )
         server = CompanionServer(
             movies_dir=args.movies_dir,
             experiences_dir=args.experiences_dir,
@@ -186,6 +208,7 @@ def main(argv: list[str] | None = None) -> int:
             named_tunnel_url=args.tunnel_url,
             beacon_enabled=not args.no_beacon,
             beacon_relay_url=eff_relay or DEFAULT_BEACON_RELAY_URL,
+            beacon_interval_s=eff_beacon_interval,
         )
         server.attach_tunnel_manager(tunnel_mgr)
         tunnel_url = tunnel_mgr.start(timeout_s=25.0)
@@ -205,6 +228,7 @@ def main(argv: list[str] | None = None) -> int:
             "spki_sha256": server.spki_sha256,
             "tunnel_mode": tunnel_mgr.mode,
             "tunnel_url": tunnel_url,
+            "beacon_refresh_interval_s": int(eff_beacon_interval) if not args.no_beacon else 0,
             "pairing_uri_redacted": f"chaosvr://pair?host={server.primary_host}&port={server.port}&pin={server.spki_sha256}&token=<REDACTED>"
             + (f"&tunnel={tunnel_url}" if tunnel_url else "")
             + relay_suffix,

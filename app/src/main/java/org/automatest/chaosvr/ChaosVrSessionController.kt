@@ -92,6 +92,8 @@ class ChaosVrSessionController {
         private set
     var cinemaReclineMode: Boolean = false
         private set
+    var gazeRecenterEnabled: Boolean = false
+        private set
     var cinemaImmersiveFullscreen: Boolean = false
         private set
     private val resumeLock = Any()
@@ -458,6 +460,7 @@ class ChaosVrSessionController {
             interpEnabled = cinemaInterpEnabled,
             surroundPreset = cinemaSurroundPreset,
             reclineMode = cinemaReclineMode,
+            gazeRecenterEnabled = gazeRecenterEnabled,
             preparedLocalFiles = preparedLocalMovies,
             resumePositionsMs = cinemaResumePositionsMs,
         ).normalized()
@@ -470,6 +473,7 @@ class ChaosVrSessionController {
         cinemaInterpEnabled = norm.interpEnabled
         cinemaSurroundPreset = norm.surroundPreset
         cinemaReclineMode = norm.reclineMode
+        gazeRecenterEnabled = norm.gazeRecenterEnabled
         preparedLocalMovies = norm.preparedLocalFiles
         cinemaResumePositionsMs = norm.resumePositionsMs
     }
@@ -481,6 +485,15 @@ class ChaosVrSessionController {
     fun toggleCinemaReclineMode(): Boolean {
         cinemaReclineMode = !cinemaReclineMode
         return cinemaReclineMode
+    }
+
+    fun setGazeRecenterEnabled(enabled: Boolean) {
+        gazeRecenterEnabled = enabled
+    }
+
+    fun toggleGazeRecenter(): Boolean {
+        gazeRecenterEnabled = !gazeRecenterEnabled
+        return gazeRecenterEnabled
     }
 
     fun setCinemaStereoMode(mode: CinemaStereoMode) {

@@ -22,11 +22,13 @@ class ParentDrawerView(
     private val onIpdDelta: (Float) -> Unit,
     private val onParallaxDelta: (Float) -> Unit,
     private val onSelectCap: (Int) -> Unit,
+    private val onToggleGazeRecenter: () -> Unit = {},
     private val onTriggerRest: () -> Unit,
     private val onCloseLock: () -> Unit,
 ) : FrameLayout(context) {
     private val density = context.resources.displayMetrics.density
     private val exitVrBtn: TextView
+    private val gazeRecenterBtn: TextView
     private val ipdVal: TextView
     private val parallaxVal: TextView
     private val statusVal: TextView
@@ -124,6 +126,22 @@ class ParentDrawerView(
             })
         }
 
+        val gazeRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, (12f * density).toInt())
+        }
+        gazeRow.addView(TextView(context).apply {
+            text = "Look-Down Recenter"
+            textSize = 14f
+            setTextColor(Color.parseColor("#FFFFFF"))
+            minWidth = (150f * density).toInt()
+        })
+        gazeRecenterBtn = makeBtn("OFF", "#0F172A", "#64748B", "parent_gaze_recenter_btn") {
+            onToggleGazeRecenter()
+        }
+        gazeRow.addView(gazeRecenterBtn)
+
         // Actions row
         val actionsRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -155,6 +173,7 @@ class ParentDrawerView(
         card.addView(ipdRow)
         card.addView(parallaxRow)
         card.addView(capRow)
+        card.addView(gazeRow)
         card.addView(actionsRow)
 
         addView(
@@ -169,11 +188,18 @@ class ParentDrawerView(
         parallaxDeg: Float,
         sessionCapMin: Int,
         thermalLabel: String,
+        gazeRecenterEnabled: Boolean = false,
     ) {
         exitVrBtn.visibility = if (inVrMode) VISIBLE else GONE
         ipdVal.text = String.format(Locale.US, "%.1f mm", ipdMm)
         parallaxVal.text = String.format(Locale.US, "%.1f°", parallaxDeg)
         statusVal.text = "Thermal: $thermalLabel • Dad Co-Pilot: Offline Ready"
+        gazeRecenterBtn.text = if (gazeRecenterEnabled) "ON (2s)" else "OFF"
+        gazeRecenterBtn.background = GradientDrawable().apply {
+            setColor(Color.parseColor(if (gazeRecenterEnabled) "#3C8527" else "#0F172A"))
+            cornerRadius = 16f * density
+            setStroke((2f * density).toInt(), Color.parseColor(if (gazeRecenterEnabled) "#4ADE32" else "#64748B"))
+        }
         capButtons.forEach { (minVal, btn) ->
             val active = minVal == sessionCapMin
             btn.background = GradientDrawable().apply {

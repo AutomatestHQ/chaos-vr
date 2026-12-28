@@ -573,7 +573,7 @@ class ChaosVrCompanionApp:
         self._btn(m_btns, "Import Movie...", self._import_movie, bg=EMERALD_BG, border=EMERALD_HI).pack(side="left", padx=3)
         self._btn(m_btns, "Preprocess for Direct VR Stream (3D + 60fps)", self._preprocess_selected_movie, bg=EMERALD_BG, border=EMERALD_HI).pack(side="left", padx=3)
         self._btn(m_btns, "Push to Phone (ADB)", self._push_selected_movie).pack(side="left", padx=3)
-        self._btn(m_btns, "Remove from Library", lambda: self._remove_selected("movies")).pack(side="right", padx=3)
+        self._btn(m_btns, "Move to Archive", lambda: self._archive_selected("movies")).pack(side="right", padx=3)
         self._btn(m_btns, "Delete from Disk", lambda: self._delete_selected("movies"), bg=GARNET_DEL, fg=TEXT_WHITE, border=BORDER_SLATE).pack(side="right", padx=3)
 
         # Experiences URL import bar
@@ -600,7 +600,7 @@ class ChaosVrCompanionApp:
         self._btn(e_btns, "Import Local Experience...", self._import_exp_file, bg=EMERALD_BG, border=EMERALD_HI).pack(side="left", padx=3)
         self._btn(e_btns, "Polish / Enhance Selected", self._enhance_selected_exp).pack(side="left", padx=3)
         self._btn(e_btns, "Sync Top 10 Curated Rides", self._sync_top_10).pack(side="left", padx=3)
-        self._btn(e_btns, "Remove from Library", lambda: self._remove_selected("experiences")).pack(side="right", padx=3)
+        self._btn(e_btns, "Move to Archive", lambda: self._archive_selected("experiences")).pack(side="right", padx=3)
         self._btn(e_btns, "Delete from Disk", lambda: self._delete_selected("experiences"), bg=GARNET_DEL, fg=TEXT_WHITE, border=BORDER_SLATE).pack(side="right", padx=3)
 
     def _build_preview_panel(self, parent: tk.Widget, kind: str) -> tk.Frame:
@@ -882,13 +882,25 @@ class ChaosVrCompanionApp:
     def _sync_top_10(self) -> None:
         self._run_bg("sync Top 10 curated rides", lambda: f"Top 10 sync: {self.manager.sync_curated_top_10()['synced']} synced.")
 
-    def _remove_selected(self, kind: str) -> None:
+    def _archive_selected(self, kind: str) -> None:
         fname = self._selected_filename(kind)
         if not fname:
             return
-        self.manager.remove_from_library(kind, fname)
-        self.status_var.set(f"Archived '{fname}' out of {kind} library.")
+        try:
+            res = self.manager.move_to_archive(kind, fname)
+        except (OSError, ValueError, RuntimeError) as exc:
+            err = format_action_error("move to archive", exc)
+            self.status_var.set(err["display"])
+            messagebox.showerror("Move to Archive Failed", err["display"])
+            if isinstance(exc, FileNotFoundError):
+                self.refresh_all()
+            return
+        count = len(res.get("archived", []))
+        self.status_var.set(f"Moved '{fname}' ({count} file(s)) to {self.manager.archive_dir / kind}.")
         self.refresh_all()
+
+    def _remove_selected(self, kind: str) -> None:
+        self._archive_selected(kind)
 
     def _delete_selected(self, kind: str) -> None:
         fname = self._selected_filename(kind)

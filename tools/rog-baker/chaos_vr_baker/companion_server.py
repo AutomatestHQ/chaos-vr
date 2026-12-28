@@ -24,8 +24,13 @@ from pathlib import Path
 
 from .cvr3d_format import DEFAULT_MODEL_ID
 from .rendezvous_beacon import (
+    BEACON_FAILURE_RETRY_S,
+    BEACON_PUBLISH_INTERVAL_S,
     DEFAULT_BEACON_RELAY_URL,
+    MAX_BEACON_REFRESH_INTERVAL_S,
     RendezvousBeaconPublisher,
+    _validate_positive_timeout_s,
+    validate_beacon_interval_s,
     validate_relay_url,
     validate_tunnel_url,
 )
@@ -243,6 +248,8 @@ class CloudflaredTunnelManager:
         cloudflared_bin: str | None = None,
         beacon_enabled: bool = True,
         beacon_relay_url: str = DEFAULT_BEACON_RELAY_URL,
+        beacon_interval_s: float = BEACON_PUBLISH_INTERVAL_S,
+        beacon_failure_retry_s: float = BEACON_FAILURE_RETRY_S,
         beacon_publisher: RendezvousBeaconPublisher | None = None,
     ) -> None:
         self.local_port = local_port
@@ -253,6 +260,16 @@ class CloudflaredTunnelManager:
         self.cloudflared_bin = cloudflared_bin or shutil.which("cloudflared") or "cloudflared"
         self.beacon_enabled = bool(beacon_enabled)
         self.beacon_relay_url = validate_relay_url(beacon_relay_url) if self.beacon_enabled else ""
+        if self.beacon_enabled:
+            self.beacon_interval_s = validate_beacon_interval_s(beacon_interval_s)
+            self.beacon_failure_retry_s = _validate_positive_timeout_s(
+                beacon_failure_retry_s,
+                "beacon_failure_retry_s",
+                max_s=float(MAX_BEACON_REFRESH_INTERVAL_S),
+            )
+        else:
+            self.beacon_interval_s = float(BEACON_PUBLISH_INTERVAL_S)
+            self.beacon_failure_retry_s = float(BEACON_FAILURE_RETRY_S)
         self._beacon_publisher: RendezvousBeaconPublisher | None = beacon_publisher
         self.tunnel_url = ""
         self.mode = "disabled"
@@ -1313,19 +1330,37 @@ class CompanionServer:
                 host=self.primary_host,
                 port=self.port,
                 relay_url=tunnel_manager.beacon_relay_url,
+                interval_s=tunnel_manager.beacon_interval_s,
+                failure_retry_s=tunnel_manager.beacon_failure_retry_s,
                 on_event=tunnel_manager.record_output_line,
             )
             tunnel_manager.attach_beacon_publisher(publisher)
         if existing_url:
             tunnel_manager._notify_beacon(existing_url)
 
-    def pairing_uri(self, advertise_host: str | None = None, tunnel_url: str = "") -> str:
+    def pairing_uri(
+        self,
+        advertise_host: str | None = None,
+        tunnel_url: str = "",
+        relay_url: str = "",
+    ) -> str:
+        eff_relay = relay_url
+        if not eff_relay:
+            mgr = self.state.tunnel_manager
+            if (
+                mgr is not None
+                and mgr.beacon_enabled
+                and mgr.beacon_relay_url
+                and mgr.beacon_relay_url != DEFAULT_BEACON_RELAY_URL
+            ):
+                eff_relay = mgr.beacon_relay_url
         return build_pairing_uri(
             advertise_host or self.primary_host,
             self.port,
             self.spki_sha256,
             self.token,
             tunnel_url=tunnel_url,
+            relay_url=eff_relay,
         )
 
     def serve_forever(self) -> None:
