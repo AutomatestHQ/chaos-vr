@@ -5,6 +5,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <string_view>
 
 namespace chaosvr::mcvr {
@@ -161,7 +162,7 @@ struct CreeperFuseState {
     bool exploded = false;
 
     void step20Hz(float distance_to_player_m, bool line_of_sight) {
-        if (exploded || !std::isfinite(distance_to_player_m)) return;
+        if (exploded || !std::isfinite(distance_to_player_m) || distance_to_player_m < 0.0f) return;
         if (line_of_sight && distance_to_player_m <= 3.0f) {
             ++swell_ticks;
             if (swell_ticks >= 30) {
@@ -192,7 +193,7 @@ struct TamedWolfState {
         if (!tamed || sitting || !std::isfinite(player_x) || !std::isfinite(player_z)) return;
         const float dx = player_x - x;
         const float dz = player_z - z;
-        const float dist = std::sqrt(dx * dx + dz * dz);
+        const float dist = std::hypot(dx, dz);
         if (!std::isfinite(dist)) return;
         if (dist >= 12.0f) {
             // Teleport safely beside player outside 12-block leash radius.
@@ -215,6 +216,11 @@ inline void stepPlayerKinematics60Hz(
 ) {
     if (!std::isfinite(move_x)) move_x = 0.0f;
     if (!std::isfinite(move_z)) move_z = 0.0f;
+    const float mag = std::hypot(move_x, move_z);
+    if (mag > 1.0f) {
+        move_x /= mag;
+        move_z /= mag;
+    }
     constexpr float dt = 1.0f / 60.0f;
     constexpr float gravity = -28.0f;
     const float speed = p.sneaking ? 1.3f : 4.317f;
@@ -223,10 +229,6 @@ inline void stepPlayerKinematics60Hz(
         p.vy = 8.4f;
         p.on_ground = false;
     }
-    if (!p.on_ground) {
-        p.vy += gravity * dt;
-    }
-
     float next_x = p.x + move_x * speed * dt;
     float next_z = p.z + move_z * speed * dt;
     if (platform_only_unit_square && p.on_ground && p.sneaking) {
@@ -235,8 +237,15 @@ inline void stepPlayerKinematics60Hz(
     }
     p.x = next_x;
     p.z = next_z;
+    const bool over_support = !platform_only_unit_square || (p.x >= 0.0f && p.x <= 1.0f && p.z >= 0.0f && p.z <= 1.0f);
+    if (!over_support && p.on_ground) {
+        p.on_ground = false;
+    }
+    if (!p.on_ground) {
+        p.vy += gravity * dt;
+    }
     p.y += p.vy * dt;
-    if (p.y <= 65.0f && (!platform_only_unit_square || (p.x >= 0.0f && p.x <= 1.0f && p.z >= 0.0f && p.z <= 1.0f))) {
+    if (p.y <= 65.0f && over_support) {
         p.y = 65.0f;
         p.vy = 0.0f;
         p.on_ground = true;
@@ -246,12 +255,13 @@ inline void stepPlayerKinematics60Hz(
 inline bool trySleepInBedToDawn(SurvivalPlayerState& p, bool monsters_nearby) {
     const uint32_t tod = p.world_tick % 24000u;
     const bool is_night = (tod >= 12542u && tod <= 23459u);
-    if (!is_night || monsters_nearby) return false;
+    if (!is_night || monsters_nearby || p.world_tick > std::numeric_limits<uint32_t>::max() - 24000u) return false;
     p.world_tick = ((p.world_tick / 24000u) + 1u) * 24000u;
     return true;
 }
 
 inline void consumeCookedBeef(SurvivalPlayerState& p) {
+    if (p.hp <= 0) return;
     p.hunger = std::min(20, p.hunger + 8);
     if (p.hunger >= 18) {
         p.hp = std::min(20, p.hp + 4);

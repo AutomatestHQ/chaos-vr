@@ -25,6 +25,17 @@ data class MinecraftByoaStatus(
     val fallbackCc0Active: Boolean,
     val disclaimer: String = MOJANG_DISCLAIMER,
 ) {
+    init {
+        require(schemaVersion.isNotBlank()) { "schemaVersion must be non-blank" }
+        require(disclaimer == MOJANG_DISCLAIMER) { "disclaimer must match MOJANG_DISCLAIMER exactly" }
+        if (packLoaded) {
+            require(verifiedMobCount == REQUIRED_CANONICAL_MOBS) {
+                "loaded BYOA pack must verify all $REQUIRED_CANONICAL_MOBS canonical mobs"
+            }
+            require(!fallbackCc0Active) { "fallbackCc0Active must be false when packLoaded is true" }
+        }
+    }
+
     companion object {
         const val MOJANG_DISCLAIMER =
             "NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT."
@@ -46,12 +57,15 @@ object MinecraftSurvivalVrCoordinator {
         holdDurationMs: Long,
         doubleTap: Boolean,
         gazeOnCraftingTable: Boolean,
-    ): SurvivalControlAction = when {
-        holdDurationMs in 1000L..1800L -> SurvivalControlAction.RECENTER_YAW
-        holdDurationMs > 1800L -> SurvivalControlAction.PAUSE_AND_AUTOSAVE
-        doubleTap -> SurvivalControlAction.CYCLE_HOTBAR_NEXT
-        gazeOnCraftingTable -> SurvivalControlAction.OPEN_CRAFTING_RADIAL
-        holdDurationMs >= 320L -> SurvivalControlAction.ATTACK_OR_MINE
-        else -> SurvivalControlAction.USE_OR_PLACE
+    ): SurvivalControlAction {
+        require(holdDurationMs >= 0L) { "holdDurationMs must be non-negative" }
+        return when {
+            holdDurationMs in 1000L..1800L -> SurvivalControlAction.RECENTER_YAW
+            holdDurationMs > 1800L -> SurvivalControlAction.PAUSE_AND_AUTOSAVE
+            doubleTap -> SurvivalControlAction.CYCLE_HOTBAR_NEXT
+            gazeOnCraftingTable -> SurvivalControlAction.OPEN_CRAFTING_RADIAL
+            holdDurationMs >= 320L -> SurvivalControlAction.ATTACK_OR_MINE
+            else -> SurvivalControlAction.USE_OR_PLACE
+        }
     }
 }

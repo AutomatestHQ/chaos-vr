@@ -102,14 +102,26 @@ class CiGatesTest(unittest.TestCase):
             root = Path(td)
             byoa = root / "native/include/chaosvr/voxel_survival_sim.hpp"
             byoa.parent.mkdir(parents=True)
-            byoa.write_text("// SPDX-License-Identifier: MIT\n// minecraft\nvoid f(){ glFinish(); }\n", encoding="utf-8")
+            byoa.write_text(
+                "// SPDX-License-Identifier: MIT\n// minecraft --enable-gpl\nvoid f(){ glFinish(); }\n",
+                encoding="utf-8",
+            )
+            no_spdx = root / "tools/rog-baker/chaos_vr_baker/vivecraft_rog_streamer.py"
+            no_spdx.parent.mkdir(parents=True)
+            no_spdx.write_text("pass\n", encoding="utf-8")
+            (root / "leak.cvrmc").write_bytes(b"fake")
             other = root / "core-worlds/Other.kt"
             other.parent.mkdir(parents=True)
             other.write_text("// SPDX-License-Identifier: MIT\nval s = \"creeper\"\n", encoding="utf-8")
             findings = check_cleanroom_spdx.audit_repo(root)
             self.assertFalse(any("voxel_survival_sim.hpp: forbidden pattern (Mojang/Minecraft" in f for f in findings))
             self.assertTrue(any("voxel_survival_sim.hpp: forbidden pattern (blocking glFinish" in f for f in findings))
+            self.assertTrue(any("voxel_survival_sim.hpp: forbidden pattern (GPL/nonfree" in f for f in findings))
+            self.assertTrue(any("vivecraft_rog_streamer.py: missing SPDX-License-Identifier: MIT" in f for f in findings))
+            self.assertTrue(any("leak.cvrmc: committed binary artifact banned" in f for f in findings))
             self.assertTrue(any("Other.kt: forbidden pattern (Mojang/Minecraft" in f for f in findings))
+        for rel in check_cleanroom_spdx.ALLOW_BYOA_REF_FILES:
+            self.assertTrue((ROOT / rel).is_file(), f"Missing allowlisted BYOA path: {rel}")
 
     def test_coppa_rejects_camera_and_ad_sdk(self) -> None:
         with tempfile.TemporaryDirectory() as td:

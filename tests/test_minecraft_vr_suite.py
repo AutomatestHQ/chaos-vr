@@ -96,14 +96,16 @@ class MinecraftVrSuiteTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bake_local_byoa_cvrmc(jar, Path(td) / "out.cvrmc", b"0123456789abcdef0123", forbid_git_tree=False)
 
-    def test_verify_rejects_missing_entity_digest_and_duplicate_members(self) -> None:
+    def test_verify_rejects_missing_digest_extra_member_symlink_and_bad_bake_args(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             out = Path(td) / "missing.cvrmc"
             key = b"0123456789abcdef0123456789abcdef"
             entities = {k: v[0] for k, v in CANONICAL_16_ENTITY_TEXTURES.items()}
             manifest = {
                 "schema": "cvrmc-byoa/v1",
+                "source_jar_sha256": "a" * 64,
                 "entity_count": 16,
+                "block_count": 0,
                 "entities": entities,
                 "asset_digests": {},
                 "local_personal_use_only": True,
@@ -127,6 +129,21 @@ class MinecraftVrSuiteTests(unittest.TestCase):
             ok, msg = verify_local_byoa_cvrmc(dup, key)
             self.assertFalse(ok)
             self.assertIn("duplicate", msg)
+
+            jar = Path(td) / "mock.jar"
+            valid_out = Path(td) / "valid.cvrmc"
+            _write_synthetic_cc0_mock_jar(jar)
+            bake_local_byoa_cvrmc(jar, valid_out, key, forbid_git_tree=True)
+            with zipfile.ZipFile(valid_out, "a") as zf:
+                zf.writestr("evil_extra.bin", b"inject")
+            ok, msg = verify_local_byoa_cvrmc(valid_out, key)
+            self.assertFalse(ok)
+            self.assertIn("unexpected extra", msg)
+
+            with self.assertRaises(ValueError):
+                bake_local_byoa_cvrmc(jar, jar, key, forbid_git_tree=True)
+            with self.assertRaises(PermissionError):
+                bake_local_byoa_cvrmc(jar, Path("https://example.com/leak.cvrmc"), key, forbid_git_tree=True)
 
     def test_opentrack_udp_packet_is_48_bytes_little_endian(self) -> None:
         pkt = pack_opentrack_udp_packet(ImuHeadQuat(0.0, 0.0, 0.0, 1.0))
@@ -200,9 +217,22 @@ class MinecraftVrSuiteTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 probe_rog_vivecraft_readiness(mc, target_mc_version="../escape")
 
+    def test_opentrack_gimbal_lock_and_large_quat_norm(self) -> None:
+        c = math.sqrt(0.5)
+        for yaw_deg in (0.0, 30.0, 45.0, -60.0):
+            cy, sy = math.cos(math.radians(yaw_deg) / 2.0), math.sin(math.radians(yaw_deg) / 2.0)
+            q_up = ImuHeadQuat(c * cy, c * sy, -c * sy, c * cy)
+            pose = unpack_opentrack_udp_packet(pack_opentrack_udp_packet(q_up))
+            self.assertAlmostEqual(pose["pitch_deg"], 90.0, places=4)
+            self.assertAlmostEqual(pose["yaw_deg"], yaw_deg, places=3)
+            self.assertAlmostEqual(pose["roll_deg"], 0.0, places=4)
+        big = unpack_opentrack_udp_packet(pack_opentrack_udp_packet(ImuHeadQuat(0.0, 1e200, 0.0, 1e200)))
+        self.assertAlmostEqual(big["yaw_deg"], 90.0, places=3)
+
     def test_rollback_trapped_launcher_restores_llama_coder_on_exit(self) -> None:
         script = render_rollback_trapped_vivecraft_script(4242)
-        self.assertIn("trap restore_llama EXIT INT TERM", script)
+        self.assertIn("trap restore_llama EXIT", script)
+        self.assertIn("systemctl --user is-active --quiet llama-coder.service", script)
         self.assertIn("systemctl --user start llama-coder.service", script)
 
 

@@ -7,10 +7,13 @@ into an authenticated local .cvrmc bundle for personal Chaos VR Survival play.
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import hmac
 import json
 import os
+import re
+import stat
 import tempfile
 import zipfile
 from pathlib import Path
@@ -22,6 +25,8 @@ MOJANG_NON_AFFILIATION_NOTICE = (
 MAX_TEXTURE_BYTES = 16 * 1024 * 1024
 MAX_TOTAL_BYOA_BYTES = 64 * 1024 * 1024
 MAX_MANIFEST_BYTES = 1 * 1024 * 1024
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 CANONICAL_16_ENTITY_TEXTURES: dict[str, tuple[str, ...]] = {
     "steve": (
@@ -68,12 +73,34 @@ _ALLOWED_ASSET_PATHS: frozenset[str] = frozenset(
 ) | frozenset(CORE_SURVIVAL_BLOCK_TEXTURES)
 
 
+def _entry_exists(path: Path) -> bool:
+    try:
+        os.lstat(path)
+        return True
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+            return False
+        raise PermissionError(f"Cannot inspect git marker path ({path}): {exc}") from exc
+
+
+def _has_git_marker(directory: Path) -> bool:
+    if _entry_exists(directory / ".git"):
+        return True
+    return (
+        _entry_exists(directory / "HEAD")
+        and _entry_exists(directory / "objects")
+        and (_entry_exists(directory / "refs") or _entry_exists(directory / "reftable"))
+    )
+
+
 def _is_inside_git_worktree(dest_path: Path) -> bool:
     expanded = dest_path.expanduser()
     resolved = expanded.resolve()
+    if ".git" in expanded.parts or ".git" in resolved.parts:
+        return True
     for base in (expanded.parent, resolved.parent):
         for candidate in (base, *base.parents):
-            if os.path.lexists(candidate / ".git"):
+            if _has_git_marker(candidate):
                 return True
     return False
 
@@ -92,6 +119,10 @@ def _sha256_file_stream(path: Path) -> str:
 
 def _read_bounded_member(zf: zipfile.ZipFile, name: str, limit: int) -> bytes:
     info = zf.getinfo(name)
+    if info.flag_bits & 0x1:
+        raise ValueError(f"ZIP member {name!r} is encrypted")
+    if stat.S_ISLNK(info.external_attr >> 16):
+        raise ValueError(f"ZIP member {name!r} is a symlink")
     if info.file_size > limit:
         raise ValueError(f"ZIP member {name!r} exceeds size cap ({info.file_size} > {limit})")
     with zf.open(info, "r") as fh:
@@ -99,6 +130,13 @@ def _read_bounded_member(zf: zipfile.ZipFile, name: str, limit: int) -> bytes:
     if len(raw) > limit:
         raise ValueError(f"ZIP member {name!r} decompressed past size cap {limit}")
     return raw
+
+
+def _read_validated_png(zf: zipfile.ZipFile, name: str) -> bytes:
+    blob = _read_bounded_member(zf, name, MAX_TEXTURE_BYTES)
+    if not blob.startswith(PNG_MAGIC):
+        raise ValueError(f"ZIP member {name!r} is not a valid PNG texture")
+    return blob
 
 
 def bake_local_byoa_cvrmc(
@@ -111,8 +149,12 @@ def bake_local_byoa_cvrmc(
     """Extracts verified official character/mob & survival block textures into a local 0600 .cvrmc pack."""
     if not isinstance(signing_key, (bytes, bytearray)) or len(signing_key) < 16:
         raise ValueError("signing_key must be >= 16 bytes")
+    if "://" in str(out_cvrmc_path):
+        raise PermissionError(f"Refusing remote URI output path for BYOA archive: {out_cvrmc_path}")
     jar_path = official_jar_path.expanduser().resolve()
     out_path = out_cvrmc_path.expanduser().resolve()
+    if jar_path == out_path:
+        raise ValueError("out_cvrmc_path must not overwrite official_jar_path")
     if not jar_path.is_file():
         raise FileNotFoundError(f"Official Minecraft client .jar not found: {jar_path}")
     if forbid_git_tree and _is_inside_git_worktree(out_cvrmc_path):
@@ -134,13 +176,15 @@ def bake_local_byoa_cvrmc(
         if "version.json" not in names:
             raise ValueError("Input archive is missing Mojang version.json metadata")
         ver_doc = json.loads(_read_bounded_member(zf, "version.json", MAX_MANIFEST_BYTES).decode("utf-8"))
+        if not isinstance(ver_doc, dict):
+            raise ValueError("version.json root must be a JSON object")
         mc_version = str(ver_doc.get("id") or ver_doc.get("name") or "unknown")
 
         for mob_slug, candidates in CANONICAL_16_ENTITY_TEXTURES.items():
             found = next((c for c in candidates if c in names), None)
             if found is None:
                 raise ValueError(f"Official .jar missing canonical character/mob texture for {mob_slug!r}")
-            blob = _read_bounded_member(zf, found, MAX_TEXTURE_BYTES)
+            blob = _read_validated_png(zf, found)
             total_bytes += len(blob)
             if total_bytes > MAX_TOTAL_BYOA_BYTES:
                 raise ValueError("Extracted BYOA textures exceed total size budget")
@@ -149,7 +193,7 @@ def bake_local_byoa_cvrmc(
 
         for blk in CORE_SURVIVAL_BLOCK_TEXTURES:
             if blk in names:
-                blob = _read_bounded_member(zf, blk, MAX_TEXTURE_BYTES)
+                blob = _read_validated_png(zf, blk)
                 total_bytes += len(blob)
                 if total_bytes > MAX_TOTAL_BYOA_BYTES:
                     raise ValueError("Extracted BYOA textures exceed total size budget")
@@ -178,9 +222,12 @@ def bake_local_byoa_cvrmc(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".cvrmc-", suffix=".tmp", dir=out_path.parent)
     tmp_path = Path(tmp_name)
+    fd_owned = False
     try:
         os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "wb") as fh:
+        fh = os.fdopen(fd, "wb")
+        fd_owned = True
+        with fh:
             with zipfile.ZipFile(fh, "w", compression=zipfile.ZIP_DEFLATED) as out_zf:
                 out_zf.writestr("manifest.json", manifest_bytes)
                 out_zf.writestr("signature.hmac", sig_hex.encode("ascii"))
@@ -188,6 +235,8 @@ def bake_local_byoa_cvrmc(
                     out_zf.writestr(rel, raw)
         os.replace(tmp_path, out_path)
     except Exception:
+        if not fd_owned:
+            os.close(fd)
         tmp_path.unlink(missing_ok=True)
         raise
     return manifest
@@ -209,14 +258,18 @@ def verify_local_byoa_cvrmc(cvrmc_path: Path, signing_key: bytes) -> tuple[bool,
             doc = json.loads(manifest_bytes.decode("utf-8"))
             if not isinstance(doc, dict):
                 return False, "manifest root must be an object"
+            src_sha = doc.get("source_jar_sha256")
             if (
                 doc.get("schema") != CVRMC_SCHEMA
                 or doc.get("local_personal_use_only") is not True
                 or doc.get("redistribution_forbidden") is not True
                 or doc.get("disclaimer") != MOJANG_NON_AFFILIATION_NOTICE
+                or not isinstance(src_sha, str)
+                or not _SHA256_HEX_RE.fullmatch(src_sha)
             ):
                 return False, "invalid BYOA manifest schema or redistribution guard"
             entity_count = doc.get("entity_count")
+            block_count = doc.get("block_count")
             entities = doc.get("entities")
             asset_digests = doc.get("asset_digests")
             if (
@@ -232,16 +285,26 @@ def verify_local_byoa_cvrmc(cvrmc_path: Path, signing_key: bytes) -> tuple[bool,
                     return False, f"unexpected entity path for {slug}"
                 if rel not in asset_digests:
                     return False, f"missing digest for entity {slug}"
+            entity_paths = set(entities.values())
+            if (
+                type(block_count) is not int
+                or block_count < 0
+                or block_count != len(asset_digests) - len(entity_paths)
+            ):
+                return False, "invalid block_count in BYOA manifest"
+            expected_members = {"manifest.json", "signature.hmac"} | set(asset_digests.keys())
+            if set(names) != expected_members:
+                return False, "unexpected extra or missing ZIP member"
             total_bytes = 0
             for rel, digest in asset_digests.items():
                 if not isinstance(rel, str) or rel not in _ALLOWED_ASSET_PATHS or not isinstance(digest, str):
                     return False, f"disallowed asset entry: {rel!r}"
-                blob = _read_bounded_member(zf, rel, MAX_TEXTURE_BYTES)
+                blob = _read_validated_png(zf, rel)
                 total_bytes += len(blob)
                 if total_bytes > MAX_TOTAL_BYOA_BYTES:
                     return False, "archive exceeds total BYOA size cap"
                 if not hmac.compare_digest(hashlib.sha256(blob).hexdigest(), digest):
                     return False, f"asset SHA-256 mismatch: {rel}"
-    except (OSError, KeyError, ValueError, zipfile.BadZipFile, UnicodeDecodeError) as exc:
+    except (OSError, KeyError, ValueError, zipfile.BadZipFile, UnicodeDecodeError, RuntimeError, NotImplementedError) as exc:
         return False, f"corrupt .cvrmc: {exc}"
     return True, "OK"

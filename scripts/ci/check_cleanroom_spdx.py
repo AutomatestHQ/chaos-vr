@@ -23,7 +23,7 @@ SPDX_EXTS = frozenset({
 SGSR_BSD_PREFIX = "native/shaders/sgsr_"
 
 BANNED_BINARY_EXTS = frozenset({
-    ".tflite", ".litertlm", ".onnx", ".pt", ".pth", ".safetensors", ".gguf", ".so",
+    ".tflite", ".litertlm", ".onnx", ".pt", ".pth", ".safetensors", ".gguf", ".so", ".cvrmc",
 })
 AUDITED_WRAPPER_JAR = "gradle/wrapper/gradle-wrapper.jar"
 # Pinned after Gradle 8.11.1 wrapper generation

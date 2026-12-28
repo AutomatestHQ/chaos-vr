@@ -36,15 +36,19 @@ def quat_to_opentrack_euler_deg(q: ImuHeadQuat, yaw_zero_deg: float = 0.0) -> tu
     vals = (q.qx, q.qy, q.qz, q.qw, yaw_zero_deg)
     if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in vals):
         raise ValueError("Quaternion and yaw_zero_deg must be finite numbers")
-    norm_sq = q.qx * q.qx + q.qy * q.qy + q.qz * q.qz + q.qw * q.qw
-    if norm_sq < 1e-12:
-        raise ValueError("Quaternion norm must be non-zero")
-    norm = math.sqrt(norm_sq)
+    norm = math.hypot(q.qx, q.qy, q.qz, q.qw)
+    if not math.isfinite(norm) or norm < 1e-6:
+        raise ValueError("Quaternion norm must be finite and non-zero")
     x, y, z, w = q.qx / norm, q.qy / norm, q.qz / norm, q.qw / norm
     sinp = max(-1.0, min(1.0, 2.0 * (w * x - z * y)))
-    pitch = math.degrees(math.asin(sinp))
-    yaw = math.degrees(math.atan2(2.0 * (w * y + x * z), 1.0 - 2.0 * (x * x + y * y))) - yaw_zero_deg
-    roll = math.degrees(math.atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (x * x + z * z)))
+    if abs(sinp) >= 1.0 - 1e-6:
+        pitch = math.copysign(90.0, sinp)
+        yaw = math.degrees(2.0 * math.atan2(y, w)) - yaw_zero_deg
+        roll = 0.0
+    else:
+        pitch = math.degrees(math.asin(sinp))
+        yaw = math.degrees(math.atan2(2.0 * (w * y + x * z), 1.0 - 2.0 * (x * x + y * y))) - yaw_zero_deg
+        roll = math.degrees(math.atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (x * x + z * z)))
     yaw = (yaw + 180.0) % 360.0 - 180.0
     return (yaw, pitch, roll)
 
@@ -83,14 +87,24 @@ def generate_opentrack_udp_profile_ini(udp_port: int = 4242) -> str:
 
 
 def probe_rog_vivecraft_readiness(minecraft_dir: Path | None = None, *, target_mc_version: str = "1.21.4") -> dict[str, object]:
-    if target_mc_version in (".", "..") or not _SAFE_MC_VERSION_RE.fullmatch(target_mc_version):
+    if type(target_mc_version) is not str or target_mc_version in (".", "..") or not _SAFE_MC_VERSION_RE.fullmatch(target_mc_version):
         raise ValueError(f"Invalid target_mc_version: {target_mc_version!r}")
     mc_root = (minecraft_dir or (Path.home() / ".minecraft")).expanduser()
+    mc_root_resolved = mc_root.resolve()
     mods_dir = mc_root / "mods"
     jar_path = mc_root / "versions" / target_mc_version / f"{target_mc_version}.jar"
-    mod_names = [p.name.lower() for p in mods_dir.glob("*.jar")] if mods_dir.is_dir() else []
+    jar_present = (
+        jar_path.is_file()
+        and not jar_path.is_symlink()
+        and jar_path.resolve().is_relative_to(mc_root_resolved)
+    )
+    mod_names = (
+        [p.name.lower() for p in mods_dir.glob("*.jar") if p.is_file() and not p.is_symlink()]
+        if mods_dir.is_dir() and not mods_dir.is_symlink()
+        else []
+    )
     checks = {
-        "official_mc_jar_present": jar_path.is_file(),
+        "official_mc_jar_present": jar_present,
         "vivecraft_mod_present": any("vivecraft" in m for m in mod_names),
         "controlify_dualsense_mod_present": any("controlify" in m for m in mod_names),
         "sodium_mod_present": any("sodium" in m for m in mod_names),
@@ -106,9 +120,21 @@ def render_rollback_trapped_vivecraft_script(udp_port: int = 4242) -> str:
     return "\n".join([
         "#!/usr/bin/env bash",
         "set -euo pipefail",
-        "restore_llama() { systemctl --user start llama-coder.service >/dev/null 2>&1 || true; }",
-        "trap restore_llama EXIT INT TERM",
-        "systemctl --user stop llama-coder.service >/dev/null 2>&1 || true",
+        "was_active=0",
+        "restored=0",
+        "restore_llama() {",
+        "  if [[ $was_active -eq 1 && $restored -eq 0 ]]; then",
+        "    restored=1",
+        "    systemctl --user start llama-coder.service >/dev/null 2>&1 || true",
+        "  fi",
+        "}",
+        "trap restore_llama EXIT",
+        "trap 'exit 130' INT",
+        "trap 'exit 143' TERM",
+        "if systemctl --user is-active --quiet llama-coder.service; then",
+        "  was_active=1",
+        "  systemctl --user stop llama-coder.service",
+        "fi",
         f'echo "Chaos VR Vivecraft Tier-1 Streamer active on OpenTrack UDP {port}"',
         "",
     ])
