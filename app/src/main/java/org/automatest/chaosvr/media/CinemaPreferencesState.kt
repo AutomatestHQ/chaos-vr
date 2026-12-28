@@ -14,6 +14,7 @@ data class CinemaPreferencesState(
     val sgsrEnabled: Boolean = true,
     val interpEnabled: Boolean = true,
     val surroundPreset: Int = 1,
+    val reclineMode: Boolean = false,
     val preparedLocalFiles: Set<String> = emptySet(),
     val resumePositionsMs: Map<String, Long> = emptyMap(),
 ) {
@@ -68,6 +69,7 @@ data class CinemaPreferencesState(
             "sgsrEnabled=${norm.sgsrEnabled}",
             "interpEnabled=${norm.interpEnabled}",
             "surroundPreset=${norm.surroundPreset}",
+            "reclineMode=${norm.reclineMode}",
             "preparedLocalFiles=$encodedFiles",
             "resumePositionsMs=$encodedResume",
         ).joinToString("\n")
@@ -159,6 +161,7 @@ data class CinemaPreferencesState(
                 sgsrEnabled = kv["sgsrEnabled"]?.toBooleanStrictOrNull() ?: true,
                 interpEnabled = kv["interpEnabled"]?.toBooleanStrictOrNull() ?: true,
                 surroundPreset = (kv["surroundPreset"]?.toIntOrNull() ?: 1).coerceIn(0, 2),
+                reclineMode = kv["reclineMode"]?.toBooleanStrictOrNull() ?: false,
                 preparedLocalFiles = prepared,
                 resumePositionsMs = resumes,
             )

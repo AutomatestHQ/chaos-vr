@@ -3,13 +3,16 @@ package org.automatest.chaosvr.ui
 
 import android.content.Context
 import android.graphics.Color
+import android.graphics.Outline
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewOutlineProvider
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -19,6 +22,7 @@ import org.automatest.chaosvr.media.CardooInputRouter
 import org.automatest.chaosvr.media.ChaosPillar
 import org.automatest.chaosvr.media.CinemaPreferencesState
 import org.automatest.chaosvr.media.CinemaStereoMode
+import org.automatest.chaosvr.media.CompanionLanClient
 import org.automatest.chaosvr.media.CompanionMediaItem
 import org.automatest.chaosvr.media.ExperienceCatalog
 import org.automatest.chaosvr.media.LocalMovieItem
@@ -27,8 +31,8 @@ import org.automatest.chaosvr.media.VrExperienceItem
 /**
  * 3-Pillar Explorer Hub shown BEFORE entering zero-HUD VR mode:
  *  - LOOK: Voxel Bastion sandbox & offline worlds + CardoO headset button legend
- *  - EXPERIENCE: Top 10 curated 360/VR180 rides + Experience #11 Emerald Sky Coaster (built-in 3D)
- *  - CINEMA: Private VR Cinema browser (Companion LAN/Internet folder, local files, Hall vs Full-3D immersion & SGSR/FPS controls)
+ *  - EXPERIENCE: 9 curated YouTube 360/VR180 rides + #10 Emerald Sky Coaster (built-in 3D) + extra imported rides
+ *  - CINEMA: Private VR Cinema browser (Companion LAN/Internet folder, local files, Hall/Full-3D, Recline & SGSR/FPS controls)
  */
 class KidHubOverlay(
     context: Context,
@@ -38,6 +42,8 @@ class KidHubOverlay(
     private val onSelectExperience: (VrExperienceItem) -> Unit,
     private val onStreamExperience: (VrExperienceItem, CompanionMediaItem) -> Unit,
     private val onDownloadExperience: (VrExperienceItem, CompanionMediaItem) -> Unit,
+    private val onStreamExtraExperience: (CompanionMediaItem) -> Unit = {},
+    private val onRefreshCompanion: () -> Unit = {},
     private val onConnectCompanion: () -> Unit,
     private val onStreamMovie: (CompanionMediaItem) -> Unit,
     private val onDownloadMovie: (CompanionMediaItem) -> Unit,
@@ -46,6 +52,7 @@ class KidHubOverlay(
     private val onPrepareLocalMovie: (LocalMovieItem) -> Unit = {},
     private val onPickLocalMovie: () -> Unit,
     private val onToggleCinemaViewMode: () -> Unit = {},
+    private val onToggleRecline: () -> Unit = {},
     private val onCycleStereoMode: () -> Unit,
     private val onToggleSgsr: () -> Unit,
     private val onToggleInterp: () -> Unit,
@@ -57,6 +64,7 @@ class KidHubOverlay(
     private val onRecenter: () -> Unit,
     private val onParentHoldStart: () -> Unit,
     private val onParentHoldEnd: () -> Unit,
+    private val thumbnailLoader: MediaThumbnailLoader? = null,
 ) : FrameLayout(context) {
     private val density = context.resources.displayMetrics.density
     private val cards = mutableListOf<WorldCardView>()
@@ -77,12 +85,17 @@ class KidHubOverlay(
     private val companionStatusEnjoy: TextView
     private val stereoBtn: TextView
     private val viewModeBtn: TextView
+    private val reclineBtn: TextView
     private val sgsrBtn: TextView
     private val interpBtn: TextView
     private val surroundBtn: TextView
     private val playVrBtn: TextView
     private val exploreButton: TextView
     private var hubVisibleUi = true
+    private var currentPillar: ChaosPillar = ChaosPillar.LOOK
+    private var currentWorldSlug: String = initialWorldSlug
+    private var currentExpTitle: String = ExperienceCatalog.byId(ExperienceCatalog.PROCEDURAL_COASTER_ID).title
+    private var currentExpTagline: String = ExperienceCatalog.byId(ExperienceCatalog.PROCEDURAL_COASTER_ID).tagline
 
     init {
         val padH = (16f * density).toInt()
@@ -227,7 +240,7 @@ class KidHubOverlay(
         lookPanel.addView(carousel)
         lookPanel.addView(legend)
 
-        // 2. EXPERIENCE Panel (Top 10 Rides + #11 Built-in Emerald Sky Coaster)
+        // 2. EXPERIENCE Panel (9 Curated YouTube Rides + #10 Built-in Emerald Sky Coaster + dynamic extras)
         expPanel = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             visibility = GONE
@@ -238,19 +251,26 @@ class KidHubOverlay(
             gravity = Gravity.CENTER_VERTICAL
         }
         companionStatusExp = TextView(context).apply {
-            text = "10 Curated Rides + #11 Built-In 3D Coaster (offline ready)"
-            textSize = 11.5f
+            text = "Companion: Not paired — 9 Rides + #10 Built-In 3D"
+            textSize = 11f
             typeface = Typeface.DEFAULT_BOLD
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
             setTextColor(Color.parseColor("#FFFFFF"))
             setPadding((12f * density).toInt(), (6f * density).toInt(), (12f * density).toInt(), (6f * density).toInt())
             background = roundCard(Color.argb(215, 15, 23, 42), "#4ADE32", 14f, 1.5f)
         }
-        val expConnect = makePill("CONNECT COMPANION", "#162033", "#4ADE32", "#FFFFFF", "companion_connect_btn") {
+        val expRefresh = makePill("REFRESH", "#3C8527", "#4ADE32", "#FFFFFF", "exp_companion_refresh_btn") {
+            onRefreshCompanion()
+        }
+        val expPair = makePill("PAIR", "#162033", "#4ADE32", "#FFFFFF", "companion_connect_btn") {
             onConnectCompanion()
         }
-        expHeader.addView(companionStatusExp)
-        expHeader.addView(View(context).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) })
-        expHeader.addView(expConnect)
+        expHeader.addView(companionStatusExp, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+        expHeader.addView(gap(6))
+        expHeader.addView(expRefresh)
+        expHeader.addView(gap(6))
+        expHeader.addView(expPair)
 
         val expScroll = HorizontalScrollView(context).apply {
             isHorizontalScrollBarEnabled = false
@@ -264,7 +284,7 @@ class KidHubOverlay(
         expPanel.addView(expHeader)
         expPanel.addView(expScroll)
 
-        // 3. CINEMA Panel (Private VR Cinema + Companion LAN/Internet + Local Files + Full-3D Immersion Toggle)
+        // 3. CINEMA Panel (Private VR Cinema + Companion LAN/Internet + Local Files + Full-3D & Recline Toggles)
         enjoyPanel = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             visibility = GONE
@@ -280,25 +300,32 @@ class KidHubOverlay(
             gravity = Gravity.CENTER_VERTICAL
         }
         companionStatusEnjoy = TextView(context).apply {
-            text = "Companion Movies Folder: Not connected"
-            textSize = 11.5f
+            text = "Companion: Not paired"
+            textSize = 11f
             typeface = Typeface.DEFAULT_BOLD
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
             setTextColor(Color.parseColor("#FFFFFF"))
         }
-        val enjoyConnect = makePill("CONNECT / REFRESH", "#162033", "#4ADE32", "#FFFFFF", "cinema_companion_btn") {
+        val enjoyRefresh = makePill("REFRESH", "#3C8527", "#4ADE32", "#FFFFFF", "cinema_companion_refresh_btn") {
+            onRefreshCompanion()
+        }
+        val enjoyPair = makePill("PAIR", "#162033", "#4ADE32", "#FFFFFF", "cinema_companion_btn") {
             onConnectCompanion()
         }
-        val pickBtn = makePill("PICK FILE", "#3C8527", "#4ADE32", "#FFFFFF", "cinema_pick_movie_btn") {
+        val pickBtn = makePill("PICK FILE", "#162033", "#64748B", "#FFFFFF", "cinema_pick_movie_btn") {
             onPickLocalMovie()
         }
-        enjoyHeader.addView(companionStatusEnjoy)
-        enjoyHeader.addView(View(context).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) })
-        enjoyHeader.addView(enjoyConnect)
+        enjoyHeader.addView(companionStatusEnjoy, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+        enjoyHeader.addView(gap(6))
+        enjoyHeader.addView(enjoyRefresh)
+        enjoyHeader.addView(gap(6))
+        enjoyHeader.addView(enjoyPair)
         enjoyHeader.addView(gap(6))
         enjoyHeader.addView(pickBtn)
 
         val moviesScroll = ScrollView(context).apply {
-            layoutParams = LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, (82f * density).toInt())
+            layoutParams = LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, (100f * density).toInt())
         }
         companionMoviesList = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -323,6 +350,7 @@ class KidHubOverlay(
             gravity = Gravity.CENTER_VERTICAL
         }
         viewModeBtn = makePill("VIEW: CINEMA HALL", "#162033", "#4ADE32", "#FFFFFF", "cinema_view_mode_btn") { onToggleCinemaViewMode() }
+        reclineBtn = makePill("RECLINE: OFF", "#162033", "#64748B", "#FFFFFF", "cinema_recline_btn") { onToggleRecline() }
         stereoBtn = makePill("3D: 2D->3D", "#162033", "#4ADE32", "#FFFFFF", "cinema_stereo_mode_btn") { onCycleStereoMode() }
         sgsrBtn = makePill("SUPER-RES: ON", "#3C8527", "#4ADE32", "#FFFFFF", "cinema_sgsr_btn") { onToggleSgsr() }
         interpBtn = makePill("SMOOTH FPS: ON", "#3C8527", "#4ADE32", "#FFFFFF", "cinema_interp_btn") { onToggleInterp() }
@@ -337,6 +365,8 @@ class KidHubOverlay(
             onSeekCinema(CardooInputRouter.SEEK_STEP_MS)
         }
         formatRow.addView(viewModeBtn)
+        formatRow.addView(gap(6))
+        formatRow.addView(reclineBtn)
         formatRow.addView(gap(6))
         formatRow.addView(stereoBtn)
         formatRow.addView(gap(6))
@@ -400,6 +430,7 @@ class KidHubOverlay(
     }
 
     fun setActivePillar(pillar: ChaosPillar) {
+        currentPillar = pillar
         styleTab(lookTab, pillar == ChaosPillar.LOOK)
         styleTab(expTab, pillar == ChaosPillar.EXPERIENCE)
         styleTab(enjoyTab, pillar == ChaosPillar.CINEMA)
@@ -412,13 +443,32 @@ class KidHubOverlay(
             ChaosPillar.EXPERIENCE -> "RIDE IN VR"
             ChaosPillar.CINEMA -> "ENTER VR CINEMA"
         }
+        refreshHeaderCard()
     }
 
     fun selectWorld(slug: String) {
-        val theme = StereoWorldScene.themeFor(slug)
-        activeTitleView.text = theme.title
-        activeTaglineView.text = theme.tagline
+        currentWorldSlug = slug
         cards.forEach { it.selectedWorld = (it.theme.slug == slug) }
+        refreshHeaderCard()
+    }
+
+    private fun refreshHeaderCard() {
+        when (currentPillar) {
+            ChaosPillar.LOOK -> {
+                val theme = StereoWorldScene.themeFor(currentWorldSlug)
+                activeTitleView.text = theme.title
+                activeTaglineView.text = theme.tagline
+            }
+            ChaosPillar.EXPERIENCE -> {
+                activeTitleView.text = currentExpTitle
+                activeTaglineView.text = currentExpTagline
+            }
+            ChaosPillar.CINEMA -> {
+                val cinemaTheme = StereoWorldScene.themeFor("01-caliber-obsidian-cinema")
+                activeTitleView.text = cinemaTheme.title
+                activeTaglineView.text = cinemaTheme.tagline
+            }
+        }
     }
 
     fun updateExperiences(
@@ -426,17 +476,36 @@ class KidHubOverlay(
         localFiles: List<LocalMovieItem>,
         remoteItems: List<CompanionMediaItem>,
         connectedLabel: String,
+        companionClient: CompanionLanClient? = null,
     ) {
         companionStatusExp.text = connectedLabel
+        companionStatusEnjoy.text = connectedLabel
+        val selectedCurated = ExperienceCatalog.ALL_EXPERIENCES.firstOrNull { it.id == selectedId }
+        val extraRemote = ExperienceCatalog.extraCompanionExperiences(remoteItems)
+        val selectedExtra = extraRemote.firstOrNull { it.id == selectedId }
+        when {
+            selectedCurated != null -> {
+                currentExpTitle = selectedCurated.title
+                currentExpTagline = selectedCurated.tagline
+            }
+            selectedExtra != null -> {
+                currentExpTitle = selectedExtra.title
+                currentExpTagline = "Imported Companion Ride • ${selectedExtra.stereoMode.label}"
+            }
+        }
+        refreshHeaderCard()
+
         expListRow.removeAllViews()
+        val thumbW = (160f * density).toInt()
+        val thumbH = (90f * density).toInt()
         for (item in ExperienceCatalog.ALL_EXPERIENCES) {
             val local = ExperienceCatalog.matchLocalFile(item, localFiles)
             val remote = ExperienceCatalog.matchCompanionItem(item, remoteItems)
             val isSelected = item.id == selectedId
             val card = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding((10f * density).toInt(), (8f * density).toInt(), (10f * density).toInt(), (8f * density).toInt())
-                layoutParams = LinearLayout.LayoutParams((185f * density).toInt(), LayoutParams.WRAP_CONTENT).apply {
+                setPadding((9f * density).toInt(), (7f * density).toInt(), (9f * density).toInt(), (7f * density).toInt())
+                layoutParams = LinearLayout.LayoutParams((178f * density).toInt(), LayoutParams.WRAP_CONTENT).apply {
                     rightMargin = (8f * density).toInt()
                 }
                 background = roundCard(
@@ -448,35 +517,40 @@ class KidHubOverlay(
                 contentDescription = "exp_card_${item.id}"
                 setOnClickListener { onSelectExperience(item) }
             }
+            val thumbView = makeRoundedPoster(thumbW, thumbH, 10f)
+            when {
+                item.isBuiltInProcedural -> thumbnailLoader?.loadProceduralCoasterPoster(thumbView)
+                local != null -> thumbnailLoader?.loadLocal(thumbView, local.videoFile, local.detectedStereoMode, item.title)
+                remote != null -> thumbnailLoader?.loadRemote(thumbView, companionClient, remote, item.title)
+                else -> thumbnailLoader?.loadPlaceholderPoster(thumbView, item.title, item.defaultStereoMode)
+            }
+            card.addView(thumbView)
+
             val badgeText = when {
-                item.isBuiltInProcedural -> "#11 BUILT-IN 3D"
+                item.isBuiltInProcedural -> "#10 BUILT-IN 3D"
                 local != null -> "#${item.index} OFFLINE READY"
                 remote != null -> "#${item.index} ON COMPANION"
                 else -> "#${item.index} SYNC ON PC"
             }
             card.addView(TextView(context).apply {
                 text = badgeText
-                textSize = 9.5f
+                textSize = 9f
                 typeface = Typeface.DEFAULT_BOLD
+                setPadding(0, (4f * density).toInt(), 0, 0)
                 setTextColor(Color.parseColor(if (item.isBuiltInProcedural || local != null) "#4ADE32" else "#CBD5E1"))
             })
             card.addView(TextView(context).apply {
                 text = item.title
-                textSize = 12f
+                textSize = 11.5f
                 typeface = Typeface.DEFAULT_BOLD
                 setTextColor(Color.parseColor("#FFFFFF"))
                 maxLines = 1
-            })
-            card.addView(TextView(context).apply {
-                text = item.tagline
-                textSize = 10f
-                setTextColor(Color.parseColor("#CBD5E1"))
-                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
             })
             if (!item.isBuiltInProcedural && remote != null) {
                 val actRow = LinearLayout(context).apply {
                     orientation = LinearLayout.HORIZONTAL
-                    setPadding(0, (5f * density).toInt(), 0, 0)
+                    setPadding(0, (4f * density).toInt(), 0, 0)
                 }
                 actRow.addView(makeSmallBtn("STREAM", "#3C8527", "exp_stream_${item.id}") {
                     onStreamExperience(item, remote)
@@ -489,6 +563,68 @@ class KidHubOverlay(
             }
             expListRow.addView(card)
         }
+
+        // Dynamically append any extra user-imported Companion rides beyond #1-#9.
+        for ((extraIdx, remote) in extraRemote.withIndex()) {
+            val num = 11 + extraIdx
+            val isSelected = remote.id == selectedId
+            val card = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding((9f * density).toInt(), (7f * density).toInt(), (9f * density).toInt(), (7f * density).toInt())
+                layoutParams = LinearLayout.LayoutParams((178f * density).toInt(), LayoutParams.WRAP_CONTENT).apply {
+                    rightMargin = (8f * density).toInt()
+                }
+                background = roundCard(
+                    if (isSelected) Color.parseColor("#1E3A2A") else Color.argb(215, 15, 23, 42),
+                    if (isSelected) "#4ADE32" else "#64748B",
+                    14f,
+                    if (isSelected) 2.5f else 1.5f,
+                )
+                contentDescription = "exp_extra_${remote.id}"
+                setOnClickListener { onStreamExtraExperience(remote) }
+            }
+            val localExtra = localFiles.firstOrNull { it.videoFile.name.equals(remote.filename, ignoreCase = true) }
+            val thumbView = makeRoundedPoster(thumbW, thumbH, 10f)
+            if (localExtra != null) {
+                thumbnailLoader?.loadLocal(thumbView, localExtra.videoFile, localExtra.detectedStereoMode, remote.title)
+            } else {
+                thumbnailLoader?.loadRemote(thumbView, companionClient, remote, remote.title)
+            }
+            card.addView(thumbView)
+            card.addView(TextView(context).apply {
+                text = if (localExtra != null) {
+                    "#$num OFFLINE • ${localExtra.detectedStereoMode.label}"
+                } else {
+                    "#$num IMPORTED • ${remote.stereoMode.label}"
+                }
+                textSize = 9f
+                typeface = Typeface.DEFAULT_BOLD
+                setPadding(0, (4f * density).toInt(), 0, 0)
+                setTextColor(Color.parseColor("#4ADE32"))
+            })
+            card.addView(TextView(context).apply {
+                text = remote.title
+                textSize = 11.5f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(Color.parseColor("#FFFFFF"))
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+            })
+            val actRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, (4f * density).toInt(), 0, 0)
+            }
+            actRow.addView(makeSmallBtn("STREAM", "#3C8527", "exp_extra_stream_${remote.id}") {
+                onStreamExtraExperience(remote)
+            })
+            actRow.addView(gap(4))
+            val extraStub = VrExperienceItem(num, remote.id, remote.title, "custom", "Imported ride", remote.stereoMode, false)
+            actRow.addView(makeSmallBtn(if (localExtra != null) "SAVED" else "SAVE", "#162033", "exp_extra_save_${remote.id}") {
+                onDownloadExperience(extraStub, remote)
+            })
+            card.addView(actRow)
+            expListRow.addView(card)
+        }
     }
 
     fun updateCinemaPanel(
@@ -497,18 +633,24 @@ class KidHubOverlay(
         localMovies: List<LocalMovieItem>,
         stereoMode: CinemaStereoMode,
         immersiveFullscreen: Boolean = false,
+        reclineOn: Boolean = false,
         sgsrOn: Boolean,
         interpOn: Boolean,
         surroundLabel: String,
         downloadProgress: Map<String, Int>,
         preparedLocalMovies: Set<String> = emptySet(),
         resumePositionsMs: Map<String, Long> = emptyMap(),
+        companionClient: CompanionLanClient? = null,
     ) {
         companionStatusEnjoy.text = statusText
+        companionStatusExp.text = statusText
+        val rowThumbW = (96f * density).toInt()
+        val rowThumbH = (54f * density).toInt()
+
         companionMoviesList.removeAllViews()
         if (remoteMovies.isEmpty()) {
             companionMoviesList.addView(TextView(context).apply {
-                text = "Tap CONNECT / REFRESH and paste your Companion pairing code to browse PC movies."
+                text = "Tap PAIR to connect your Companion computer, or REFRESH to reload movies."
                 textSize = 11f
                 setTextColor(Color.parseColor("#CBD5E1"))
                 setPadding(0, (6f * density).toInt(), 0, (4f * density).toInt())
@@ -520,6 +662,11 @@ class KidHubOverlay(
                     gravity = Gravity.CENTER_VERTICAL
                     setPadding(0, (3f * density).toInt(), 0, (3f * density).toInt())
                 }
+                val thumbView = makeRoundedPoster(rowThumbW, rowThumbH, 8f)
+                thumbnailLoader?.loadRemote(thumbView, companionClient, m, m.title)
+                row.addView(thumbView)
+                row.addView(gap(8))
+
                 val ch = if (m.audioChannels >= 6) " • ${m.audioChannels}ch" else ""
                 val enhancedTag = if (m.enhanced) " • 3D+" else ""
                 val info = TextView(context).apply {
@@ -527,13 +674,15 @@ class KidHubOverlay(
                     textSize = 11.5f
                     setTextColor(Color.parseColor("#FFFFFF"))
                     layoutParams = LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
-                    maxLines = 1
+                    maxLines = 2
+                    ellipsize = android.text.TextUtils.TruncateAt.END
                 }
                 val pct = downloadProgress[m.filename]
                 val dlLabel = if (pct != null && pct in 0..99) "$pct%" else if (pct == 100) "SAVED" else "DOWNLOAD"
                 val resumeMs = resumePositionsMs[CinemaPreferencesState.normalizeKey(m.filename)] ?: 0L
                 val streamLabel = if (resumeMs > 0L) "RESUME ${CinemaPreferencesState.formatTimeMs(resumeMs)}" else "STREAM"
                 row.addView(info)
+                row.addView(gap(6))
                 if (!m.enhanced) {
                     row.addView(makeSmallBtn("ENHANCE 3D", "#162033", "movie_enhance_${m.id}") { onEnhanceMovie(m) })
                     row.addView(gap(5))
@@ -550,17 +699,46 @@ class KidHubOverlay(
             val isReady = preparedLocalMovies.contains(loc.videoFile.name)
             val resumeMs = resumePositionsMs[CinemaPreferencesState.normalizeKey(loc.videoFile.name)] ?: 0L
             val playLabel = if (resumeMs > 0L) {
-                "RESUME ${CinemaPreferencesState.formatTimeMs(resumeMs)}: ${loc.title}"
+                "RESUME ${CinemaPreferencesState.formatTimeMs(resumeMs)}"
             } else {
-                "PLAY: ${loc.title} [${loc.detectedStereoMode.label}]"
+                "PLAY [${loc.detectedStereoMode.label}]"
             }
-            localMoviesRow.addView(
-                makeSmallBtn(playLabel, "#0F172A", "local_movie_${loc.title}") {
+            val localCard = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding((6f * density).toInt(), (4f * density).toInt(), (6f * density).toInt(), (4f * density).toInt())
+                background = roundCard(Color.parseColor("#0F172A"), if (isReady) "#4ADE32" else "#64748B", 10f, 1.2f)
+                layoutParams = LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                    rightMargin = (8f * density).toInt()
+                }
+            }
+            val thumbView = makeRoundedPoster(rowThumbW, rowThumbH, 7f)
+            thumbnailLoader?.loadLocal(thumbView, loc.videoFile, loc.detectedStereoMode, loc.title)
+            localCard.addView(thumbView)
+            localCard.addView(gap(6))
+            val metaCol = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+            metaCol.addView(TextView(context).apply {
+                text = loc.title
+                textSize = 10.5f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(Color.parseColor("#FFFFFF"))
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                maxWidth = (150f * density).toInt()
+            })
+            val btnRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, (3f * density).toInt(), 0, 0)
+            }
+            btnRow.addView(
+                makeSmallBtn(playLabel, "#162033", "local_movie_${loc.title}") {
                     onSelectLocalMovie(loc)
                 },
             )
-            localMoviesRow.addView(gap(4))
-            localMoviesRow.addView(
+            btnRow.addView(gap(4))
+            btnRow.addView(
                 makeSmallBtn(
                     if (isReady) "3D+ READY" else "PREPARE 3D+",
                     if (isReady) "#25601B" else "#3C8527",
@@ -571,7 +749,9 @@ class KidHubOverlay(
                     if (isReady) background = roundCard(Color.parseColor("#25601B"), "#4ADE32", 12f, 1.8f)
                 },
             )
-            localMoviesRow.addView(gap(8))
+            metaCol.addView(btnRow)
+            localCard.addView(metaCol)
+            localMoviesRow.addView(localCard)
         }
 
         viewModeBtn.text = if (immersiveFullscreen) "VIEW: FULL 3D" else "VIEW: CINEMA HALL"
@@ -581,10 +761,26 @@ class KidHubOverlay(
             18f,
             2f,
         )
+        styleToggle(reclineBtn, "RECLINE", reclineOn)
         stereoBtn.text = "3D: ${stereoMode.label}"
         styleToggle(sgsrBtn, "SUPER-RES", sgsrOn)
         styleToggle(interpBtn, "SMOOTH FPS", interpOn)
         surroundBtn.text = "SURROUND: $surroundLabel"
+    }
+
+    private fun makeRoundedPoster(widthPx: Int, heightPx: Int, radiusDp: Float): ImageView {
+        val radiusPx = radiusDp * density
+        return ImageView(context).apply {
+            layoutParams = LinearLayout.LayoutParams(widthPx, heightPx)
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            background = roundCard(Color.parseColor("#0F172A"), "#64748B", radiusDp, 1f)
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, radiusPx)
+                }
+            }
+            clipToOutline = true
+        }
     }
 
     fun showHint(message: String, onRetry: (() -> Unit)? = null) {

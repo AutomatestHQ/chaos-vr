@@ -30,6 +30,7 @@ val jacocoExcludes = listOf(
     "org/automatest/chaosvr/media/SurroundAudioDecoder*.class",
     "org/automatest/chaosvr/media/CinemaMoviePlayer*.class",
     "org/automatest/chaosvr/ui/CompanionPairDialog*.class",
+    "org/automatest/chaosvr/ui/MediaThumbnailLoader*.class",
 )
 
 subprojects {

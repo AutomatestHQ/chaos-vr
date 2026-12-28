@@ -24,12 +24,12 @@ data class CoasterPose(
 )
 
 /**
- * Pure JVM Experience #11: built-in closed-loop 3D procedural sky-island VR rollercoaster.
+ * Pure JVM Experience #10: built-in closed-loop 3D procedural sky-island VR rollercoaster.
  * Features a lift hill, thrilling plunge, banked sweeping turns, glowing emerald portal arches,
  * canyon towers, clouds, and wind spark particles.
  */
 object ProceduralCoasterScene {
-    const val SLUG = "11-emerald-sky-coaster"
+    const val SLUG = "10-emerald-sky-coaster"
 
     fun samplePosition(u: Float): Triple<Float, Float, Float> {
         val t = ((u % 1f) + 1f) % 1f

@@ -12,15 +12,18 @@ import android.view.Surface
 import org.automatest.chaosvr.optics.GameRotationImuPolicy
 import kotlin.math.PI
 import kotlin.math.abs
-import kotlin.math.asin
-import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 /**
  * Magnetometer-free 200 Hz head tracker backed by TYPE_GAME_ROTATION_VECTOR,
  * plus Walk-in-Place locomotion via TYPE_STEP_DETECTOR & TYPE_LINEAR_ACCELERATION,
  * crouch/bob height modulation, coaster ride frame composition, and Magic Window touch orbit.
+ *
+ * Uses pure column-based Android Z-up to OpenGL Y-up basis math (VrImuMath):
+ * zero Euler gimbal lock, zero roll clamp, yaw-only gravity-locked recenter by default,
+ * and optional clamped Cinema recline mode.
  */
 class ImuSensorDriver(context: Context) : SensorEventListener {
     private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
@@ -31,13 +34,16 @@ class ImuSensorDriver(context: Context) : SensorEventListener {
     private val lock = Any()
     private val rawMatrix = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
     private val remappedMatrix = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
+    private val rawGlBasis = FloatArray(9).apply { VrImuMath.setIdentityBasis(this) }
+    private val activeGlBasis = FloatArray(9).apply { VrImuMath.setIdentityBasis(this) }
+    private val cartBasis = FloatArray(9).apply { VrImuMath.setIdentityBasis(this) }
+    private val worldBasis = FloatArray(9).apply { VrImuMath.setIdentityBasis(this) }
+
     private var hasSensorSample = false
     private var needsRecenter = true
-    private var sensorYawOffsetDeg = 0f
-    private var sensorPitchOffsetDeg = 0f
-    private var currentSensorYawDeg = 0f
-    private var currentSensorPitchDeg = 0f
-    private var currentSensorRollDeg = 0f
+    private var recenterYawRad = 0f
+    private var reclineMode = false
+    private var reclinePitchOffsetRad = 0f
     private var displayRotation = Surface.ROTATION_90
 
     private var touchYawDeg = 0f
@@ -54,6 +60,20 @@ class ImuSensorDriver(context: Context) : SensorEventListener {
     private var lastStepPulseNs = 0L
 
     fun hasSensor(): Boolean = gameRotationSensor != null
+
+    fun setReclineMode(enabled: Boolean) {
+        synchronized(lock) {
+            reclineMode = enabled
+            if (!enabled) {
+                reclinePitchOffsetRad = 0f
+            } else if (hasSensorSample) {
+                reclinePitchOffsetRad = VrImuMath.computePitchRadFromGlBasis(rawGlBasis)
+                    .coerceIn(-VrImuMath.MAX_RECLINE_PITCH_RAD, VrImuMath.MAX_RECLINE_PITCH_RAD)
+            }
+        }
+    }
+
+    fun isReclineMode(): Boolean = synchronized(lock) { reclineMode }
 
     fun setCoasterRideMode(enabled: Boolean) {
         synchronized(lock) {
@@ -82,17 +102,24 @@ class ImuSensorDriver(context: Context) : SensorEventListener {
         }
     }
 
+    private fun activeHorizontalForwardLocked(): Pair<Float, Float> {
+        if (hasSensorSample && useSensorInWindow) {
+            computeActiveSensorBasisLocked(activeGlBasis)
+            val fx = -activeGlBasis[6]
+            val fz = -activeGlBasis[8]
+            val len = sqrt(fx * fx + fz * fz)
+            if (len > 0.05f) return (fx / len) to (fz / len)
+        }
+        val rad = (wrapDeg(touchYawDeg) * PI / 180.0).toFloat()
+        return sin(rad) to -cos(rad)
+    }
+
     fun walkForwardPulse(meters: Float = 0.55f) {
         synchronized(lock) {
             if (coasterRideMode) return
-            val yawDeg = if (hasSensorSample && useSensorInWindow) {
-                wrapDeg(currentSensorYawDeg - sensorYawOffsetDeg + touchYawDeg)
-            } else {
-                wrapDeg(touchYawDeg)
-            }
-            val rad = (yawDeg * PI / 180.0).toFloat()
-            playerOffsetX = (playerOffsetX + sin(rad) * meters).coerceIn(-6.8f, 6.8f)
-            playerOffsetZ = (playerOffsetZ - cos(rad) * meters).coerceIn(-12.5f, 4.5f)
+            val (fx, fz) = activeHorizontalForwardLocked()
+            playerOffsetX = (playerOffsetX + fx * meters).coerceIn(-6.8f, 6.8f)
+            playerOffsetZ = (playerOffsetZ + fz * meters).coerceIn(-12.5f, 4.5f)
         }
     }
 
@@ -104,26 +131,27 @@ class ImuSensorDriver(context: Context) : SensorEventListener {
             walkVelocityMps = 0f
             return
         }
-        val yawDeg = if (hasSensorSample && useSensorInWindow) {
-            wrapDeg(currentSensorYawDeg - sensorYawOffsetDeg + touchYawDeg)
-        } else {
-            wrapDeg(touchYawDeg)
-        }
-        val rad = (yawDeg * PI / 180.0).toFloat()
+        val (fx, fz) = activeHorizontalForwardLocked()
         val step = walkVelocityMps * dt
-        playerOffsetX = (playerOffsetX + sin(rad) * step).coerceIn(-6.8f, 6.8f)
-        playerOffsetZ = (playerOffsetZ - cos(rad) * step).coerceIn(-12.5f, 4.5f)
+        playerOffsetX = (playerOffsetX + fx * step).coerceIn(-6.8f, 6.8f)
+        playerOffsetZ = (playerOffsetZ + fz * step).coerceIn(-12.5f, 4.5f)
         walkVelocityMps *= (1f - (dt * 3.8f)).coerceIn(0f, 1f)
     }
 
     fun setDisplayRotation(display: Display?) {
-        displayRotation = display?.rotation ?: Surface.ROTATION_90
+        setDisplayRotationValue(display?.rotation ?: Surface.ROTATION_90)
+    }
+
+    fun setDisplayRotationValue(rotation: Int) {
+        synchronized(lock) {
+            displayRotation = rotation
+        }
     }
 
     fun setVrModeActive(active: Boolean) {
         synchronized(lock) {
             if (active && !useSensorInWindow) {
-                needsRecenter = true
+                captureRecenterOffsetsLocked()
             }
             useSensorInWindow = active
         }
@@ -146,15 +174,30 @@ class ImuSensorDriver(context: Context) : SensorEventListener {
         sensorManager?.unregisterListener(this)
     }
 
+    private fun captureRecenterOffsetsLocked() {
+        if (hasSensorSample) {
+            recenterYawRad = VrImuMath.computeYawRadFromGlBasis(rawGlBasis)
+            reclinePitchOffsetRad = if (reclineMode) {
+                VrImuMath.computePitchRadFromGlBasis(rawGlBasis)
+                    .coerceIn(-VrImuMath.MAX_RECLINE_PITCH_RAD, VrImuMath.MAX_RECLINE_PITCH_RAD)
+            } else {
+                0f
+            }
+            needsRecenter = false
+        } else {
+            needsRecenter = true
+        }
+    }
+
     fun recenter() {
         synchronized(lock) {
-            needsRecenter = true
             touchYawDeg = 0f
             touchPitchDeg = -4f
             playerOffsetX = 0f
             playerOffsetY = 0f
             playerOffsetZ = 0f
             walkVelocityMps = 0f
+            captureRecenterOffsetsLocked()
         }
     }
 
@@ -165,47 +208,49 @@ class ImuSensorDriver(context: Context) : SensorEventListener {
         }
     }
 
-    fun currentPitchDeg(): Float = synchronized(lock) {
+    private fun computeActiveSensorBasisLocked(outBasis9: FloatArray) {
+        VrImuMath.applyRecenterAndRecline(
+            rawGlBasis9 = rawGlBasis,
+            recenterYawRad = recenterYawRad,
+            touchYawRad = (touchYawDeg * PI / 180.0).toFloat(),
+            reclineMode = reclineMode,
+            reclinePitchOffsetRad = reclinePitchOffsetRad,
+            outBasis9 = outBasis9,
+        )
+    }
+
+    private fun computeActiveBasisLocked(outBasis9: FloatArray, swayYawRad: Float = 0f, swayPitchRad: Float = 0f) {
         if (hasSensorSample && useSensorInWindow) {
-            (currentSensorPitchDeg - sensorPitchOffsetDeg + touchPitchDeg).coerceIn(-82f, 82f)
+            computeActiveSensorBasisLocked(outBasis9)
         } else {
-            touchPitchDeg
+            val yawRad = (wrapDeg(touchYawDeg) * PI / 180.0).toFloat() + swayYawRad
+            val pitchRad = (touchPitchDeg * PI / 180.0).toFloat().coerceIn(
+                (-68.0 * PI / 180.0).toFloat(),
+                (62.0 * PI / 180.0).toFloat(),
+            ) + swayPitchRad
+            VrImuMath.basisFromYawPitch(yawRad, pitchRad, outBasis9)
         }
+    }
+
+    fun currentPitchDeg(): Float = synchronized(lock) {
+        computeActiveBasisLocked(activeGlBasis)
+        (VrImuMath.computePitchRadFromGlBasis(activeGlBasis) * 180.0 / PI).toFloat()
     }
 
     /**
      * Writes the current head orientation quaternion [x, y, z, w] for real-time HRTF surround mixing.
+     * Derived directly from the corrected 3D basis (zero gimbal lock, zero roll clamp).
      */
     fun getHeadQuaternion(out: FloatArray) {
-        val yawDeg: Float
-        val pitchDeg: Float
-        val rollDeg: Float
         synchronized(lock) {
-            if (hasSensorSample && useSensorInWindow) {
-                yawDeg = wrapDeg(currentSensorYawDeg - sensorYawOffsetDeg + touchYawDeg)
-                pitchDeg = (currentSensorPitchDeg - sensorPitchOffsetDeg + touchPitchDeg).coerceIn(-80f, 80f)
-                rollDeg = currentSensorRollDeg.coerceIn(-35f, 35f)
-            } else {
-                yawDeg = wrapDeg(touchYawDeg)
-                pitchDeg = touchPitchDeg.coerceIn(-68f, 62f)
-                rollDeg = 0f
-            }
+            computeActiveBasisLocked(activeGlBasis)
+            VrImuMath.basisToQuaternion(activeGlBasis, out)
         }
-        val hy = (yawDeg * PI / 360.0)
-        val hp = (pitchDeg * PI / 360.0)
-        val hr = (rollDeg * PI / 360.0)
-        val cy = cos(hy); val sy = sin(hy)
-        val cp = cos(hp); val sp = sin(hp)
-        val cr = cos(hr); val sr = sin(hr)
-        out[0] = (sr * cp * cy - cr * sp * sy).toFloat()
-        out[1] = (cr * sp * cy + sr * cp * sy).toFloat()
-        out[2] = (cr * cp * sy - sr * sp * cy).toFloat()
-        out[3] = (cr * cp * cy + sr * sp * sy).toFloat()
     }
 
     /**
-     * Writes camera-forward unit vector and populates [outView] with a column-major look matrix
-     * for an eye shifted horizontally by [eyeOffsetMeters] relative to the head origin.
+     * Writes camera-forward unit vector and populates [outView] with a column-major view matrix
+     * V = R^T * T(-eyePos) for an eye shifted horizontally along head-right by [eyeOffsetMeters].
      */
     fun computeViewMatrix(
         outView: FloatArray,
@@ -217,71 +262,37 @@ class ImuSensorDriver(context: Context) : SensorEventListener {
         eyeOffsetMeters: Float,
         idleTimeS: Float,
     ) {
-        val yawDeg: Float
-        val pitchDeg: Float
-        val rollDeg: Float
         val ox: Float
         val oy: Float
         val oz: Float
+        val rx: Float; val ry: Float; val rz: Float
         synchronized(lock) {
             advanceLocomotion()
             ox = playerOffsetX
             oy = playerOffsetY
             oz = playerOffsetZ
-            if (hasSensorSample && useSensorInWindow) {
-                yawDeg = wrapDeg(currentSensorYawDeg - sensorYawOffsetDeg + touchYawDeg)
-                pitchDeg = (currentSensorPitchDeg - sensorPitchOffsetDeg + touchPitchDeg).coerceIn(-80f, 80f)
-                rollDeg = currentSensorRollDeg.coerceIn(-35f, 35f)
-            } else {
-                val swayYaw = sin(idleTimeS * 0.28f) * 5.2f
-                val swayPitch = sin(idleTimeS * 0.19f) * 1.4f
-                yawDeg = wrapDeg(touchYawDeg + swayYaw)
-                pitchDeg = (touchPitchDeg + swayPitch).coerceIn(-68f, 62f)
-                rollDeg = 0f
-            }
+            val swayYaw = if (hasSensorSample && useSensorInWindow) 0f else (sin(idleTimeS * 0.28f) * 5.2f * PI / 180.0).toFloat()
+            val swayPitch = if (hasSensorSample && useSensorInWindow) 0f else (sin(idleTimeS * 0.19f) * 1.4f * PI / 180.0).toFloat()
+            computeActiveBasisLocked(activeGlBasis, swayYaw, swayPitch)
+
+            rx = activeGlBasis[0]; ry = activeGlBasis[1]; rz = activeGlBasis[2]
+            outForward[0] = -activeGlBasis[6]
+            outForward[1] = -activeGlBasis[7]
+            outForward[2] = -activeGlBasis[8]
+
+            val cx = baseX + ox + rx * eyeOffsetMeters
+            val cyPos = baseY + oy + ry * eyeOffsetMeters
+            val cz = baseZ + oz + rz * eyeOffsetMeters
+            outCamPos[0] = cx
+            outCamPos[1] = cyPos
+            outCamPos[2] = cz
+
+            VrImuMath.buildViewMatrix(activeGlBasis, cx, cyPos, cz, outView)
         }
-
-        val yawRad = (yawDeg * PI / 180.0).toFloat()
-        val pitchRad = (pitchDeg * PI / 180.0).toFloat()
-        val cp = cos(pitchRad)
-        val sp = sin(pitchRad)
-        val sy = sin(yawRad)
-        val cy = cos(yawRad)
-
-        val fx = sy * cp
-        val fy = sp
-        val fz = -cy * cp
-        outForward[0] = fx
-        outForward[1] = fy
-        outForward[2] = fz
-
-        // Right vector orthogonal to forward and world up
-        val rx = cy
-        val rz = sy
-
-        val cx = baseX + ox + rx * eyeOffsetMeters
-        val cyPos = baseY + oy
-        val cz = baseZ + oz + rz * eyeOffsetMeters
-        outCamPos[0] = cx
-        outCamPos[1] = cyPos
-        outCamPos[2] = cz
-
-        val rollRad = (rollDeg * PI / 180.0).toFloat()
-        val upX = -sin(rollRad) * rx
-        val upY = cos(rollRad)
-        val upZ = -sin(rollRad) * rz
-
-        Matrix.setLookAtM(
-            outView,
-            0,
-            cx, cyPos, cz,
-            cx + fx * 10f, cyPos + fy * 10f, cz + fz * 10f,
-            upX, upY, upZ,
-        )
     }
 
     /**
-     * Composes the viewer's head orientation onto the moving rollercoaster cart coordinate frame.
+     * Composes the viewer's full 3D head orientation basis onto the moving rollercoaster cart frame.
      */
     fun computeCoasterViewMatrix(
         outView: FloatArray,
@@ -290,46 +301,26 @@ class ImuSensorDriver(context: Context) : SensorEventListener {
         pose: CoasterPose,
         eyeOffsetMeters: Float,
     ) {
-        val yawRad: Float
-        val pitchRad: Float
         synchronized(lock) {
-            val yDeg = if (hasSensorSample && useSensorInWindow) {
-                wrapDeg(currentSensorYawDeg - sensorYawOffsetDeg + touchYawDeg)
-            } else {
-                wrapDeg(touchYawDeg)
-            }
-            val pDeg = if (hasSensorSample && useSensorInWindow) {
-                (currentSensorPitchDeg - sensorPitchOffsetDeg + touchPitchDeg).coerceIn(-75f, 75f)
-            } else {
-                touchPitchDeg.coerceIn(-68f, 62f)
-            }
-            yawRad = (yDeg * PI / 180.0).toFloat()
-            pitchRad = (pDeg * PI / 180.0).toFloat()
+            computeActiveBasisLocked(activeGlBasis)
+            cartBasis[0] = pose.rx; cartBasis[1] = pose.ry; cartBasis[2] = pose.rz
+            cartBasis[3] = pose.ux; cartBasis[4] = pose.uy; cartBasis[5] = pose.uz
+            cartBasis[6] = -pose.fx; cartBasis[7] = -pose.fy; cartBasis[8] = -pose.fz
+            VrImuMath.composeCoasterBasis(cartBasis, activeGlBasis, worldBasis)
+
+            outForward[0] = -worldBasis[6]
+            outForward[1] = -worldBasis[7]
+            outForward[2] = -worldBasis[8]
+
+            val cx = pose.px + pose.ux * 1.15f + worldBasis[0] * eyeOffsetMeters
+            val cyPos = pose.py + pose.uy * 1.15f + worldBasis[1] * eyeOffsetMeters
+            val cz = pose.pz + pose.uz * 1.15f + worldBasis[2] * eyeOffsetMeters
+            outCamPos[0] = cx
+            outCamPos[1] = cyPos
+            outCamPos[2] = cz
+
+            VrImuMath.buildViewMatrix(worldBasis, cx, cyPos, cz, outView)
         }
-        val sy = sin(yawRad); val cy = cos(yawRad)
-        val sp = sin(pitchRad); val cp = cos(pitchRad)
-        // Local forward in cart frame (z-forward = pose.f, x-right = pose.r, y-up = pose.u)
-        val fx = pose.fx * (cy * cp) + pose.rx * (sy * cp) + pose.ux * sp
-        val fy = pose.fy * (cy * cp) + pose.ry * (sy * cp) + pose.uy * sp
-        val fz = pose.fz * (cy * cp) + pose.rz * (sy * cp) + pose.uz * sp
-        outForward[0] = fx
-        outForward[1] = fy
-        outForward[2] = fz
-
-        val cx = pose.px + pose.ux * 1.15f + pose.rx * eyeOffsetMeters
-        val cyPos = pose.py + pose.uy * 1.15f + pose.ry * eyeOffsetMeters
-        val cz = pose.pz + pose.uz * 1.15f + pose.rz * eyeOffsetMeters
-        outCamPos[0] = cx
-        outCamPos[1] = cyPos
-        outCamPos[2] = cz
-
-        Matrix.setLookAtM(
-            outView,
-            0,
-            cx, cyPos, cz,
-            cx + fx * 12f, cyPos + fy * 12f, cz + fz * 12f,
-            pose.ux, pose.uy, pose.uz,
-        )
     }
 
     override fun onSensorChanged(event: SensorEvent?) {
@@ -361,31 +352,15 @@ class ImuSensorDriver(context: Context) : SensorEventListener {
             else -> return
         }
         SensorManager.getRotationMatrixFromVector(rawMatrix, event.values)
-        val (axisX, axisY) = when (displayRotation) {
-            Surface.ROTATION_90 -> SensorManager.AXIS_Y to SensorManager.AXIS_MINUS_X
-            Surface.ROTATION_270 -> SensorManager.AXIS_MINUS_Y to SensorManager.AXIS_X
-            Surface.ROTATION_180 -> SensorManager.AXIS_MINUS_X to SensorManager.AXIS_MINUS_Y
-            else -> SensorManager.AXIS_X to SensorManager.AXIS_Y
-        }
+        val rot = synchronized(lock) { displayRotation }
+        val (axisX, axisY) = VrImuMath.remapAxesForDisplay(rot)
         SensorManager.remapCoordinateSystem(rawMatrix, axisX, axisY, remappedMatrix)
 
-        // Extract forward direction (-Z in camera space) from remapped matrix
-        val fx = -remappedMatrix[8]
-        val fy = -remappedMatrix[9]
-        val fz = -remappedMatrix[10]
-        val yaw = (atan2(fx.toDouble(), (-fz).toDouble()) * 180.0 / PI).toFloat()
-        val pitch = (asin(fy.coerceIn(-1f, 1f).toDouble()) * 180.0 / PI).toFloat()
-        val roll = (atan2(remappedMatrix[4].toDouble(), remappedMatrix[5].toDouble()) * 180.0 / PI).toFloat()
-
         synchronized(lock) {
-            currentSensorYawDeg = yaw
-            currentSensorPitchDeg = pitch
-            currentSensorRollDeg = roll
+            VrImuMath.extractGlBasisFromRemapped(remappedMatrix, rawGlBasis)
             hasSensorSample = true
             if (needsRecenter) {
-                sensorYawOffsetDeg = yaw
-                sensorPitchOffsetDeg = pitch
-                needsRecenter = false
+                captureRecenterOffsetsLocked()
             }
         }
     }

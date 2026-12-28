@@ -11,19 +11,48 @@ import java.io.File
 
 class ExperienceCatalogTest {
     @Test
-    fun catalogContainsTenCuratedRidesPlusBuiltInCoaster() {
-        assertEquals(11, ExperienceCatalog.ALL_EXPERIENCES.size)
+    fun catalogContainsNineYoutubeRidesPlusBuiltInCoasterAndDynamicExtras() {
+        assertEquals(10, ExperienceCatalog.ALL_EXPERIENCES.size)
         val ids = ExperienceCatalog.ALL_EXPERIENCES.map { it.id }.toSet()
-        assertEquals(11, ids.size)
+        assertEquals(10, ids.size)
         assertEquals("01-hyper-rollercoaster", ExperienceCatalog.ALL_EXPERIENCES[0].id)
         assertEquals(CinemaStereoMode.VR360_SBS, ExperienceCatalog.ALL_EXPERIENCES[0].defaultStereoMode)
         assertFalse(ExperienceCatalog.ALL_EXPERIENCES[0].isBuiltInProcedural)
+        assertEquals("09-giant-whale-encounter", ExperienceCatalog.ALL_EXPERIENCES[8].id)
 
         val builtIn = ExperienceCatalog.byId(ExperienceCatalog.PROCEDURAL_COASTER_ID)
+        assertEquals("10-emerald-sky-coaster", builtIn.id)
         assertTrue(builtIn.isBuiltInProcedural)
-        assertEquals(11, builtIn.index)
+        assertEquals(10, builtIn.index)
         // Unknown ID falls back safely to built-in coaster
         assertEquals(builtIn.id, ExperienceCatalog.byId("does-not-exist").id)
+
+        val curatedRemote = CompanionMediaItem(
+            id = "01-hyper-rollercoaster",
+            filename = "01-hyper-rollercoaster.360-sbs.mp4",
+            title = "Hyper VR Roller Coaster",
+            kind = "experiences",
+            extension = "mp4",
+            sizeBytes = 1024L,
+            stereoMode = CinemaStereoMode.VR360_SBS,
+            enhanced = true,
+            audioChannels = 2,
+            streamPath = "/api/v1/media/experiences/01-hyper-rollercoaster.360-sbs.mp4",
+            downloadPath = "/api/v1/media/experiences/01-hyper-rollercoaster.360-sbs.mp4",
+            sha256 = "",
+            thumbPath = "/api/v1/thumb/experiences/01-hyper-rollercoaster.360-sbs.mp4",
+        )
+        val customRemote = curatedRemote.copy(
+            id = "custom-mars-rover",
+            filename = "custom-mars-rover.360.mp4",
+            title = "Mars Rover Tour",
+            stereoMode = CinemaStereoMode.VR360_MONO,
+            streamPath = "/api/v1/media/experiences/custom-mars-rover.360.mp4",
+            downloadPath = "/api/v1/media/experiences/custom-mars-rover.360.mp4",
+            thumbPath = "/api/v1/thumb/experiences/custom-mars-rover.360.mp4",
+        )
+        val extras = ExperienceCatalog.extraCompanionExperiences(listOf(curatedRemote, customRemote))
+        assertEquals(listOf("custom-mars-rover"), extras.map { it.id })
     }
 
     @Test

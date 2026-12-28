@@ -625,4 +625,144 @@ class CompanionLanClientTest {
         assertTrue(client.requestEnhance("movies", "space trip.mp4"))
         assertEquals("[SocketTimeoutException]", CompanionLanClient.redactedErrorTag(SocketTimeoutException("secret-ip:8765")))
     }
+
+    @Test
+    fun displayEndpointLabelPrefersTunnelWhenConfiguredOrOverInternetAndRoundTripsTunnelUri() {
+        val withTunnel = dualConfig()
+        assertEquals("demo-vr.trycloudflare.com", withTunnel.displayEndpointLabel(null))
+        assertEquals("demo-vr.trycloudflare.com", withTunnel.displayEndpointLabel("Internet"))
+        assertEquals("192.168.100.25:8765", withTunnel.displayEndpointLabel("LAN"))
+
+        val lanOnly = CompanionPairingConfig("192.168.100.25", 8765, pin, token)
+        assertEquals("192.168.100.25:8765", lanOnly.displayEndpointLabel(null))
+        assertEquals("192.168.100.25:8765", lanOnly.displayEndpointLabel("Internet"))
+
+        val reparsed = CompanionPairingConfig.parsePairingUri(withTunnel.toPairingUri())
+        assertEquals(withTunnel, reparsed)
+        assertEquals("https://demo-vr.trycloudflare.com", reparsed?.normalizedTunnelUrl())
+
+        // Shared session catalog state updates both Cinema and Experience consumers consistently.
+        val session = org.automatest.chaosvr.ChaosVrSessionController()
+        val parsedCat = CompanionLanClient.parseCatalogJson(
+            """
+            {
+              "movies": [{"id":"m1","filename":"movie.hsbs.mp4","title":"Space Movie","kind":"movies","stereo_mode":"HALF_SBS","thumb_path":"/api/v1/thumb/movies/movie.hsbs.mp4"}],
+              "experiences": [{"id":"01-hyper-rollercoaster","filename":"01-hyper-rollercoaster.360-sbs.mp4","title":"Hyper Coaster","kind":"experiences","stereo_mode":"VR360_SBS","thumb_path":"/api/v1/thumb/experiences/01-hyper-rollercoaster.360-sbs.mp4"}]
+            }
+            """.trimIndent(),
+        )
+        session.setCompanionState(withTunnel, parsedCat)
+        assertEquals(withTunnel, session.companionConfig)
+        assertEquals("/api/v1/thumb/movies/movie.hsbs.mp4", session.companionCatalog.movies.first().thumbPath)
+        assertEquals("/api/v1/thumb/experiences/01-hyper-rollercoaster.360-sbs.mp4", session.companionCatalog.experiences.first().thumbPath)
+        session.selectCustomExperience("custom-ride", CinemaStereoMode.VR360_MONO)
+        assertEquals(ExperienceCatalog.PLAYER_360_WORLD_SLUG, session.activeWorld)
+        assertEquals(ChaosPillar.EXPERIENCE, session.activePillar)
+        assertFalse(session.cinemaReclineMode)
+        assertTrue(session.toggleCinemaReclineMode())
+        session.setCinemaReclineMode(false)
+        assertFalse(session.cinemaReclineMode)
+    }
+
+    @Test
+    fun fetchesAuthenticatedThumbnailWithCapValidatesPathsAndComputesSingleEyeCrops() {
+        assertTrue(CompanionLanClient.isValidRemoteThumbPath("/api/v1/thumb/movies/demo.mp4"))
+        assertTrue(CompanionLanClient.isValidRemoteThumbPath("/api/v1/thumb/experiences/01-coaster.360-sbs.mp4"))
+        assertFalse(CompanionLanClient.isValidRemoteThumbPath("/api/v1/media/movies/demo.mp4"))
+        assertFalse(CompanionLanClient.isValidRemoteThumbPath("/api/v1/thumb/movies/..%2Fsecret.mp4"))
+        assertFalse(CompanionLanClient.isValidRemoteThumbPath("/api/v1/thumb/movies/foo%2Fbar.mp4"))
+        assertFalse(CompanionLanClient.isValidRemoteThumbPath("/api/v1/thumb/movies/foo%252Fbar.mp4"))
+        assertFalse(CompanionLanClient.isValidRemoteThumbPath("/api/v1/thumb/movies/demo.mp4#frag"))
+        assertFalse(CompanionLanClient.isValidRemoteThumbPath("/api/v1/thumb/movies/demo.mp4?token=abc"))
+        assertFalse(CompanionLanClient.isValidRemoteThumbPath("/api/v1/thumb/movies/.hidden.mp4"))
+        assertFalse(CompanionLanClient.isValidRemoteThumbPath("/api/v1/thumb/other/demo.mp4"))
+        assertFalse(CompanionLanClient.isValidRemoteThumbPath("/api/v1/thumb/movies/bad\\name.mp4"))
+
+        assertArrayEquals(intArrayOf(0, 0, 960, 1080), CompanionLanClient.singleEyeCropBounds(1920, 1080, CinemaStereoMode.VR360_SBS))
+        assertArrayEquals(intArrayOf(0, 0, 960, 1080), CompanionLanClient.singleEyeCropBounds(1920, 1080, CinemaStereoMode.HALF_SBS))
+        assertArrayEquals(intArrayOf(0, 0, 1920, 540), CompanionLanClient.singleEyeCropBounds(1920, 1080, CinemaStereoMode.VR360_OU))
+        assertArrayEquals(intArrayOf(0, 0, 1920, 540), CompanionLanClient.singleEyeCropBounds(1920, 1080, CinemaStereoMode.FULL_OU))
+        assertArrayEquals(intArrayOf(0, 0, 1920, 1080), CompanionLanClient.singleEyeCropBounds(1920, 1080, CinemaStereoMode.VR360_MONO))
+        assertEquals(24, CompanionLanClient.thumbCacheKey("movies/a.mp4").length)
+
+        val jpegBytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 1, 2, 3)
+        val cfg = CompanionPairingConfig("192.168.100.25", 8765, pin, token)
+        val okClient = CompanionLanClient(cfg).apply {
+            connectionFactory = { url -> FakeHttpsURLConnection(url, statusCode = 200, bodyBytes = jpegBytes) }
+        }
+        assertArrayEquals(jpegBytes, okClient.fetchThumbnailBytes("/api/v1/thumb/movies/demo.mp4"))
+
+        // Reject oversized thumbnail stream (declared > cap)
+        val hugeClient = CompanionLanClient(cfg).apply {
+            connectionFactory = { url ->
+                FakeHttpsURLConnection(
+                    url,
+                    statusCode = 200,
+                    bodyBytes = ByteArray(1024),
+                    declaredContentLength = (CompanionLanClient.MAX_THUMB_BYTES + 10).toLong(),
+                )
+            }
+        }
+        var caughtCap = false
+        try {
+            hugeClient.fetchThumbnailBytes("/api/v1/thumb/movies/demo.mp4")
+        } catch (_: IOException) {
+            caughtCap = true
+        }
+        assertTrue(caughtCap)
+
+        // Reject chunked oversized thumbnail stream (unknown declared Content-Length = -1)
+        val chunkedHugeClient = CompanionLanClient(cfg).apply {
+            connectionFactory = { url ->
+                FakeHttpsURLConnection(
+                    url,
+                    statusCode = 200,
+                    bodyBytes = ByteArray(CompanionLanClient.MAX_THUMB_BYTES + 64),
+                    declaredContentLength = -1L,
+                )
+            }
+        }
+        var caughtChunkedCap = false
+        try {
+            chunkedHugeClient.fetchThumbnailBytes("/api/v1/thumb/movies/demo.mp4")
+        } catch (_: IOException) {
+            caughtChunkedCap = true
+        }
+        assertTrue(caughtChunkedCap)
+
+        // Reject forged tunnel HMAC proof on /api/v1/thumb/
+        val badProofTunnelClient = CompanionLanClient(dualConfig()).apply {
+            connectionFactory = { url ->
+                if (url.host == "192.168.100.25") {
+                    FakeHttpsURLConnection(url, connectError = SocketTimeoutException("lan down"))
+                } else {
+                    FakeHttpsURLConnection(
+                        url,
+                        statusCode = 200,
+                        bodyBytes = jpegBytes,
+                        responseHeaders = mapOf(
+                            "X-ChaosVR-SPKI" to pin,
+                            "X-ChaosVR-Server-Proof" to "0".repeat(64),
+                        ),
+                    )
+                }
+            }
+        }
+        var caughtProof = false
+        try {
+            badProofTunnelClient.fetchThumbnailBytes("/api/v1/thumb/movies/demo.mp4")
+        } catch (_: SecurityException) {
+            caughtProof = true
+        }
+        assertTrue(caughtProof)
+
+        // Reject path traversal before opening network connection
+        var caughtTrav = false
+        try {
+            okClient.fetchThumbnailBytes("/api/v1/thumb/movies/..%2Fetc%2Fpasswd")
+        } catch (_: IllegalArgumentException) {
+            caughtTrav = true
+        }
+        assertTrue(caughtTrav)
+    }
 }

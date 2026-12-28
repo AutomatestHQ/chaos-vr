@@ -90,6 +90,8 @@ class ChaosVrSessionController {
         private set
     var cinemaSurroundPreset: Int = 1 // 0=DRY, 1=WARM, 2=HALL
         private set
+    var cinemaReclineMode: Boolean = false
+        private set
     var cinemaImmersiveFullscreen: Boolean = false
         private set
     private val resumeLock = Any()
@@ -277,6 +279,13 @@ class ChaosVrSessionController {
         }
     }
 
+    fun selectCustomExperience(id: String, stereoMode: CinemaStereoMode) {
+        activeExperienceId = id
+        activePillar = ChaosPillar.EXPERIENCE
+        activeWorld = ExperienceCatalog.PLAYER_360_WORLD_SLUG
+        cinemaStereoMode = stereoMode
+    }
+
     fun setCompanionState(config: CompanionPairingConfig?, catalog: CompanionCatalog) {
         companionConfig = config
         companionCatalog = catalog
@@ -448,6 +457,7 @@ class ChaosVrSessionController {
             sgsrEnabled = cinemaSgsrEnabled,
             interpEnabled = cinemaInterpEnabled,
             surroundPreset = cinemaSurroundPreset,
+            reclineMode = cinemaReclineMode,
             preparedLocalFiles = preparedLocalMovies,
             resumePositionsMs = cinemaResumePositionsMs,
         ).normalized()
@@ -459,8 +469,18 @@ class ChaosVrSessionController {
         cinemaSgsrEnabled = norm.sgsrEnabled
         cinemaInterpEnabled = norm.interpEnabled
         cinemaSurroundPreset = norm.surroundPreset
+        cinemaReclineMode = norm.reclineMode
         preparedLocalMovies = norm.preparedLocalFiles
         cinemaResumePositionsMs = norm.resumePositionsMs
+    }
+
+    fun setCinemaReclineMode(enabled: Boolean) {
+        cinemaReclineMode = enabled
+    }
+
+    fun toggleCinemaReclineMode(): Boolean {
+        cinemaReclineMode = !cinemaReclineMode
+        return cinemaReclineMode
     }
 
     fun setCinemaStereoMode(mode: CinemaStereoMode) {
