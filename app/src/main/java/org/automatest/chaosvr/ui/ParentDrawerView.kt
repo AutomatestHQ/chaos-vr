@@ -9,6 +9,7 @@ import android.view.Gravity
 import android.view.View
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import java.util.Locale
 
@@ -42,8 +43,9 @@ class ParentDrawerView(
         val card = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            val cp = (22f * density).toInt()
-            setPadding(cp, cp, cp, cp)
+            val cpH = (18f * density).toInt()
+            val cpV = (14f * density).toInt()
+            setPadding(cpH, cpV, cpH, cpV)
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#162033"))
                 cornerRadius = 24f * density
@@ -87,7 +89,7 @@ class ParentDrawerView(
             text = "Thermal: NOMINAL • Dad Co-Pilot: Offline Ready"
             textSize = 12f
             setTextColor(Color.parseColor("#CBD5E1"))
-            setPadding(0, (4f * density).toInt(), 0, (12f * density).toInt())
+            setPadding(0, (2f * density).toInt(), 0, (6f * density).toInt())
         }
 
         // IPD Row
@@ -132,7 +134,7 @@ class ParentDrawerView(
         val capRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, (10f * density).toInt(), 0, (12f * density).toInt())
+            setPadding(0, (4f * density).toInt(), 0, (6f * density).toInt())
         }
         capRow.addView(TextView(context).apply {
             text = "Session Cap"
@@ -154,7 +156,7 @@ class ParentDrawerView(
         val gazeRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, (12f * density).toInt())
+            setPadding(0, 0, 0, (6f * density).toInt())
         }
         gazeRow.addView(TextView(context).apply {
             text = "Look-Down Recenter"
@@ -201,8 +203,12 @@ class ParentDrawerView(
         card.addView(gazeRow)
         card.addView(actionsRow)
 
+        val scroll = ScrollView(context).apply {
+            isVerticalScrollBarEnabled = false
+            addView(card, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL))
+        }
         addView(
-            card,
+            scroll,
             LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER),
         )
     }
@@ -245,7 +251,7 @@ class ParentDrawerView(
     ): LinearLayout = LinearLayout(context).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
-        setPadding(0, (6f * density).toInt(), 0, (6f * density).toInt())
+        setPadding(0, (4f * density).toInt(), 0, (4f * density).toInt())
         addView(TextView(context).apply {
             text = label
             textSize = 14f

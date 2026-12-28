@@ -11,28 +11,37 @@ import java.io.File
 
 class OverlayZeroTrapPolicyTest {
     @Test
-    fun cinemaScrollHeightStaysBelowTopChromeAt360dpLandscape() {
-        // 360dp viewport at 3x density = 1080px; both banners visible: topChrome=144dp (432px), fixed bottom=182dp (546px)
+    fun cinemaAndExperienceScrollHeightsStayBelowTopChromeAt360dpLandscape() {
+        // 360dp viewport at 3x density = 1080px; compact topBar(45dp) + both banners(42+42=84dp) = 129dp
         val viewportPx = 360 * 3
-        val topChromePx = 144 * 3
-        val fixedBottomPx = 182 * 3
-        val maxScrollPx = OverlayLayoutPolicy.computeCinemaScrollMaxHeightPx(viewportPx, topChromePx, fixedBottomPx)
-        assertEquals(34 * 3, maxScrollPx)
-        assertTrue(topChromePx + maxScrollPx + fixedBottomPx <= viewportPx)
+        val topChromePx = 129 * 3
+        val fixedCinemaBottomPx = 176 * 3
+        val maxCinemaPx = OverlayLayoutPolicy.computeCinemaScrollMaxHeightPx(viewportPx, topChromePx, fixedCinemaBottomPx)
+        // >= 1 full 48dp-thumb movie row (52dp with 2dp+2dp padding) stays visible with both banners open
+        assertEquals(55 * 3, maxCinemaPx)
+        assertTrue(maxCinemaPx >= 52 * 3)
+        assertTrue(topChromePx + maxCinemaPx + fixedCinemaBottomPx <= viewportPx)
 
-        // When banners are hidden (topChrome=60dp), cap enforces 0.28 * viewportHeight = 100dp (302px)
-        val cappedNoBanners = OverlayLayoutPolicy.computeCinemaScrollMaxHeightPx(viewportPx, 60 * 3, fixedBottomPx)
+        // When banners are hidden (topChrome=45dp), cap enforces 0.28 * viewportHeight = 100dp (302px)
+        val cappedNoBanners = OverlayLayoutPolicy.computeCinemaScrollMaxHeightPx(viewportPx, 45 * 3, fixedCinemaBottomPx)
         assertEquals((viewportPx * 0.28f).toInt(), cappedNoBanners)
+
+        // EXPERIENCE panel: expHeader(40) + expPanelPad(2) + ctaRow(48) + bottomColPad(2) = 92dp fixed
+        val expScrollPx = OverlayLayoutPolicy.computePanelScrollMaxHeightPx(viewportPx, topChromePx, 92 * 3)
+        assertEquals(139 * 3, expScrollPx)
+        assertTrue(topChromePx + expScrollPx + 92 * 3 <= viewportPx)
 
         // Extreme / invalid inputs fail closed to 0
         assertEquals(0, OverlayLayoutPolicy.computeCinemaScrollMaxHeightPx(0, 100, 100))
         assertEquals(0, OverlayLayoutPolicy.computeCinemaScrollMaxHeightPx(360, 200, 200))
         assertEquals(0, OverlayLayoutPolicy.computeCinemaScrollMaxHeightPx(360, 60, 60, Float.NaN))
         assertEquals(0, OverlayLayoutPolicy.computeCinemaScrollMaxHeightPx(360, 60, 60, -0.5f))
+        assertEquals(0, OverlayLayoutPolicy.computePanelScrollMaxHeightPx(0, 100, 100))
+        assertEquals(0, OverlayLayoutPolicy.computePanelScrollMaxHeightPx(360, 250, 200))
     }
 
     @Test
-    fun bannerDismissStaysClosedUntilNewDownloadOrEmpty() {
+    fun bannerDismissStaysClosedAndPrunesFinishedKeys() {
         assertFalse(OverlayLayoutPolicy.isBannerDismissed(emptySet(), setOf("movies/a.mp4")))
         assertFalse(OverlayLayoutPolicy.isBannerDismissed(setOf("movies/a.mp4"), emptySet()))
         assertTrue(OverlayLayoutPolicy.isBannerDismissed(setOf("movies/a.mp4"), setOf("movies/a.mp4")))
@@ -42,6 +51,11 @@ class OverlayZeroTrapPolicyTest {
                 setOf("movies/a.mp4", "experiences/01.mp4"),
             ),
         )
+        // Pruning A when only B remains active ensures restarting A re-shows the banner
+        val pruned = OverlayLayoutPolicy.pruneDismissedKeys(setOf("A", "B"), setOf("B"))
+        assertEquals(setOf("B"), pruned)
+        assertFalse(OverlayLayoutPolicy.isBannerDismissed(pruned, setOf("A", "B")))
+        assertEquals(emptySet<String>(), OverlayLayoutPolicy.pruneDismissedKeys(setOf("A"), emptySet()))
     }
 
     @Test
@@ -73,6 +87,8 @@ class OverlayZeroTrapPolicyTest {
         assertTrue(hub.contains("LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f)"))
         assertFalse(hub.contains("112f * density"))
         assertTrue(hub.contains("class MaxHeightScrollView"))
+        assertTrue(hub.contains("expContentScroll"))
+        assertTrue(hub.contains("pruneDismissedKeys"))
 
         // Required unique X close/dismiss buttons
         for (id in listOf(
@@ -86,6 +102,7 @@ class OverlayZeroTrapPolicyTest {
         }
         assertTrue(parent.contains("\"parent_close_x_btn\""))
         assertTrue(parent.contains("48f * density"))
+        assertTrue(parent.contains("ScrollView(context)"))
         assertTrue(pair.contains("\"companion_pair_close_x\""))
 
         // ADR-007: RestSanctuaryOverlay stays non-skippable (zero dismiss/close buttons)
@@ -97,6 +114,8 @@ class OverlayZeroTrapPolicyTest {
         assertTrue(hub.contains("onPlaySavedExperience"))
         assertTrue(hub.contains("onPlaySavedMovie"))
         assertTrue(hub.contains("resolveSaveAction"))
+        assertTrue(main.contains(".part"))
+        assertTrue(main.contains("Offline copy unavailable"))
         val readyIdx = main.indexOf("isExistingFileReady(")
         val reserveIdx = main.indexOf("activeDownloads.putIfAbsent(")
         assertTrue(readyIdx > 0 && reserveIdx > readyIdx)

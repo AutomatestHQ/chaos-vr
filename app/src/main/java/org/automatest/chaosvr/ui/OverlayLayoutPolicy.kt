@@ -25,6 +25,19 @@ object OverlayLayoutPolicy {
         return min(fractionCap, remaining)
     }
 
+    fun computePanelScrollMaxHeightPx(
+        viewportHeightPx: Int,
+        topChromeHeightPx: Int,
+        bottomFixedChromePx: Int,
+    ): Int {
+        if (viewportHeightPx <= 0) return 0
+        return (viewportHeightPx - topChromeHeightPx.coerceAtLeast(0) - bottomFixedChromePx.coerceAtLeast(0))
+            .coerceAtLeast(0)
+    }
+
+    fun pruneDismissedKeys(dismissedKeys: Set<String>, activeKeys: Set<String>): Set<String> =
+        if (activeKeys.isEmpty() || dismissedKeys.isEmpty()) emptySet() else dismissedKeys.intersect(activeKeys)
+
     fun isBannerDismissed(dismissedKeys: Set<String>, activeKeys: Set<String>): Boolean =
         activeKeys.isNotEmpty() && activeKeys.all { it in dismissedKeys }
 }

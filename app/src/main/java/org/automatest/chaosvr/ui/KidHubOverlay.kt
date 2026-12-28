@@ -91,6 +91,7 @@ class KidHubOverlay(
 
     private val lookPanel: LinearLayout
     private val expPanel: LinearLayout
+    private val expContentScroll: MaxHeightScrollView
     private val expListRow: LinearLayout
     private val enjoyPanel: LinearLayout
     private val cinemaContentScroll: MaxHeightScrollView
@@ -162,7 +163,7 @@ class KidHubOverlay(
     init {
         orientation = VERTICAL
         val padH = (12f * density).toInt()
-        val padV = (4f * density).toInt()
+        val padV = (3f * density).toInt()
 
         // Band 1: Top floating obsidian chrome (strictly title + tabs + Parents; banners below)
         val topBar = LinearLayout(context).apply {
@@ -174,12 +175,12 @@ class KidHubOverlay(
         val brandStack = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             val p = (10f * density).toInt()
-            setPadding(p, (3f * density).toInt(), (12f * density).toInt(), (3f * density).toInt())
+            setPadding(p, (2f * density).toInt(), (10f * density).toInt(), (2f * density).toInt())
             background = roundCard(Color.argb(205, 15, 23, 42), "#64748B", 16f, 1.5f)
         }
         val appTitle = TextView(context).apply {
             text = "Chaos VR"
-            textSize = 10.5f
+            textSize = 11f
             typeface = Typeface.DEFAULT_BOLD
             isSingleLine = true
             ellipsize = android.text.TextUtils.TruncateAt.END
@@ -188,11 +189,18 @@ class KidHubOverlay(
         activeTitleView = TextView(context).apply {
             text = StereoWorldScene.themeFor(initialWorldSlug).title
             contentDescription = "active_world_title"
-            textSize = 17f
+            textSize = 14f
             typeface = Typeface.DEFAULT_BOLD
             isSingleLine = true
             ellipsize = android.text.TextUtils.TruncateAt.END
             setTextColor(Color.parseColor("#FFFFFF"))
+        }
+        val brandTitleRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(appTitle)
+            addView(gap(6))
+            addView(activeTitleView, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
         }
         activeTaglineView = TextView(context).apply {
             text = StereoWorldScene.themeFor(initialWorldSlug).tagline
@@ -201,8 +209,7 @@ class KidHubOverlay(
             ellipsize = android.text.TextUtils.TruncateAt.END
             setTextColor(Color.parseColor("#CBD5E1"))
         }
-        brandStack.addView(appTitle)
-        brandStack.addView(activeTitleView)
+        brandStack.addView(brandTitleRow)
         brandStack.addView(activeTaglineView)
 
         lookTab = makePill("LOOK", "#3C8527", "#4ADE32", "#FFFFFF", "pillar_tab_look") {
@@ -329,7 +336,7 @@ class KidHubOverlay(
         bottomCol = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(0, 0, 0, (4f * density).toInt())
+            setPadding(0, 0, 0, (2f * density).toInt())
         }
 
         // 1. LOOK Panel (World Carousel + CardoO Legend)
@@ -387,7 +394,7 @@ class KidHubOverlay(
         expPanel = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             visibility = GONE
-            setPadding(padH, 0, padH, (6f * density).toInt())
+            setPadding(padH, 0, padH, (2f * density).toInt())
         }
         val expHeader = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -423,15 +430,19 @@ class KidHubOverlay(
 
         val expScroll = HorizontalScrollView(context).apply {
             isHorizontalScrollBarEnabled = false
-            setPadding(0, (6f * density).toInt(), 0, 0)
+            setPadding(0, (4f * density).toInt(), 0, 0)
         }
         expListRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
         expScroll.addView(expListRow)
+        expContentScroll = MaxHeightScrollView(context).apply {
+            layoutParams = LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+            addView(expScroll, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        }
         expPanel.addView(expHeader)
-        expPanel.addView(expScroll)
+        expPanel.addView(expContentScroll)
 
         // 3. CINEMA Panel (Private VR Cinema + Companion LAN/Internet + Local Files + Full-3D & Recline Toggles)
         enjoyPanel = LinearLayout(context).apply {
@@ -441,7 +452,7 @@ class KidHubOverlay(
         }
         val enjoyCard = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding((10f * density).toInt(), (4f * density).toInt(), (10f * density).toInt(), (4f * density).toInt())
+            setPadding((10f * density).toInt(), (2f * density).toInt(), (10f * density).toInt(), (2f * density).toInt())
             background = roundCard(Color.argb(215, 15, 23, 42), "#64748B", 16f, 1.5f)
         }
         val enjoyHeader = LinearLayout(context).apply {
@@ -657,26 +668,53 @@ class KidHubOverlay(
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        if (enjoyPanel.visibility == VISIBLE && MeasureSpec.getMode(heightMeasureSpec) != MeasureSpec.UNSPECIFIED) {
+        if (MeasureSpec.getMode(heightMeasureSpec) != MeasureSpec.UNSPECIFIED) {
             val viewportH = MeasureSpec.getSize(heightMeasureSpec)
             val availableW = (MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight).coerceAtLeast(0)
             val usableH = (viewportH - paddingTop - paddingBottom).coerceAtLeast(0)
-            topChrome.measure(
-                MeasureSpec.makeMeasureSpec(availableW, MeasureSpec.EXACTLY),
-                MeasureSpec.makeMeasureSpec(usableH, MeasureSpec.AT_MOST),
-            )
-            cinemaContentScroll.maxHeightPx = 0
-            bottomCol.measure(
-                MeasureSpec.makeMeasureSpec(availableW, MeasureSpec.EXACTLY),
-                MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED),
-            )
-            cinemaContentScroll.maxHeightPx = OverlayLayoutPolicy.computeCinemaScrollMaxHeightPx(
-                viewportHeightPx = usableH,
-                topChromeHeightPx = topChrome.measuredHeight,
-                bottomFixedChromePx = bottomCol.measuredHeight,
-            )
+            when {
+                enjoyPanel.visibility == VISIBLE -> {
+                    topChrome.measure(
+                        MeasureSpec.makeMeasureSpec(availableW, MeasureSpec.EXACTLY),
+                        MeasureSpec.makeMeasureSpec(usableH, MeasureSpec.AT_MOST),
+                    )
+                    cinemaContentScroll.maxHeightPx = 0
+                    bottomCol.measure(
+                        MeasureSpec.makeMeasureSpec(availableW, MeasureSpec.EXACTLY),
+                        MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED),
+                    )
+                    cinemaContentScroll.maxHeightPx = OverlayLayoutPolicy.computeCinemaScrollMaxHeightPx(
+                        viewportHeightPx = usableH,
+                        topChromeHeightPx = topChrome.measuredHeight,
+                        bottomFixedChromePx = bottomCol.measuredHeight,
+                    )
+                    expContentScroll.maxHeightPx = Int.MAX_VALUE
+                }
+                expPanel.visibility == VISIBLE -> {
+                    topChrome.measure(
+                        MeasureSpec.makeMeasureSpec(availableW, MeasureSpec.EXACTLY),
+                        MeasureSpec.makeMeasureSpec(usableH, MeasureSpec.AT_MOST),
+                    )
+                    expContentScroll.maxHeightPx = 0
+                    bottomCol.measure(
+                        MeasureSpec.makeMeasureSpec(availableW, MeasureSpec.EXACTLY),
+                        MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED),
+                    )
+                    expContentScroll.maxHeightPx = OverlayLayoutPolicy.computePanelScrollMaxHeightPx(
+                        viewportHeightPx = usableH,
+                        topChromeHeightPx = topChrome.measuredHeight,
+                        bottomFixedChromePx = bottomCol.measuredHeight,
+                    )
+                    cinemaContentScroll.maxHeightPx = Int.MAX_VALUE
+                }
+                else -> {
+                    cinemaContentScroll.maxHeightPx = Int.MAX_VALUE
+                    expContentScroll.maxHeightPx = Int.MAX_VALUE
+                }
+            }
         } else {
             cinemaContentScroll.maxHeightPx = Int.MAX_VALUE
+            expContentScroll.maxHeightPx = Int.MAX_VALUE
         }
         super.onMeasure(widthMeasureSpec, heightMeasureSpec)
     }
@@ -763,7 +801,7 @@ class KidHubOverlay(
             append('|')
             append(System.identityHashCode(companionClient))
             append('|')
-            localFiles.forEach { append(it.videoFile.name).append(':').append(it.detectedStereoMode.name).append(';') }
+            localFiles.forEach { append(it.videoFile.name).append(':').append(it.sizeBytes).append(':').append(it.detectedStereoMode.name).append(';') }
             append('|')
             remoteItems.forEach { append(it.renderFingerprint()).append(';') }
         }
@@ -776,6 +814,9 @@ class KidHubOverlay(
             for (item in ExperienceCatalog.ALL_EXPERIENCES) {
                 val local = ExperienceCatalog.matchLocalFile(item, localFiles)
                 val remote = ExperienceCatalog.matchCompanionItem(item, remoteItems)
+                val localReady = local != null && (
+                    remote == null || DownloadProgressFormatter.isExistingFileReady(true, local.sizeBytes, remote.sizeBytes)
+                )
                 val isSelected = item.id == selectedId
                 val card = LinearLayout(context).apply {
                     orientation = LinearLayout.VERTICAL
@@ -803,11 +844,11 @@ class KidHubOverlay(
 
                 val badgeText = when {
                     item.isBuiltInProcedural -> "#10 BUILT-IN 3D"
-                    local != null -> "#${item.index} OFFLINE READY"
+                    localReady -> "#${item.index} OFFLINE READY"
                     remote != null -> "#${item.index} ON COMPANION"
                     else -> "#${item.index} SYNC ON PC"
                 }
-                val badgeColor = if (item.isBuiltInProcedural || local != null) "#4ADE32" else "#CBD5E1"
+                val badgeColor = if (item.isBuiltInProcedural || localReady) "#4ADE32" else "#CBD5E1"
                 val badgeView = TextView(context).apply {
                     text = badgeText
                     textSize = 9f
@@ -833,7 +874,7 @@ class KidHubOverlay(
                         onStreamExperience(item, remote)
                     })
                     actRow.addView(gap(4))
-                    val saveBtn = makeSmallBtn(if (local != null) "SAVED" else "SAVE", "#162033", "exp_save_${item.id}") {}
+                    val saveBtn = makeSmallBtn(if (localReady) "SAVED" else "SAVE", "#162033", "exp_save_${item.id}") {}
                     actRow.addView(saveBtn)
                     card.addView(actRow)
                     val (progWrap, progBar, progLbl) = makeDownloadProgressViews("exp_progress_${item.id}")
@@ -848,7 +889,7 @@ class KidHubOverlay(
                         defaultBadgeColor = badgeColor,
                         itemIndex = item.index,
                         isExtra = false,
-                        isLocalReady = local != null,
+                        isLocalReady = localReady,
                         stereoLabel = item.defaultStereoMode.label,
                         baseActionLabel = "SAVE",
                     )
@@ -884,14 +925,16 @@ class KidHubOverlay(
                     setOnClickListener { onStreamExtraExperience(remote) }
                 }
                 val localExtra = localFiles.firstOrNull { it.videoFile.name.equals(remote.filename, ignoreCase = true) }
+                val localExtraReady = localExtra != null &&
+                    DownloadProgressFormatter.isExistingFileReady(true, localExtra.sizeBytes, remote.sizeBytes)
                 val thumbView = makeRoundedPoster(thumbW, thumbH, 10f)
-                if (localExtra != null) {
+                if (localExtraReady && localExtra != null) {
                     thumbnailLoader?.loadLocal(thumbView, localExtra.videoFile, localExtra.detectedStereoMode, remote.title)
                 } else {
                     thumbnailLoader?.loadRemote(thumbView, companionClient, remote, remote.title)
                 }
                 card.addView(thumbView)
-                val badgeText = if (localExtra != null) {
+                val badgeText = if (localExtraReady && localExtra != null) {
                     "#$num OFFLINE • ${localExtra.detectedStereoMode.label}"
                 } else {
                     "#$num IMPORTED • ${remote.stereoMode.label}"
@@ -921,7 +964,7 @@ class KidHubOverlay(
                 })
                 actRow.addView(gap(4))
                 val extraStub = VrExperienceItem(num, remote.id, remote.title, "custom", "Imported ride", remote.stereoMode, false)
-                val saveBtn = makeSmallBtn(if (localExtra != null) "SAVED" else "SAVE", "#162033", "exp_extra_save_${remote.id}") {}
+                val saveBtn = makeSmallBtn(if (localExtraReady) "SAVED" else "SAVE", "#162033", "exp_extra_save_${remote.id}") {}
                 actRow.addView(saveBtn)
                 card.addView(actRow)
                 val (progWrap, progBar, progLbl) = makeDownloadProgressViews("exp_extra_progress_${remote.id}")
@@ -936,7 +979,7 @@ class KidHubOverlay(
                     defaultBadgeColor = "#4ADE32",
                     itemIndex = num,
                     isExtra = true,
-                    isLocalReady = localExtra != null,
+                    isLocalReady = localExtraReady,
                     stereoLabel = localExtra?.detectedStereoMode?.label ?: remote.stereoMode.label,
                     baseActionLabel = "SAVE",
                 )
@@ -973,16 +1016,18 @@ class KidHubOverlay(
     ) {
         companionStatusEnjoy.text = statusText
         companionStatusExp.text = statusText
-        val rowThumbW = (96f * density).toInt()
-        val rowThumbH = (54f * density).toInt()
+        val rowThumbW = (85f * density).toInt()
+        val rowThumbH = (48f * density).toInt()
 
-        val localMovieNames = localMovies.mapTo(HashSet()) { it.videoFile.name.lowercase() }
+        val localMoviesByName = localMovies.associateBy { it.videoFile.name.lowercase() }
         val remoteKey = buildString {
             append(System.identityHashCode(companionClient))
             append('|')
             remoteMovies.forEach { m ->
                 val resumeMs = resumePositionsMs[CinemaPreferencesState.normalizeKey(m.filename)] ?: 0L
-                val isLocal = localMovieNames.contains(m.filename.lowercase())
+                val localMatch = localMoviesByName[m.filename.lowercase()]
+                val isLocal = localMatch != null &&
+                    DownloadProgressFormatter.isExistingFileReady(true, localMatch.sizeBytes, m.sizeBytes)
                 append(m.renderFingerprint()).append(':').append(isLocal).append(':').append(resumeMs).append(';')
             }
         }
@@ -1002,7 +1047,7 @@ class KidHubOverlay(
                     val rowOuter = LinearLayout(context).apply {
                         orientation = LinearLayout.HORIZONTAL
                         gravity = Gravity.CENTER_VERTICAL
-                        setPadding(0, (3f * density).toInt(), 0, (3f * density).toInt())
+                        setPadding(0, (2f * density).toInt(), 0, (2f * density).toInt())
                     }
                     val thumbView = makeRoundedPoster(rowThumbW, rowThumbH, 8f)
                     thumbnailLoader?.loadRemote(thumbView, companionClient, m, m.title)
@@ -1046,12 +1091,15 @@ class KidHubOverlay(
                     rowOuter.addView(mainCol)
                     companionMoviesList.addView(rowOuter)
 
+                    val localMatch = localMoviesByName[m.filename.lowercase()]
+                    val isVerifiedLocal = localMatch != null &&
+                        DownloadProgressFormatter.isExistingFileReady(true, localMatch.sizeBytes, m.sizeBytes)
                     val slot = DownloadSlotViews(
                         actionBtn = dlBtn,
                         progressContainer = progWrap,
                         progressBar = progBar,
                         progressLabel = progLbl,
-                        isLocalReady = localMovieNames.contains(m.filename.lowercase()),
+                        isLocalReady = isVerifiedLocal,
                         baseActionLabel = "DOWNLOAD",
                     )
                     dlBtn.setOnClickListener {
@@ -1169,8 +1217,8 @@ class KidHubOverlay(
     private fun updateActiveDownloadsBanner(downloadProgress: Map<String, DownloadProgressSnapshot>) {
         val activeKeys = downloadProgress.filterValues { it.percent < 100 }.keys
         lastActiveDownloadKeys = activeKeys.toSet()
+        dismissedDownloadKeys = OverlayLayoutPolicy.pruneDismissedKeys(dismissedDownloadKeys, activeKeys)
         if (activeKeys.isEmpty()) {
-            dismissedDownloadKeys = emptySet()
             activeDownloadsBannerRow.visibility = GONE
             return
         }
