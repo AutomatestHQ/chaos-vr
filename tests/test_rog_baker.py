@@ -155,6 +155,24 @@ class RogBakerTest(unittest.TestCase):
         finally:
             os.environ.pop(env_key, None)
 
+    def test_cli_doctor_reports_readiness_json(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cli.main(["--doctor", "--allow-cpu-test"])
+        self.assertEqual(rc, 0)
+        report = json.loads(buf.getvalue())
+        self.assertEqual(report["model_id"], DEFAULT_MODEL_ID)
+        self.assertIn("dependencies", report)
+        self.assertIn("ffmpeg", report)
+        self.assertTrue(report["guards_ok"])
+        pyproject = (ROOT / "tools/rog-baker/pyproject.toml").read_text(encoding="utf-8")
+        self.assertIn("[project.optional-dependencies]", pyproject)
+        self.assertIn("gpu =", pyproject)
+        self.assertIn("onnx =", pyproject)
+
 
 if __name__ == "__main__":
     unittest.main()

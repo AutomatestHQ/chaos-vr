@@ -6,12 +6,101 @@ import argparse
 import hashlib
 import json
 import os
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
 from .cvr3d_format import DEFAULT_MODEL_ID, MAX_PARALLAX_DEG, verify_cvr3d_sidecar, write_cvr3d_sidecar
 from .pipeline import bake_video_gpu, transfer_to_drive, transfer_to_phone_adb
 from .thermal_guard import check_rog_guards
+
+
+def collect_doctor_report(allow_cpu_test: bool = False) -> dict[str, object]:
+    """Collects runtime readiness for Chaos VR ROG Companion Baker without failing on missing GPU libs."""
+    deps: dict[str, dict[str, object]] = {}
+    cuda_available = False
+    for mod_name in ("torch", "transformers", "onnxruntime", "PIL", "numpy", "yaml"):
+        try:
+            mod = __import__(mod_name)
+            entry: dict[str, object] = {
+                "installed": True,
+                "version": str(getattr(mod, "__version__", "unknown")),
+            }
+            if mod_name == "torch":
+                cuda_available = bool(mod.cuda.is_available())
+                entry["cuda_available"] = cuda_available
+            if mod_name == "onnxruntime":
+                entry["providers"] = list(mod.get_available_providers())
+            deps[mod_name] = entry
+        except Exception as exc:  # noqa: BLE001
+            deps[mod_name] = {"installed": False, "error": str(exc)}
+
+    ffmpeg_path = shutil.which("ffmpeg")
+    hevc_nvenc = False
+    av1_nvenc = False
+    if ffmpeg_path:
+        enc_proc = subprocess.run(
+            [ffmpeg_path, "-hide_banner", "-encoders"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        enc_text = enc_proc.stdout or ""
+        hevc_nvenc = "hevc_nvenc" in enc_text
+        av1_nvenc = "av1_nvenc" in enc_text
+
+    vram_free_mib: int | None = None
+    vram_total_mib: int | None = None
+    vram_advisory = ""
+    nvidia_smi = shutil.which("nvidia-smi")
+    if nvidia_smi:
+        smi_proc = subprocess.run(
+            [nvidia_smi, "--query-gpu=memory.free,memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if smi_proc.returncode == 0 and smi_proc.stdout.strip():
+            parts = [p.strip() for p in smi_proc.stdout.splitlines()[0].split(",")]
+            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                vram_free_mib = int(parts[0])
+                vram_total_mib = int(parts[1])
+                if vram_free_mib < 1500:
+                    vram_advisory = (
+                        f"Low free VRAM ({vram_free_mib} MiB / {vram_total_mib} MiB); "
+                        "coordinate GPU bakes via gpusched/rog-gpu-session or pass --device cpu."
+                    )
+
+    guards_ok, guards_report = check_rog_guards(allow_cpu_test=allow_cpu_test)
+    baker_version = "1.0.2"
+    meta_path = Path(__file__).resolve().parents[1] / "RELEASE_META.json"
+    if meta_path.is_file():
+        try:
+            meta_obj = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(meta_obj, dict) and meta_obj.get("version"):
+                baker_version = str(meta_obj["version"])
+        except (OSError, ValueError):
+            pass
+
+    return {
+        "version": baker_version,
+        "python_executable": sys.executable,
+        "python_version": sys.version.split()[0],
+        "model_id": DEFAULT_MODEL_ID,
+        "dependencies": deps,
+        "cuda_available": cuda_available,
+        "ffmpeg": {
+            "path": ffmpeg_path,
+            "hevc_nvenc": hevc_nvenc,
+            "av1_nvenc": av1_nvenc,
+        },
+        "vram_free_mib": vram_free_mib,
+        "vram_total_mib": vram_total_mib,
+        "vram_advisory": vram_advisory,
+        "guards_ok": guards_ok,
+        "guards": guards_report,
+    }
 
 
 def _read_key(env_name: str) -> bytes:
@@ -24,6 +113,7 @@ def _read_key(env_name: str) -> bytes:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Chaos VR ROG Companion Baker (.cvr3d + Full-SBS hevc_nvenc)")
     parser.add_argument("--check-guards", action="store_true")
+    parser.add_argument("--doctor", action="store_true", help="Print JSON readiness report for Python, CUDA, FFmpeg NVENC, VRAM, and guards")
     parser.add_argument("--bake", type=Path, help="Input 2D video path")
     parser.add_argument("--out", type=Path, help="Output .cvr3d sidecar path")
     parser.add_argument("--sbs-out", type=Path, help="Output 3840x1080 Full-SBS .mp4 path (GPU mode)")
@@ -49,6 +139,11 @@ def main(argv: list[str] | None = None) -> int:
         ok, report = check_rog_guards(allow_cpu_test=args.allow_cpu_test)
         print(json.dumps(report, indent=2))
         return 0 if ok else 2
+
+    if args.doctor:
+        report = collect_doctor_report(allow_cpu_test=args.allow_cpu_test)
+        print(json.dumps(report, indent=2))
+        return 0 if report["guards_ok"] else 2
 
     if args.verify:
         try:

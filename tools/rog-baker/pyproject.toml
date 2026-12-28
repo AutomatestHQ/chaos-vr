@@ -10,5 +10,10 @@ description = "Offline ROG workstation companion baker producing 3D Full-SBS mov
 requires-python = ">=3.11"
 license = { text = "MIT" }
 
+[project.optional-dependencies]
+gpu = ["torch", "transformers", "Pillow", "numpy"]
+onnx = ["onnxruntime-gpu", "Pillow", "numpy"]
+all = ["torch", "transformers", "onnxruntime-gpu", "Pillow", "numpy", "PyYAML"]
+
 [project.scripts]
 chaos-vr-baker = "chaos_vr_baker.cli:main"

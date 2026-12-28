@@ -25,14 +25,17 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def build_deterministic_baker_zip(baker_dir: Path, out_zip: Path) -> Path:
+def build_deterministic_baker_zip(baker_dir: Path, out_zip: Path, *, version: str | None = None) -> Path:
     """Packs tools/rog-baker deterministically (sorted paths, fixed mtime, zero __pycache__/.pyc)."""
+    import json
+
     out_zip.parent.mkdir(parents=True, exist_ok=True)
     files = sorted(
         p for p in baker_dir.rglob("*")
         if p.is_file()
         and not any(part in SKIP_PARTS or part.endswith(".egg-info") for part in p.relative_to(baker_dir).parts)
         and p.suffix.lower() not in (".pyc", ".pyo")
+        and p.name != "RELEASE_META.json"
     )
     with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for f in files:
@@ -41,6 +44,23 @@ def build_deterministic_baker_zip(baker_dir: Path, out_zip: Path) -> Path:
             zi.compress_type = zipfile.ZIP_DEFLATED
             zi.external_attr = 0o644 << 16
             zf.writestr(zi, f.read_bytes())
+        if version:
+            meta_bytes = (
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "version": version,
+                        "built_utc": "2026-01-01T00:00:00Z",
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+                + "\n"
+            ).encode("utf-8")
+            zi = zipfile.ZipInfo("RELEASE_META.json", date_time=FIXED_ZIP_DATE)
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            zi.external_attr = 0o644 << 16
+            zf.writestr(zi, meta_bytes)
     return out_zip
 
 
@@ -184,7 +204,7 @@ def main(argv: list[str] | None = None) -> int:
         check=True,
     )
 
-    build_deterministic_baker_zip(ROOT / "tools/rog-baker", dist_dir / zip_name)
+    build_deterministic_baker_zip(ROOT / "tools/rog-baker", dist_dir / zip_name, version=args.version)
     sums_path = write_and_verify_sha256sums(dist_dir, [apk_name, zip_name])
     print(f"PASS: Sealed release v{args.version} ready in {dist_dir}")
     print(f"CERT_SHA256={actual_fp}")
