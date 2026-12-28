@@ -61,6 +61,23 @@ def _slugify(raw: str) -> str:
     return cleaned[:80] if cleaned else "vr-item"
 
 
+def _atomic_copy_file(src: Path, dest: Path) -> None:
+    """Copy to a hidden .import.part staging file, fsync, and atomically replace."""
+    tmp_dest = dest.parent / f".{dest.name}.{os.getpid()}.{secrets.token_hex(4)}.import.part"
+    try:
+        shutil.copy2(str(src), str(tmp_dest))
+        with tmp_dest.open("rb") as fh:
+            os.fsync(fh.fileno())
+        os.replace(str(tmp_dest), str(dest))
+    except BaseException:
+        try:
+            if tmp_dest.exists():
+                tmp_dest.unlink()
+        except OSError:
+            pass
+        raise
+
+
 class ChaosVrLibraryManager:
     """Safe, path-traversal-proof manager for movies and VR experiences."""
 
@@ -155,7 +172,7 @@ class ChaosVrLibraryManager:
         while dest.exists():
             dest = self.movies_dir / f"{src.stem}-{counter}{ext}"
             counter += 1
-        shutil.copy2(str(src), str(dest))
+        _atomic_copy_file(src, dest)
         return {
             "filename": dest.name,
             "title": dest.stem.replace("_", " ").replace("-", " ").strip(),
@@ -292,7 +309,7 @@ class ChaosVrLibraryManager:
         if enhance:
             did_enhance = _enhance_clip(src, final_path, max_height=max_height, target_fps=target_fps)
         else:
-            shutil.copy2(str(src), str(final_path))
+            _atomic_copy_file(src, final_path)
 
         probe = _probe_media(final_path)
         meta = {

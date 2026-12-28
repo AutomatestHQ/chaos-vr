@@ -110,6 +110,15 @@ class CinemaMoviePlayerStateTest {
         assertTrue(coord.looping)
         coord.looping = false
         assertFalse(coord.looping)
+
+        // Resume start position resolution: ignores <=0 and positions within 5s completion margin.
+        assertEquals(0L, CinemaPlaybackCoordinator.resolveResumeStartMs(0L, 120_000L))
+        assertEquals(0L, CinemaPlaybackCoordinator.resolveResumeStartMs(-100L, 120_000L))
+        assertEquals(45_000L, CinemaPlaybackCoordinator.resolveResumeStartMs(45_000L, 120_000L))
+        assertEquals(0L, CinemaPlaybackCoordinator.resolveResumeStartMs(115_000L, 120_000L))
+        assertEquals(0L, CinemaPlaybackCoordinator.resolveResumeStartMs(119_500L, 120_000L))
+        assertEquals(114_999L, CinemaPlaybackCoordinator.resolveResumeStartMs(114_999L, 120_000L))
+        assertEquals(45_000L, CinemaPlaybackCoordinator.resolveResumeStartMs(45_000L, 0L))
     }
 
     @Test
@@ -135,5 +144,104 @@ class CinemaMoviePlayerStateTest {
         val (wTiny, hTiny) = ChaosVrGlRenderer.clampVideoFboDimensions(1920, 1080, 256)
         assertTrue(wTiny in 64..256)
         assertTrue(hTiny in 64..256)
+    }
+
+    @Test
+    fun streamSetupAndSurroundAttachRunOffCallingThreadAndRespectGenerationCancellation() {
+        val coord = CinemaPlaybackCoordinator<String, String>()
+        coord.attachSurface("surface-live")
+        val callingThreadId = Thread.currentThread().id
+
+        val bgPool = java.util.concurrent.Executors.newFixedThreadPool(2) { r ->
+            Thread(r, "test-stream-bg").apply { isDaemon = true }
+        }
+        try {
+            // 1. Stream open runs strictly off the calling thread when current.
+            val open1 = coord.beginOpenOrQueue("stream-1") as CinemaPlaybackCoordinator.OpenDecision.Ready
+            val openThreadId = java.util.concurrent.atomic.AtomicLong(-1L)
+            val openLatch = java.util.concurrent.CountDownLatch(1)
+            coord.dispatchIfCurrent(
+                executor = bgPool,
+                token = open1.generation,
+                task = {
+                    openThreadId.set(Thread.currentThread().id)
+                    openLatch.countDown()
+                },
+            )
+            assertTrue(openLatch.await(3, java.util.concurrent.TimeUnit.SECONDS))
+            assertTrue("Stream open must run off calling thread", openThreadId.get() != callingThreadId)
+
+            // 2. Async surround attach runs strictly off calling thread and invokes onAttached when current.
+            val surroundThreadId = java.util.concurrent.atomic.AtomicLong(-1L)
+            val attached = java.util.concurrent.atomic.AtomicBoolean(false)
+            val staleStopped = java.util.concurrent.atomic.AtomicBoolean(false)
+            val attachLatch = java.util.concurrent.CountDownLatch(1)
+            coord.dispatchSurroundAttach(
+                executor = bgPool,
+                token = open1.generation,
+                startSurround = {
+                    surroundThreadId.set(Thread.currentThread().id)
+                    true
+                },
+                onAttached = {
+                    attached.set(true)
+                    attachLatch.countDown()
+                },
+                onStaleStop = {
+                    staleStopped.set(true)
+                    attachLatch.countDown()
+                },
+            )
+            assertTrue(attachLatch.await(3, java.util.concurrent.TimeUnit.SECONDS))
+            assertTrue("Surround attach must run off calling thread", surroundThreadId.get() != callingThreadId)
+            assertTrue(attached.get())
+            assertFalse(staleStopped.get())
+
+            // 3. Generation invalidated mid-flight during surround startup triggers onStaleStop (never onAttached).
+            val startedGate = java.util.concurrent.CountDownLatch(1)
+            val releaseGate = java.util.concurrent.CountDownLatch(1)
+            val staleLatch = java.util.concurrent.CountDownLatch(1)
+            val staleAttached = java.util.concurrent.atomic.AtomicBoolean(false)
+            val staleCleaned = java.util.concurrent.atomic.AtomicBoolean(false)
+            coord.dispatchSurroundAttach(
+                executor = bgPool,
+                token = open1.generation,
+                startSurround = {
+                    startedGate.countDown()
+                    releaseGate.await(3, java.util.concurrent.TimeUnit.SECONDS)
+                    true
+                },
+                onAttached = {
+                    staleAttached.set(true)
+                    staleLatch.countDown()
+                },
+                onStaleStop = {
+                    staleCleaned.set(true)
+                    staleLatch.countDown()
+                },
+            )
+            assertTrue(startedGate.await(3, java.util.concurrent.TimeUnit.SECONDS))
+            // Supersede generation while surround start is in-flight
+            val open2 = coord.beginOpenOrQueue("stream-2") as CinemaPlaybackCoordinator.OpenDecision.Ready
+            assertTrue(open2.generation > open1.generation)
+            releaseGate.countDown()
+            assertTrue(staleLatch.await(3, java.util.concurrent.TimeUnit.SECONDS))
+            assertFalse("Stale surround must never attach to new stream", staleAttached.get())
+            assertTrue("Stale surround must invoke onStaleStop cleanup", staleCleaned.get())
+
+            // 4. Already-stale dispatchIfCurrent skips task and calls onSkipped.
+            val skippedLatch = java.util.concurrent.CountDownLatch(1)
+            val ranStaleTask = java.util.concurrent.atomic.AtomicBoolean(false)
+            coord.dispatchIfCurrent(
+                executor = bgPool,
+                token = open1.generation,
+                task = { ranStaleTask.set(true) },
+                onSkipped = { skippedLatch.countDown() },
+            )
+            assertTrue(skippedLatch.await(3, java.util.concurrent.TimeUnit.SECONDS))
+            assertFalse(ranStaleTask.get())
+        } finally {
+            bgPool.shutdownNow()
+        }
     }
 }

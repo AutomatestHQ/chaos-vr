@@ -6,9 +6,17 @@
 #include "chaosvr/acoustic_limiter.h"
 #include "chaosvr/atw_compositor.h"
 #include "chaosvr/hrtf_mixer.h"
+#include "chaosvr/hrtf_session.h"
 #include "chaosvr/kid_ipd.h"
 #include "chaosvr/version.h"
 #include "chaosvr/world_catalog.h"
+
+namespace {
+chaosvr::HrtfAudioSession& globalHrtfSession() {
+    static chaosvr::HrtfAudioSession session;
+    return session;
+}
+}  // namespace
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_automatest_chaosvr_NativeBridge_nativeGetVersion(JNIEnv* env, jclass /*clazz*/) {
@@ -80,32 +88,23 @@ Java_org_automatest_chaosvr_NativeBridge_nativeMixHrtfSurround(
     std::vector<float> input(static_cast<size_t>(len));
     env->GetFloatArrayRegion(interleaved_pcm, 0, len, input.data());
 
-    chaosvr::ChannelLayout layout = chaosvr::ChannelLayout::Stereo;
-    if (channel_count == 1) layout = chaosvr::ChannelLayout::Mono;
-    else if (channel_count == 6) layout = chaosvr::ChannelLayout::Surround51;
-    else if (channel_count == 8) layout = chaosvr::ChannelLayout::Surround71;
-
-    chaosvr::AcousticSafetyLimiter limiter;
-    chaosvr::ResonanceHrtfMixer mixer([&limiter](std::vector<chaosvr::StereoFrame>& pcm) {
-        limiter.processInPlace(pcm);
-    });
-    if (room_preset == 0) mixer.setRoomPreset(chaosvr::RoomPreset::Dry);
-    else if (room_preset == 2) mixer.setRoomPreset(chaosvr::RoomPreset::Hall);
-    else mixer.setRoomPreset(chaosvr::RoomPreset::Warm);
-
-    std::vector<chaosvr::StereoFrame> mixed;
     const chaosvr::Quat pose{qw, qx, qy, qz};
-    mixer.mixBlock(layout, input, sample_rate_hz, pose, mixed);
+    const std::vector<float> out = globalHrtfSession().mixBlock(
+        static_cast<int>(channel_count),
+        input,
+        static_cast<int>(sample_rate_hz),
+        pose,
+        static_cast<int>(room_preset));
 
-    std::vector<float> out(mixed.size() * 2);
-    for (size_t i = 0; i < mixed.size(); ++i) {
-        out[i * 2] = mixed[i].left;
-        out[i * 2 + 1] = mixed[i].right;
-    }
     jfloatArray result = env->NewFloatArray(static_cast<jsize>(out.size()));
     if (result != nullptr && !out.empty()) {
         env->SetFloatArrayRegion(result, 0, static_cast<jsize>(out.size()), out.data());
     }
     return result;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_automatest_chaosvr_NativeBridge_nativeResetHrtfSession(JNIEnv* /*env*/, jclass /*clazz*/) {
+    globalHrtfSession().reset();
 }
 #endif

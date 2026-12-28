@@ -26,6 +26,7 @@ add_library(chaosvr_core STATIC
     src/depth_pipeline.cpp
     src/dibr_synth.cpp
     src/hrtf_mixer.cpp
+    src/hrtf_session.cpp
     src/touch_shield.cpp
     src/acoustic_limiter.cpp
 )

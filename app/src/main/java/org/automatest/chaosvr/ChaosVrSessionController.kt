@@ -92,13 +92,25 @@ class ChaosVrSessionController {
         private set
     var cinemaImmersiveFullscreen: Boolean = false
         private set
+    private val resumeLock = Any()
     var preparedLocalMovies: Set<String> = emptySet()
         private set
+    @Volatile
+    var cinemaResumePositionsMs: Map<String, Long> = emptyMap()
+        private set
+    @Volatile
+    var cinemaActiveMediaKey: String? = null
+        private set
+    @Volatile
     var cinemaNowPlaying: String? = null
         private set
+    @Volatile
     var cinemaPlaying: Boolean = false
         private set
+    @Volatile
     var cinemaChannels: Int = 0
+        private set
+    var selectedBuildVoxelKind: VoxelKind? = null
         private set
 
     fun selectWorld(slug: String) {
@@ -270,11 +282,25 @@ class ChaosVrSessionController {
         companionCatalog = catalog
     }
 
-    fun currentVoxelKind(): VoxelKind = when (activeSlot) {
+    fun currentVoxelKind(): VoxelKind = selectedBuildVoxelKind ?: when (activeSlot) {
         BastionSlot.WALL -> VoxelKind.STONE
         BastionSlot.EMERALD_BEACON -> VoxelKind.EMERALD_BEACON
         BastionSlot.PICK -> VoxelKind.TIMBER
     }
+
+    fun selectBuildVoxelKind(kind: VoxelKind?) {
+        selectedBuildVoxelKind = kind?.takeIf { it != VoxelKind.AIR }
+    }
+
+    fun undoVoxelAction(): Boolean = voxelGrid.undo()
+
+    fun resetVoxelFort() {
+        voxelGrid.resetFort()
+    }
+
+    fun snapshotVoxelGrid(): String = voxelGrid.serialize()
+
+    fun restoreVoxelGrid(raw: String?): Boolean = voxelGrid.deserialize(raw)
 
     fun mineVoxel(hit: VoxelHit): Boolean {
         val ok = voxelGrid.mineBlock(hit.blockX, hit.blockY, hit.blockZ)
@@ -386,31 +412,55 @@ class ChaosVrSessionController {
         markLocalMoviePrepared(localFileKey)
     }
 
-    fun markLocalMoviePrepared(fileKey: String?) {
-        val norm = CinemaPreferencesState.normalizeKey(fileKey) ?: return
+    fun markLocalMoviePrepared(fileKey: String?) = synchronized(resumeLock) {
+        val norm = CinemaPreferencesState.normalizeKey(fileKey) ?: return@synchronized
         preparedLocalMovies = (preparedLocalMovies + norm).toSortedSet()
     }
 
-    fun isLocalMoviePrepared(fileKey: String?): Boolean {
-        val norm = CinemaPreferencesState.normalizeKey(fileKey) ?: return false
-        return preparedLocalMovies.contains(norm)
+    fun isLocalMoviePrepared(fileKey: String?): Boolean = synchronized(resumeLock) {
+        val norm = CinemaPreferencesState.normalizeKey(fileKey) ?: return@synchronized false
+        preparedLocalMovies.contains(norm)
     }
 
-    fun snapshotCinemaPreferences(): CinemaPreferencesState = CinemaPreferencesState(
-        immersiveFullscreen = cinemaImmersiveFullscreen,
-        sgsrEnabled = cinemaSgsrEnabled,
-        interpEnabled = cinemaInterpEnabled,
-        surroundPreset = cinemaSurroundPreset,
-        preparedLocalFiles = preparedLocalMovies,
-    ).normalized()
+    fun setActiveCinemaMediaKey(mediaKey: String?) {
+        cinemaActiveMediaKey = CinemaPreferencesState.normalizeKey(mediaKey)
+    }
 
-    fun applyCinemaPreferences(prefs: CinemaPreferencesState) {
+    fun recordCinemaResumePosition(mediaKey: String?, positionMs: Long, durationMs: Long = 0L) = synchronized(resumeLock) {
+        cinemaResumePositionsMs = CinemaPreferencesState(resumePositionsMs = cinemaResumePositionsMs)
+            .withResumePosition(mediaKey, positionMs, durationMs)
+            .resumePositionsMs
+    }
+
+    fun clearCinemaResumePosition(mediaKey: String?) = synchronized(resumeLock) {
+        cinemaResumePositionsMs = CinemaPreferencesState(resumePositionsMs = cinemaResumePositionsMs)
+            .withoutResumePosition(mediaKey)
+            .resumePositionsMs
+    }
+
+    fun resumePositionFor(mediaKey: String?): Long = synchronized(resumeLock) {
+        CinemaPreferencesState(resumePositionsMs = cinemaResumePositionsMs).resumePositionFor(mediaKey)
+    }
+
+    fun snapshotCinemaPreferences(): CinemaPreferencesState = synchronized(resumeLock) {
+        CinemaPreferencesState(
+            immersiveFullscreen = cinemaImmersiveFullscreen,
+            sgsrEnabled = cinemaSgsrEnabled,
+            interpEnabled = cinemaInterpEnabled,
+            surroundPreset = cinemaSurroundPreset,
+            preparedLocalFiles = preparedLocalMovies,
+            resumePositionsMs = cinemaResumePositionsMs,
+        ).normalized()
+    }
+
+    fun applyCinemaPreferences(prefs: CinemaPreferencesState) = synchronized(resumeLock) {
         val norm = prefs.normalized()
         cinemaImmersiveFullscreen = norm.immersiveFullscreen
         cinemaSgsrEnabled = norm.sgsrEnabled
         cinemaInterpEnabled = norm.interpEnabled
         cinemaSurroundPreset = norm.surroundPreset
         preparedLocalMovies = norm.preparedLocalFiles
+        cinemaResumePositionsMs = norm.resumePositionsMs
     }
 
     fun setCinemaStereoMode(mode: CinemaStereoMode) {

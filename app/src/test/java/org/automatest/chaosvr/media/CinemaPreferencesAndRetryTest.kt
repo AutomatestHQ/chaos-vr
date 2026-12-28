@@ -56,6 +56,68 @@ class CinemaPreferencesAndRetryTest {
     }
 
     @Test
+    fun resumePositionsBoundedLruRoundTripsAndRejectsInvalidValues() {
+        var prefs = CinemaPreferencesState()
+        // Reject blank keys and negative/zero timestamps.
+        prefs = prefs.withResumePosition("   ", 12_000L, 60_000L)
+        prefs = prefs.withResumePosition("movie_a.mp4", -500L, 60_000L)
+        prefs = prefs.withResumePosition("movie_a.mp4", 0L, 60_000L)
+        assertTrue(prefs.resumePositionsMs.isEmpty())
+
+        // Insert 28 distinct titles -> bounded LRU retains most recent 24 (evicts 0..3).
+        for (i in 0 until 28) {
+            prefs = prefs.withResumePosition("/movies/title_$i.mp4", (i + 1) * 10_000L, 600_000L)
+        }
+        assertEquals(CinemaPreferencesState.MAX_RESUME_ENTRIES, prefs.resumePositionsMs.size)
+        assertEquals(0L, prefs.resumePositionFor("title_0.mp4"))
+        assertEquals(0L, prefs.resumePositionFor("title_3.mp4"))
+        assertEquals(50_000L, prefs.resumePositionFor("title_4.mp4"))
+        assertEquals(280_000L, prefs.resumePositionFor("title_27.mp4"))
+
+        // Touching title_4 moves it to MRU tail so inserting title_28 evicts title_5 instead of title_4.
+        prefs = prefs.withResumePosition("title_4.mp4", 95_000L, 600_000L)
+        prefs = prefs.withResumePosition("title_28.mp4", 42_000L, 600_000L)
+        assertEquals(CinemaPreferencesState.MAX_RESUME_ENTRIES, prefs.resumePositionsMs.size)
+        assertEquals(95_000L, prefs.resumePositionFor("title_4.mp4"))
+        assertEquals(0L, prefs.resumePositionFor("title_5.mp4"))
+
+        // Completing within last 5 seconds clears entry automatically.
+        prefs = prefs.withResumePosition("title_4.mp4", 596_000L, 600_000L)
+        assertEquals(0L, prefs.resumePositionFor("title_4.mp4"))
+
+        // Special characters in filename round-trip safely through serialize/deserialize.
+        prefs = prefs.withResumePosition("My:Movie, 3D.mp4", 125_000L, 300_000L)
+        val raw = prefs.serialize()
+        val parsed = CinemaPreferencesState.deserialize(raw)
+        assertEquals(125_000L, parsed.resumePositionFor("My:Movie, 3D.mp4"))
+        assertEquals(42_000L, parsed.resumePositionFor("title_28.mp4"))
+
+        // Malformed serialized tokens (NaN, negative, blank key, missing colon) are safely dropped.
+        val corrupted = CinemaPreferencesState.deserialize(
+            "resumePositionsMs=bad_nan.mp4:NaN,neg.mp4:-100,:5000,no_colon,zero.mp4:0,good.mp4:33000"
+        )
+        assertEquals(mapOf("good.mp4" to 33_000L), corrupted.resumePositionsMs)
+
+        // Time formatting helper
+        assertEquals("0:00", CinemaPreferencesState.formatTimeMs(-50L))
+        assertEquals("2:05", CinemaPreferencesState.formatTimeMs(125_000L))
+        assertEquals("1:05:09", CinemaPreferencesState.formatTimeMs(3_909_000L))
+
+        // Session controller integration
+        val session = ChaosVrSessionController()
+        session.setActiveCinemaMediaKey("/storage/Movies/adventure.mp4")
+        assertEquals("adventure.mp4", session.cinemaActiveMediaKey)
+        session.recordCinemaResumePosition("adventure.mp4", 45_000L, 120_000L)
+        assertEquals(45_000L, session.resumePositionFor("adventure.mp4"))
+        val snap = session.snapshotCinemaPreferences().serialize()
+        val restored = ChaosVrSessionController()
+        restored.applyCinemaPreferences(CinemaPreferencesState.deserialize(snap))
+        assertEquals(45_000L, restored.resumePositionFor("adventure.mp4"))
+        restored.clearCinemaResumePosition("adventure.mp4")
+        assertEquals(0L, restored.resumePositionFor("adventure.mp4"))
+    }
+
+    @Test
     fun retryBackoffRecoversFromTransientErrorsAndFailsClosedOnSecurityException() {
         val sleeps = mutableListOf<Long>()
         var calls = 0

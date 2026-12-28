@@ -58,12 +58,30 @@ ResonanceHrtfMixer::ResonanceHrtfMixer(AcousticSinkFn mandatory_sink)
     }
 }
 
+void ResonanceHrtfMixer::setRoomPreset(RoomPreset preset) {
+    if (preset != preset_) {
+        preset_ = preset;
+        delay_left_.fill(0.0f);
+        delay_right_.fill(0.0f);
+        delay_idx_ = 0;
+    }
+}
+
+void ResonanceHrtfMixer::reset() {
+    delay_left_.fill(0.0f);
+    delay_right_.fill(0.0f);
+    delay_idx_ = 0;
+    has_prev_gains_ = false;
+    prev_gain_l_.clear();
+    prev_gain_r_.clear();
+    last_sample_rate_hz_ = 0;
+}
+
 double ResonanceHrtfMixer::mixBlock(ChannelLayout layout,
                                     const std::vector<float>& interleaved_pcm,
                                     int sample_rate_hz,
                                     const Quat& head_pose,
                                     std::vector<StereoFrame>& out_preview) {
-    (void)sample_rate_hz;
     const auto t0 = std::chrono::steady_clock::now();
 
     const int ch = channelCount(layout);
@@ -72,7 +90,15 @@ double ResonanceHrtfMixer::mixBlock(ChannelLayout layout,
     int lfe_idx = -1;
     speakerAnglesDeg(layout, angles_deg, lfe_idx);
 
-    const float yaw = headYawRad(head_pose.normalized());
+    if (has_prev_gains_ && (layout != last_layout_ || sample_rate_hz != last_sample_rate_hz_)) {
+        reset();
+    }
+
+    const bool pose_finite = std::isfinite(head_pose.w) && std::isfinite(head_pose.x) &&
+                             std::isfinite(head_pose.y) && std::isfinite(head_pose.z);
+    const Quat safe_pose = pose_finite ? head_pose.normalized() : Quat{};
+    const float raw_yaw = headYawRad(safe_pose);
+    const float yaw = std::isfinite(raw_yaw) ? raw_yaw : 0.0f;
     const float reflection_gain = (preset_ == RoomPreset::Dry) ? 0.02f
                                 : (preset_ == RoomPreset::Warm) ? 0.08f
                                 : 0.14f;
@@ -93,18 +119,50 @@ double ResonanceHrtfMixer::mixBlock(ChannelLayout layout,
         gain_r[static_cast<size_t>(c)] = std::sin(norm * 1.5707963f);
     }
 
+    const bool do_ramp = has_prev_gains_ && prev_gain_l_.size() == static_cast<size_t>(ch);
+    const size_t ramp_frames = std::min<size_t>(frames, 32);
+
     for (size_t i = 0; i < frames; ++i) {
         float l = 0.0f;
         float r = 0.0f;
+        const float ramp_t = (do_ramp && i < ramp_frames)
+            ? static_cast<float>(i + 1) / static_cast<float>(ramp_frames)
+            : 1.0f;
         for (int c = 0; c < ch; ++c) {
-            const float sample = interleaved_pcm[i * static_cast<size_t>(ch) + static_cast<size_t>(c)];
-            l += sample * gain_l[static_cast<size_t>(c)];
-            r += sample * gain_r[static_cast<size_t>(c)];
+            const size_t cu = static_cast<size_t>(c);
+            const float gl = do_ramp
+                ? (prev_gain_l_[cu] + (gain_l[cu] - prev_gain_l_[cu]) * ramp_t)
+                : gain_l[cu];
+            const float gr = do_ramp
+                ? (prev_gain_r_[cu] + (gain_r[cu] - prev_gain_r_[cu]) * ramp_t)
+                : gain_r[cu];
+            const float raw_sample = interleaved_pcm[i * static_cast<size_t>(ch) + cu];
+            const float sample = std::isfinite(raw_sample) ? raw_sample : 0.0f;
+            l += sample * gl;
+            r += sample * gr;
         }
-        // Subtle cinema early-reflection cross-mix.
-        out_preview[i].left = l + r * reflection_gain;
-        out_preview[i].right = r + l * reflection_gain;
+        if (!std::isfinite(l)) l = 0.0f;
+        if (!std::isfinite(r)) r = 0.0f;
+        // Persistent cinema early-reflection delay line + gentle cross-feed.
+        const float delayed_l = std::isfinite(delay_left_[delay_idx_]) ? delay_left_[delay_idx_] : 0.0f;
+        const float delayed_r = std::isfinite(delay_right_[delay_idx_]) ? delay_right_[delay_idx_] : 0.0f;
+        const float next_l = l + delayed_l * (reflection_gain * 0.5f);
+        const float next_r = r + delayed_r * (reflection_gain * 0.5f);
+        delay_left_[delay_idx_] = std::isfinite(next_l) ? next_l : 0.0f;
+        delay_right_[delay_idx_] = std::isfinite(next_r) ? next_r : 0.0f;
+        delay_idx_ = (delay_idx_ + 1) % kEarlyReflectionDelaySamples;
+
+        const float out_l = l + delayed_r * reflection_gain + r * (reflection_gain * 0.5f);
+        const float out_r = r + delayed_l * reflection_gain + l * (reflection_gain * 0.5f);
+        out_preview[i].left = std::isfinite(out_l) ? out_l : 0.0f;
+        out_preview[i].right = std::isfinite(out_r) ? out_r : 0.0f;
     }
+
+    prev_gain_l_ = gain_l;
+    prev_gain_r_ = gain_r;
+    last_layout_ = layout;
+    last_sample_rate_hz_ = sample_rate_hz;
+    has_prev_gains_ = true;
 
     // Unconditional routing through the single mandatory ADR-007 82 dBA acoustic sink.
     sink_(out_preview);

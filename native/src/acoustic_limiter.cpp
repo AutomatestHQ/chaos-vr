@@ -9,9 +9,15 @@ namespace chaosvr {
 AcousticSafetyLimiter::AcousticSafetyLimiter(double sensitivity_db_per_mw,
                                              double max_spl_dba,
                                              double stream_volume_gain01)
-    : sensitivity_db_per_mw_(std::clamp(sensitivity_db_per_mw, 70.0, 125.0)),
-      max_spl_dba_(std::clamp(max_spl_dba, 50.0, kMaxSplDba)),
-      stream_volume_gain01_(std::clamp(stream_volume_gain01, 0.0, 1.0)) {
+    : sensitivity_db_per_mw_(std::isfinite(sensitivity_db_per_mw)
+                                 ? std::clamp(sensitivity_db_per_mw, 70.0, 125.0)
+                                 : kDefaultSensitivityDbPerMw),
+      max_spl_dba_(std::isfinite(max_spl_dba)
+                       ? std::clamp(max_spl_dba, 50.0, kMaxSplDba)
+                       : kMaxSplDba),
+      stream_volume_gain01_(std::isfinite(stream_volume_gain01)
+                                ? std::clamp(stream_volume_gain01, 0.0, 1.0)
+                                : 1.0) {
     full_scale_spl_dba_ = sensitivity_db_per_mw_;
 }
 
@@ -41,25 +47,45 @@ double AcousticSafetyLimiter::estimateSplDba(const std::vector<StereoFrame>& pcm
     return std::max(0.0, full_scale_spl_dba_ + vol_db + dbfs);
 }
 
+void AcousticSafetyLimiter::reset() {
+    smoothed_gain_ = 1.0;
+}
+
 void AcousticSafetyLimiter::processInPlace(std::vector<StereoFrame>& pcm) {
     if (pcm.empty()) return;
     const double target_rms = maxAllowedRms();
-    // Apply conservative brickwall ceiling matching maxAllowedRms * sqrt(2) true-peak margin.
+    // Apply conservative brickwall ceiling matching maxAllowedRms true-peak margin.
     const double peak_ceiling = std::min(1.0, target_rms);
 
+    if (!std::isfinite(smoothed_gain_) || smoothed_gain_ <= 0.0 || smoothed_gain_ > 1.0) {
+        smoothed_gain_ = 1.0;
+    }
+
     double sum_sq = 0.0;
-    for (const auto& f : pcm) {
+    for (auto& f : pcm) {
+        if (!std::isfinite(f.left)) f.left = 0.0f;
+        if (!std::isfinite(f.right)) f.right = 0.0f;
         sum_sq += 0.5 * (static_cast<double>(f.left) * f.left +
                          static_cast<double>(f.right) * f.right);
     }
-    const double rms = std::sqrt(sum_sq / static_cast<double>(pcm.size()));
-    const double rms_gain = (rms > target_rms && rms > 1e-9) ? (target_rms / rms) : 1.0;
+    const double rms = std::isfinite(sum_sq) ? std::sqrt(sum_sq / static_cast<double>(pcm.size())) : 1.0;
+    const double target_gain = (rms > target_rms && rms > 1e-9) ? (target_rms / rms) : 1.0;
+
+    // Fast attack snaps immediately below the 82 dBA ceiling; smooth release avoids
+    // abrupt block-boundary gain jumps (~50 ms time constant at 48 kHz).
+    constexpr double kReleaseCoeff = 0.9995;
+    if (target_gain < smoothed_gain_) {
+        smoothed_gain_ = target_gain;
+    }
 
     for (auto& f : pcm) {
-        const float l = static_cast<float>(f.left * rms_gain);
-        const float r = static_cast<float>(f.right * rms_gain);
-        f.left = static_cast<float>(std::clamp(static_cast<double>(l), -peak_ceiling, peak_ceiling));
-        f.right = static_cast<float>(std::clamp(static_cast<double>(r), -peak_ceiling, peak_ceiling));
+        if (target_gain > smoothed_gain_) {
+            smoothed_gain_ = smoothed_gain_ * kReleaseCoeff + target_gain * (1.0 - kReleaseCoeff);
+        }
+        const double l = static_cast<double>(f.left) * smoothed_gain_;
+        const double r = static_cast<double>(f.right) * smoothed_gain_;
+        f.left = std::isfinite(l) ? static_cast<float>(std::clamp(l, -peak_ceiling, peak_ceiling)) : 0.0f;
+        f.right = std::isfinite(r) ? static_cast<float>(std::clamp(r, -peak_ceiling, peak_ceiling)) : 0.0f;
     }
 }
 

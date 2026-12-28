@@ -14,6 +14,7 @@ import org.automatest.chaosvr.NativeBridge
 import org.automatest.chaosvr.gl.ImuSensorDriver
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.min
 
 /**
@@ -31,11 +32,11 @@ class SurroundAudioDecoder(
     @Volatile var looping: Boolean = true
     private var workerThread: Thread? = null
     @Volatile private var activeChannelCount: Int = 0
-    @Volatile private var seekTargetUs: Long = -1L
+    private val seekTargetUs = AtomicLong(-1L)
 
     fun channelCount(): Int = activeChannelCount
 
-    fun start(file: File?, uri: Uri?): Boolean {
+    fun start(file: File?, uri: Uri?, initialSeekMs: Long = 0L): Boolean {
         stop()
         val extractor = MediaExtractor()
         return try {
@@ -47,7 +48,7 @@ class SurroundAudioDecoder(
                     return false
                 }
             }
-            startWithExtractor(extractor)
+            startWithExtractor(extractor, initialSeekMs)
         } catch (_: Throwable) {
             try {
                 extractor.release()
@@ -58,12 +59,12 @@ class SurroundAudioDecoder(
         }
     }
 
-    fun startStream(dataSource: MediaDataSource): Boolean {
+    fun startStream(dataSource: MediaDataSource, initialSeekMs: Long = 0L): Boolean {
         stop()
         val extractor = MediaExtractor()
         return try {
             extractor.setDataSource(dataSource)
-            startWithExtractor(extractor)
+            startWithExtractor(extractor, initialSeekMs)
         } catch (_: Throwable) {
             try {
                 extractor.release()
@@ -78,7 +79,7 @@ class SurroundAudioDecoder(
         }
     }
 
-    private fun startWithExtractor(extractor: MediaExtractor): Boolean {
+    private fun startWithExtractor(extractor: MediaExtractor, initialSeekMs: Long): Boolean {
         var codec: MediaCodec? = null
         return try {
             var audioTrackIndex = -1
@@ -104,6 +105,10 @@ class SurroundAudioDecoder(
             val channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
             activeChannelCount = channels
             extractor.selectTrack(audioTrackIndex)
+            if (initialSeekMs > 0L) {
+                extractor.seekTo(initialSeekMs * 1000L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+            }
+            seekTargetUs.set(-1L)
 
             val createdCodec = MediaCodec.createDecoderByType(mime)
             codec = createdCodec
@@ -139,12 +144,13 @@ class SurroundAudioDecoder(
     }
 
     fun seekToMs(positionMs: Long) {
-        seekTargetUs = (positionMs.coerceAtLeast(0L)) * 1000L
+        seekTargetUs.set((positionMs.coerceAtLeast(0L)) * 1000L)
     }
 
     fun stop() {
         running.set(false)
         paused.set(false)
+        seekTargetUs.set(-1L)
         workerThread?.let { t ->
             t.interrupt()
             try {
@@ -194,6 +200,7 @@ class SurroundAudioDecoder(
         val headQuat = FloatArray(4)
         var inputDone = false
         var trackPaused = false
+        NativeBridge.resetHrtfSession()
 
         try {
             while (running.get()) {
@@ -216,11 +223,17 @@ class SurroundAudioDecoder(
                     }
                     trackPaused = false
                 }
-                val reqSeek = seekTargetUs
+                val reqSeek = seekTargetUs.getAndSet(-1L)
                 if (reqSeek >= 0L) {
-                    seekTargetUs = -1L
+                    try {
+                        audioTrack?.pause()
+                        audioTrack?.flush()
+                        audioTrack?.play()
+                    } catch (_: Throwable) {
+                    }
                     extractor.seekTo(reqSeek, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
                     codec.flush()
+                    NativeBridge.resetHrtfSession()
                     inputDone = false
                 }
                 if (!inputDone) {
@@ -280,6 +293,7 @@ class SurroundAudioDecoder(
                         if (looping) {
                             extractor.seekTo(0L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
                             codec.flush()
+                            NativeBridge.resetHrtfSession()
                             inputDone = false
                         } else {
                             running.set(false)

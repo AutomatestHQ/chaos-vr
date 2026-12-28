@@ -133,6 +133,224 @@ class LibraryManagerAndGuiTest(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             app._push_selected_movie()
 
+    def test_import_movie_uses_atomic_part_and_cleans_up_on_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            movies = root / "Movies"
+            exps = root / "Experiences"
+            src = root / "family_movie.mp4"
+            src.write_bytes(b"ATOMIC_MP4_BYTES")
+            mgr = ChaosVrLibraryManager(movies_dir=movies, experiences_dir=exps, archive_dir=root / "Archive")
+
+            observed_replace: list[tuple[str, str]] = []
+            real_replace = __import__("os").replace
+
+            def _spy_replace(src_p: str, dst_p: str) -> None:
+                observed_replace.append((src_p, dst_p))
+                self.assertTrue(Path(src_p).name.startswith("."))
+                self.assertTrue(Path(src_p).name.endswith(".import.part"))
+                self.assertTrue(Path(src_p).is_file())
+                real_replace(src_p, dst_p)
+
+            with mock.patch("chaos_vr_baker.library_manager.os.replace", side_effect=_spy_replace):
+                res = mgr.import_movie(src)
+            self.assertEqual(res["filename"], "family_movie.mp4")
+            self.assertEqual(len(observed_replace), 1)
+            self.assertEqual(list(movies.glob("*.import.part")), [])
+
+            # Error during replace must leave zero stray .import.part files and no partial target.
+            src2 = root / "broken.mp4"
+            src2.write_bytes(b"DATA")
+            with mock.patch("chaos_vr_baker.library_manager.os.replace", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    mgr.import_movie(src2)
+            self.assertFalse((movies / "broken.mp4").exists())
+            self.assertEqual(list(movies.glob("*.import.part")), [])
+
+    def test_verify_tunnel_health_and_structured_error_feedback(self) -> None:
+        import ssl
+        import threading
+        from chaos_vr_baker.companion_server import (
+            CompanionServer,
+            ensure_pinned_tls_cert,
+            write_tunnel_state,
+        )
+        from chaos_vr_baker.desktop_gui import format_action_error, verify_tunnel_health
+
+        # Structured error feedback classification + redaction
+        err_missing = format_action_error("push movie", FileNotFoundError("Preprocess movie first"))
+        self.assertEqual(err_missing["category"], "MISSING_FILE")
+        self.assertIn("[MISSING_FILE]", err_missing["display"])
+
+        err_pipe = format_action_error("preprocess clip", RuntimeError("ffmpeg nvenc token=secret1234567890 failed"))
+        self.assertEqual(err_pipe["category"], "PIPELINE_ERROR")
+        self.assertNotIn("secret1234567890", err_pipe["display"])
+        self.assertIn("<REDACTED>", err_pipe["display"])
+
+        err_val = format_action_error("import", ValueError("Unsupported video extension"))
+        self.assertEqual(err_val["category"], "INVALID_INPUT")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cert_dir = root / "tls"
+            movies_dir = root / "movies"
+            exp_dir = root / "experiences"
+            movies_dir.mkdir()
+            exp_dir.mkdir()
+
+            # 1. No tunnel configured -> OFF
+            res_off = verify_tunnel_health(cert_dir)
+            self.assertFalse(res_off["ok"])
+            self.assertEqual(res_off["state"], "OFF")
+
+            # 2. DNS failure -> DNS_ERROR
+            write_tunnel_state(cert_dir, "https://nonexistent.invalid", "named", ready=True)
+            with mock.patch("chaos_vr_baker.desktop_gui.socket.getaddrinfo", side_effect=OSError("NXDOMAIN")):
+                res_dns = verify_tunnel_health(cert_dir)
+            self.assertFalse(res_dns["ok"])
+            self.assertEqual(res_dns["state"], "DNS_ERROR")
+            self.assertFalse(res_dns["dns_ok"])
+
+            # 3. Live healthy HTTPS verification against pinned CompanionServer (with server proof)
+            cert_path, _, _ = ensure_pinned_tls_cert(cert_dir, san_ips=["127.0.0.1"])
+            (movies_dir / "demo.mp4").write_bytes(b"MP4")
+            server = CompanionServer(movies_dir, exp_dir, host="127.0.0.1", port=0, cert_dir=cert_dir)
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                write_tunnel_state(cert_dir, f"https://127.0.0.1:{server.port}", "quick", ready=True)
+                client_ctx = ssl.create_default_context(cafile=str(cert_path))
+                client_ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+                res_ok = verify_tunnel_health(cert_dir, ssl_context=client_ctx, timeout_s=5.0)
+                self.assertTrue(res_ok["ok"], f"Expected healthy tunnel, got {res_ok}")
+                self.assertEqual(res_ok["state"], "HEALTHY")
+                self.assertTrue(res_ok["dns_ok"])
+                self.assertTrue(res_ok["https_ok"])
+                self.assertNotIn(server.token, str(res_ok["detail"]))
+                self.assertIn("1 movies", str(res_ok["detail"]))
+
+                # 4. Missing SPKI pin fails closed (and missing token does not mutate disk)
+                pin_path = cert_dir / "spki.sha256"
+                saved_pin = pin_path.read_text(encoding="utf-8")
+                pin_path.unlink()
+                res_no_pin = verify_tunnel_health(cert_dir, ssl_context=client_ctx, timeout_s=5.0)
+                self.assertFalse(res_no_pin["ok"])
+                self.assertEqual(res_no_pin["state"], "MISSING_PIN")
+                pin_path.write_text(saved_pin, encoding="utf-8")
+
+                empty_cert_dir = root / "empty_tls"
+                write_tunnel_state(empty_cert_dir, f"https://127.0.0.1:{server.port}", "quick", ready=True)
+                res_no_tok = verify_tunnel_health(empty_cert_dir, ssl_context=client_ctx, timeout_s=5.0)
+                self.assertFalse(res_no_tok["ok"])
+                self.assertEqual(res_no_tok["state"], "MISSING_TOKEN")
+                self.assertFalse((empty_cert_dir / "token.hex").exists())
+
+                # 5. Missing/tampered server proof fails closed
+                class _FakeResp:
+                    def __init__(self, body_bytes: bytes, hdrs: dict[str, str], status: int = 200) -> None:
+                        self.status = status
+                        self._body = body_bytes
+                        self.headers = hdrs
+                    def read(self, size: int = -1) -> bytes:
+                        return self._body if size < 0 else self._body[:size]
+                    def __enter__(self):
+                        return self
+                    def __exit__(self, *args):
+                        return False
+
+                fake_opener = mock.Mock()
+                fake_opener.open.return_value = _FakeResp(b'{"status":"ok","movies_count":1,"experiences_count":0}', {})
+                with mock.patch("chaos_vr_baker.desktop_gui.urllib.request.build_opener", return_value=fake_opener):
+                    res_no_proof = verify_tunnel_health(cert_dir, ssl_context=client_ctx, timeout_s=5.0)
+                self.assertFalse(res_no_proof["ok"])
+                self.assertEqual(res_no_proof["state"], "PROOF_MISSING")
+
+                fake_opener.open.return_value = _FakeResp(
+                    b'{"status":"ok","movies_count":1,"experiences_count":0}',
+                    {"X-ChaosVR-Server-Proof": "0" * 64},
+                )
+                with mock.patch("chaos_vr_baker.desktop_gui.urllib.request.build_opener", return_value=fake_opener):
+                    res_bad_proof = verify_tunnel_health(cert_dir, ssl_context=client_ctx, timeout_s=5.0)
+                self.assertFalse(res_bad_proof["ok"])
+                self.assertEqual(res_bad_proof["state"], "PROOF_MISMATCH")
+
+                # 6. Malformed counts JSON fails closed as BAD_RESPONSE
+                orig_compute = __import__("chaos_vr_baker.desktop_gui", fromlist=["compute_server_proof"]).compute_server_proof
+                with mock.patch("chaos_vr_baker.desktop_gui.secrets.token_hex", return_value="a" * 32):
+                    valid_proof = orig_compute(server.token, saved_pin.strip().lower(), "a" * 32, "/api/v1/health")
+                    fake_opener.open.return_value = _FakeResp(
+                        b'{"status":"ok","movies_count":"not-an-int","experiences_count":0}',
+                        {"X-ChaosVR-Server-Proof": valid_proof},
+                    )
+                    with mock.patch("chaos_vr_baker.desktop_gui.urllib.request.build_opener", return_value=fake_opener):
+                        res_bad_cnt = verify_tunnel_health(cert_dir, ssl_context=client_ctx, timeout_s=5.0)
+                self.assertFalse(res_bad_cnt["ok"])
+                self.assertEqual(res_bad_cnt["state"], "BAD_RESPONSE")
+            finally:
+                server.shutdown()
+
+            # 7. HTTP 302 redirect MUST NOT be followed (prevents X-ChaosVR-Token leak)
+            from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+            redirect_targets_hit: list[str] = []
+
+            class _RedirectHandler(BaseHTTPRequestHandler):
+                def log_message(self, format: str, *args: object) -> None:
+                    return
+                def do_GET(self) -> None:
+                    if self.path == "/api/v1/health":
+                        self.send_response(302)
+                        self.send_header("Location", "/leaked")
+                        self.end_headers()
+                    else:
+                        redirect_targets_hit.append(self.headers.get("X-ChaosVR-Token", ""))
+                        self.send_response(200)
+                        self.end_headers()
+
+            r_srv = ThreadingHTTPServer(("127.0.0.1", 0), _RedirectHandler)
+            r_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            r_ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+            r_ctx.load_cert_chain(certfile=str(cert_dir / "leaf-cert.pem"), keyfile=str(cert_dir / "leaf-key.pem"))
+            r_srv.socket = r_ctx.wrap_socket(r_srv.socket, server_side=True)
+            r_port = int(r_srv.server_address[1])
+            rt = threading.Thread(target=r_srv.serve_forever, daemon=True)
+            rt.start()
+            try:
+                write_tunnel_state(cert_dir, f"https://127.0.0.1:{r_port}", "quick", ready=True)
+                client_ctx = ssl.create_default_context(cafile=str(cert_dir / "leaf-cert.pem"))
+                client_ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+                res_redir = verify_tunnel_health(cert_dir, ssl_context=client_ctx, timeout_s=5.0)
+                self.assertFalse(res_redir["ok"])
+                self.assertEqual(res_redir["state"], "UNREACHABLE")
+                self.assertEqual(redirect_targets_hit, [])
+            finally:
+                r_srv.shutdown()
+                r_srv.server_close()
+
+            # 8. _verify_tunnel always clears _verifying_tunnel even if verify_tunnel_health raises unexpectedly
+            mod = importlib.import_module("chaos_vr_baker.desktop_gui")
+            app = mod.ChaosVrCompanionApp.__new__(mod.ChaosVrCompanionApp)
+            app._verifying_tunnel = False
+            app.tunnel_indicator_var = mock.Mock()
+            app.status_var = mock.Mock()
+            app.tunnel_indicator_lbl = None
+            app.root = mock.Mock()
+            app.root.after.side_effect = lambda _ms, fn: fn()
+
+            spawned: list[threading.Thread] = []
+            real_thread = threading.Thread
+
+            def _track_t(*args, **kwargs):
+                th = real_thread(*args, **kwargs)
+                spawned.append(th)
+                return th
+
+            with mock.patch("chaos_vr_baker.desktop_gui.threading.Thread", side_effect=_track_t), \
+                 mock.patch("chaos_vr_baker.desktop_gui.verify_tunnel_health", side_effect=RuntimeError("boom")):
+                app._verify_tunnel()
+                self.assertEqual(len(spawned), 1)
+                spawned[0].join(timeout=5.0)
+            self.assertFalse(app._verifying_tunnel)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -15,7 +15,9 @@ import android.widget.ScrollView
 import android.widget.TextView
 import org.automatest.chaosvr.gl.StereoWorldScene
 import org.automatest.chaosvr.gl.WorldTheme
+import org.automatest.chaosvr.media.CardooInputRouter
 import org.automatest.chaosvr.media.ChaosPillar
+import org.automatest.chaosvr.media.CinemaPreferencesState
 import org.automatest.chaosvr.media.CinemaStereoMode
 import org.automatest.chaosvr.media.CompanionMediaItem
 import org.automatest.chaosvr.media.ExperienceCatalog
@@ -48,6 +50,8 @@ class KidHubOverlay(
     private val onToggleSgsr: () -> Unit,
     private val onToggleInterp: () -> Unit,
     private val onCycleSurround: () -> Unit,
+    private val onSeekCinema: (Long) -> Unit = {},
+    private val onTogglePlayPauseCinema: () -> Unit = {},
     private val onPlayVr: () -> Unit,
     private val onToggleExplore: () -> Unit,
     private val onRecenter: () -> Unit,
@@ -320,9 +324,24 @@ class KidHubOverlay(
         sgsrBtn = makePill("SUPER-RES: ON", "#3C8527", "#4ADE32", "#FFFFFF", "cinema_sgsr_btn") { onToggleSgsr() }
         interpBtn = makePill("SMOOTH FPS: ON", "#3C8527", "#4ADE32", "#FFFFFF", "cinema_interp_btn") { onToggleInterp() }
         surroundBtn = makePill("SURROUND: WARM", "#162033", "#64748B", "#FFFFFF", "cinema_surround_btn") { onCycleSurround() }
+        val seekBackBtn = makePill("-15s", "#162033", "#64748B", "#FFFFFF", "cinema_seek_back_btn") {
+            onSeekCinema(-CardooInputRouter.SEEK_STEP_MS)
+        }
+        val playPauseBtn = makePill("PLAY/PAUSE", "#162033", "#4ADE32", "#FFFFFF", "cinema_play_pause_btn") {
+            onTogglePlayPauseCinema()
+        }
+        val seekFwdBtn = makePill("+15s", "#162033", "#64748B", "#FFFFFF", "cinema_seek_fwd_btn") {
+            onSeekCinema(CardooInputRouter.SEEK_STEP_MS)
+        }
         formatRow.addView(viewModeBtn)
         formatRow.addView(gap(6))
         formatRow.addView(stereoBtn)
+        formatRow.addView(gap(6))
+        formatRow.addView(seekBackBtn)
+        formatRow.addView(gap(6))
+        formatRow.addView(playPauseBtn)
+        formatRow.addView(gap(6))
+        formatRow.addView(seekFwdBtn)
         formatRow.addView(gap(6))
         formatRow.addView(sgsrBtn)
         formatRow.addView(gap(6))
@@ -480,6 +499,7 @@ class KidHubOverlay(
         surroundLabel: String,
         downloadProgress: Map<String, Int>,
         preparedLocalMovies: Set<String> = emptySet(),
+        resumePositionsMs: Map<String, Long> = emptyMap(),
     ) {
         companionStatusEnjoy.text = statusText
         companionMoviesList.removeAllViews()
@@ -508,12 +528,14 @@ class KidHubOverlay(
                 }
                 val pct = downloadProgress[m.filename]
                 val dlLabel = if (pct != null && pct in 0..99) "$pct%" else if (pct == 100) "SAVED" else "DOWNLOAD"
+                val resumeMs = resumePositionsMs[CinemaPreferencesState.normalizeKey(m.filename)] ?: 0L
+                val streamLabel = if (resumeMs > 0L) "RESUME ${CinemaPreferencesState.formatTimeMs(resumeMs)}" else "STREAM"
                 row.addView(info)
                 if (!m.enhanced) {
                     row.addView(makeSmallBtn("ENHANCE 3D", "#162033", "movie_enhance_${m.id}") { onEnhanceMovie(m) })
                     row.addView(gap(5))
                 }
-                row.addView(makeSmallBtn("STREAM", "#3C8527", "movie_stream_${m.id}") { onStreamMovie(m) })
+                row.addView(makeSmallBtn(streamLabel, "#3C8527", "movie_stream_${m.id}") { onStreamMovie(m) })
                 row.addView(gap(5))
                 row.addView(makeSmallBtn(dlLabel, "#162033", "movie_dl_${m.id}") { onDownloadMovie(m) })
                 companionMoviesList.addView(row)
@@ -523,8 +545,14 @@ class KidHubOverlay(
         localMoviesRow.removeAllViews()
         for (loc in localMovies) {
             val isReady = preparedLocalMovies.contains(loc.videoFile.name)
+            val resumeMs = resumePositionsMs[CinemaPreferencesState.normalizeKey(loc.videoFile.name)] ?: 0L
+            val playLabel = if (resumeMs > 0L) {
+                "RESUME ${CinemaPreferencesState.formatTimeMs(resumeMs)}: ${loc.title}"
+            } else {
+                "PLAY: ${loc.title} [${loc.detectedStereoMode.label}]"
+            }
             localMoviesRow.addView(
-                makeSmallBtn("PLAY: ${loc.title} [${loc.detectedStereoMode.label}]", "#0F172A", "local_movie_${loc.title}") {
+                makeSmallBtn(playLabel, "#0F172A", "local_movie_${loc.title}") {
                     onSelectLocalMovie(loc)
                 },
             )
