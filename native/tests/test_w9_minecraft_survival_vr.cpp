@@ -49,6 +49,18 @@ int main() {
         stepPlayerKinematics60Hz(walker, 1.0f, 0.0f, false, true);
     }
     CVR_CHECK(!walker.on_ground && walker.x > 1.0f && walker.y < 65.0f);
+    // Re-enter [0, 1] x [0, 1] horizontally from below y = 65.0f; must keep falling instead of snapping upward.
+    SurvivalPlayerState reenter{};
+    reenter.sneaking = false;
+    for (int i = 0; i < 15; ++i) {
+        stepPlayerKinematics60Hz(reenter, 1.0f, 0.0f, false, true);
+    }
+    CVR_CHECK(!reenter.on_ground && reenter.x > 1.0f && reenter.y < 65.0f);
+    const float fallen_y = reenter.y;
+    for (int i = 0; i < 15; ++i) {
+        stepPlayerKinematics60Hz(reenter, -1.0f, 0.0f, false, true);
+    }
+    CVR_CHECK(reenter.x >= 0.0f && reenter.x <= 1.0f && !reenter.on_ground && reenter.y < fallen_y && reenter.y < 65.0f);
 
     // 6. Creeper 30-tick swell explodes at <= 3m, defuses > 7m, ignores NaN/negative distance.
     CreeperFuseState creeper{};

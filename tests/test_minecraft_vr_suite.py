@@ -27,7 +27,6 @@ from chaos_vr_baker.vivecraft_rog_streamer import (
     HOST_THERMAL_MAX_C,
     HOST_VRAM_CEILING_MIB,
     OPENTRACK_UDP_STRUCT,
-    ROG_VRAM_GUARD_MIB,
     ImuHeadQuat,
     generate_opentrack_udp_profile_ini,
     pack_opentrack_udp_packet,
@@ -194,7 +193,7 @@ class MinecraftVrSuiteTests(unittest.TestCase):
         self.assertEqual(plan["thermal_gate_error"], HOST_THERMAL_GATE_TRIPPED)
         self.assertFalse(plan["prefer_gpusched"])
         self.assertEqual(plan["pauses_service"], "llama-coder.service")
-        self.assertLessEqual(int(plan["projected_vram_mib"]), ROG_VRAM_GUARD_MIB)
+        self.assertLessEqual(int(plan["projected_vram_mib"]), HOST_VRAM_CEILING_MIB)
 
     def test_rog_gpu_session_rejects_vram_overflow_and_invalid_types(self) -> None:
         with self.assertRaises(ValueError):
@@ -245,6 +244,9 @@ class MinecraftVrSuiteTests(unittest.TestCase):
                 self.assertAlmostEqual(pose["roll_deg"], 0.0, places=4)
         big = unpack_opentrack_udp_packet(pack_opentrack_udp_packet(ImuHeadQuat(0.0, 1e200, 0.0, 1e200)))
         self.assertAlmostEqual(big["yaw_deg"], 90.0, places=3)
+        for extreme_yaw in (1e308, -1e308, 360.1, -360.1):
+            with self.assertRaises(ValueError):
+                pack_opentrack_udp_packet(ImuHeadQuat(0.0, 0.0, 0.0, 1.0), yaw_zero_deg=extreme_yaw)
 
     def test_rollback_trapped_launcher_restores_llama_coder_on_exit(self) -> None:
         script = render_rollback_trapped_vivecraft_script(4242)

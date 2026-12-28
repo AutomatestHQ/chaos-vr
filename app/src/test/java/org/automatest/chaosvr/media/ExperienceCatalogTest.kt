@@ -84,4 +84,49 @@ class ExperienceCatalogTest {
         assertNull(ExperienceCatalog.matchLocalFile(ExperienceCatalog.ALL_EXPERIENCES.last(), listOf(local)))
         assertNull(ExperienceCatalog.matchCompanionItem(ExperienceCatalog.ALL_EXPERIENCES.last(), listOf(remote)))
     }
+
+    @Test
+    fun matchLocalFileVerifiedPrefersExactValidFileOverEarlierTruncatedPrefix() {
+        val coaster = ExperienceCatalog.ALL_EXPERIENCES[0]
+        val truncatedEarlier = LocalMovieItem(
+            title = "Old Coaster",
+            videoFile = File("/tmp/01-aaa-old.mp4"),
+            sidecarFile = null,
+            detectedStereoMode = CinemaStereoMode.VR360_SBS,
+            sizeBytes = 100L,
+        )
+        val validExact = LocalMovieItem(
+            title = "Hyper Coaster",
+            videoFile = File("/tmp/01-hyper-rollercoaster.mp4"),
+            sidecarFile = null,
+            detectedStereoMode = CinemaStereoMode.VR360_SBS,
+            sizeBytes = 1024L,
+        )
+        // Alphabetically sorted list places truncated 01-aaa-old.mp4 first
+        val matched = ExperienceCatalog.matchLocalFileVerified(
+            coaster,
+            listOf(truncatedEarlier, validExact),
+            preferredFilename = "01-hyper-rollercoaster.mp4",
+            expectedSizeBytes = 1024L,
+        )
+        assertEquals(validExact.videoFile.name, matched?.videoFile?.name)
+
+        // Even without preferredFilename, prefix fallback skips truncated file
+        val prefixMatched = ExperienceCatalog.matchLocalFileVerified(
+            coaster,
+            listOf(truncatedEarlier, validExact),
+            expectedSizeBytes = 1024L,
+        )
+        assertEquals(validExact.videoFile.name, prefixMatched?.videoFile?.name)
+
+        // Only truncated file -> returns null (must re-download)
+        assertNull(
+            ExperienceCatalog.matchLocalFileVerified(
+                coaster,
+                listOf(truncatedEarlier),
+                preferredFilename = "01-hyper-rollercoaster.mp4",
+                expectedSizeBytes = 1024L,
+            ),
+        )
+    }
 }

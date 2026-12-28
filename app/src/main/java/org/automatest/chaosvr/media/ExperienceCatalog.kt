@@ -60,6 +60,35 @@ object ExperienceCatalog {
         }
     }
 
+    /**
+     * Prefers an exact filename match verified against [expectedSizeBytes] before falling back
+     * to a verified curated prefix match, preventing a lexicographically earlier truncated file
+     * from shadowing a valid download.
+     */
+    fun matchLocalFileVerified(
+        item: VrExperienceItem,
+        localFiles: List<LocalMovieItem>,
+        preferredFilename: String? = null,
+        expectedSizeBytes: Long = 0L,
+    ): LocalMovieItem? {
+        if (item.isBuiltInProcedural) return null
+        if (!preferredFilename.isNullOrBlank()) {
+            val exact = localFiles.firstOrNull {
+                it.videoFile.name.equals(preferredFilename, ignoreCase = true)
+            }
+            if (exact != null && DownloadProgressFormatter.isExistingFileReady(true, exact.sizeBytes, expectedSizeBytes)) {
+                return exact
+            }
+        }
+        val prefix = item.id.lowercase()
+        val numPrefix = "%02d-".format(item.index)
+        return localFiles.firstOrNull {
+            val fname = it.videoFile.name.lowercase()
+            (fname.startsWith(prefix) || fname.startsWith(numPrefix)) &&
+                DownloadProgressFormatter.isExistingFileReady(true, it.sizeBytes, expectedSizeBytes)
+        }
+    }
+
     fun matchCompanionItem(item: VrExperienceItem, remoteItems: List<CompanionMediaItem>): CompanionMediaItem? {
         if (item.isBuiltInProcedural) return null
         val prefix = item.id.lowercase()

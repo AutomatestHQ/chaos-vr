@@ -244,8 +244,10 @@ inline void stepPlayerKinematics60Hz(
     if (!p.on_ground) {
         p.vy += gravity * dt;
     }
+    const float prev_y = p.y;
     p.y += p.vy * dt;
-    if (p.y <= 65.0f && over_support) {
+    const bool can_land = !platform_only_unit_square || (prev_y >= 65.0f && p.vy <= 0.0f);
+    if (p.y <= 65.0f && over_support && can_land) {
         p.y = 65.0f;
         p.vy = 0.0f;
         p.on_ground = true;
