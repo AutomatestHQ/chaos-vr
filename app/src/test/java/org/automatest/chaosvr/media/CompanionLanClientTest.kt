@@ -89,4 +89,22 @@ class CompanionLanClientTest {
         assertEquals(32, CompanionLanClient.hexToBytes(pin).size)
         assertEquals(0, CompanionLanClient.parseCatalogJson("[]").movies.size)
     }
+
+    @Test
+    fun createTunnelSslContextUsesTls13AndInitializesTunnelClient() {
+        val ctx = CompanionLanClient.createTunnelSslContext()
+        assertEquals("TLSv1.3", ctx.protocol)
+        assertNotNull(ctx.socketFactory)
+
+        val cfg = CompanionPairingConfig(
+            host = "192.168.100.25",
+            port = 8765,
+            spkiPinHex = pin,
+            token = "abcdef0123456789abcdef0123456789",
+            tunnelUrl = "https://demo-vr.trycloudflare.com",
+        )
+        val client = CompanionLanClient(cfg)
+        assertEquals("LAN", client.activeTransportLabel())
+        assertFalse(client.isUsingTunnel())
+    }
 }

@@ -728,10 +728,10 @@ class MainActivity : Activity() {
                     hubOverlay.hideHint()
                     syncHubData()
                 }
-            } catch (_: Throwable) {
+            } catch (err: Throwable) {
                 runOnUiThread {
                     session.setCompanionState(client.config, CompanionCatalog(emptyList(), emptyList()))
-                    companionStatusText = "Companion offline (${client.config.host}:${client.config.port})"
+                    companionStatusText = "Companion offline (${client.config.host}:${client.config.port}) [${err.javaClass.simpleName}]"
                     syncHubData()
                 }
             }

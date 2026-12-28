@@ -113,12 +113,7 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
         init(null, arrayOf(DualPinSpkiTrustManager(pinBytes, pinBytes)), null)
     }
     private val tunnelSslContext: SSLContext? = config.normalizedTunnelUrl()?.let {
-        val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
-            init(null as java.security.KeyStore?)
-        }
-        SSLContext.getInstance(DualPinSpkiTrustManager.REQUIRED_TLS_PROTOCOL).apply {
-            init(null, tmf.trustManagers, null)
-        }
+        createTunnelSslContext()
     }
     private val lanHostnameVerifier = HostnameVerifier { hostname, _ ->
         hostname.equals(config.host, ignoreCase = true) ||
@@ -322,6 +317,27 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
 
     companion object {
         internal val DEFAULT_RETRY_BACKOFF_MS = longArrayOf(150L, 350L)
+
+        /**
+         * Builds the isolated TLSv1.3 SSLContext for the Internet Tunnel.
+         * Explicitly loads Android's read-only system trust store ("AndroidCAStore") so
+         * Conscrypt's NetworkSecurityConfigProvider does not return 0 trust anchors from the
+         * app's COPPA zero-egress network_security_config.xml (<trust-anchors />).
+         * Falls back to null (JVM cacerts) only on non-Android host JVMs.
+         */
+        internal fun createTunnelSslContext(): SSLContext {
+            val caStore = try {
+                java.security.KeyStore.getInstance("AndroidCAStore").apply { load(null) }
+            } catch (_: Throwable) {
+                null
+            }
+            val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
+                init(caStore)
+            }
+            return SSLContext.getInstance(DualPinSpkiTrustManager.REQUIRED_TLS_PROTOCOL).apply {
+                init(null, tmf.trustManagers, null)
+            }
+        }
 
         /**
          * Retries transient I/O / 5xx failures up to maxRetries with bounded backoff while
