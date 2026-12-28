@@ -78,6 +78,14 @@ class DownloadProgressTest {
         val multiMixed = mapOf("a.mp4" to known, "b.mp4" to unknown)
         assertNotNull(DownloadProgressFormatter.formatBanner(multiMixed))
         assertTrue(DownloadProgressFormatter.formatBanner(multiMixed)!!.startsWith("Downloading 2 items • "))
+        val multiClamp = mapOf(
+            "a.mp4" to known.copy(bytesDownloaded = 20L * mib, totalBytes = 20L * mib, percent = 99),
+            "b.mp4" to known.copy(bytesDownloaded = 30L * mib, totalBytes = 30L * mib, percent = 99),
+        )
+        assertEquals(
+            "Downloading 2 items • 99% • 50.0 / 50.0 MB",
+            DownloadProgressFormatter.formatBanner(multiClamp),
+        )
     }
 
     @Test
@@ -193,6 +201,9 @@ class DownloadProgressTest {
                 knownItem.copy(filename = "http404.mp4") to { url ->
                     FakeHttpsURLConnection(url, statusCode = 404)
                 },
+                knownItem.copy(filename = "hdr_mismatch.mp4", sizeBytes = 4000L) to { url ->
+                    FakeHttpsURLConnection(url, statusCode = 200, bodyBytes = ByteArray(2000) { 1 }, declaredContentLength = 2000L)
+                },
             )
             for ((failItem, factory) in failCases) {
                 nextConn = factory
@@ -207,6 +218,17 @@ class DownloadProgressTest {
                 assertTrue("never emit 100% for ${failItem.filename}", snaps.none { it.percent == 100 })
                 assertTrue("no .part files after ${failItem.filename}", dir.listFiles().orEmpty().none { it.name.endsWith(".part") })
             }
+
+            // Fallback to declaredContentLength when catalog sizeBytes <= 0.
+            nextConn = { url ->
+                FakeHttpsURLConnection(url, statusCode = 200, bodyBytes = ByteArray(2048) { 2 }, declaredContentLength = 2048L)
+            }
+            val hdrSnaps = mutableListOf<DownloadProgressSnapshot>()
+            client.downloadFileWithProgress(knownItem.copy(filename = "hdr_fallback.mp4", sizeBytes = -1L), dir) { hdrSnaps += it }
+            assertEquals(2048L, hdrSnaps.first().totalBytes)
+            assertEquals(0, hdrSnaps.first().percent)
+            assertEquals(100, hdrSnaps.last().percent)
+            assertEquals(2048L, hdrSnaps.last().bytesDownloaded)
         } finally {
             dir.deleteRecursively()
         }

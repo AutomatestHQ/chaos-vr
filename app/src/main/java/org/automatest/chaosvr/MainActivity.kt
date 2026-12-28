@@ -100,7 +100,9 @@ class MainActivity : Activity() {
     private val catalogFetchEpoch = AtomicLong(0L)
     private val downloadProgress = ConcurrentHashMap<String, DownloadProgressSnapshot>()
     private val downloadErrors = ConcurrentHashMap<String, String>()
-    private val activeDownloads = ConcurrentHashMap.newKeySet<String>()
+    private val activeDownloads = ConcurrentHashMap<String, Long>()
+    private val downloadEpoch = AtomicLong(0L)
+    private val downloadAttemptSeq = AtomicLong(0L)
     private var isActivityResumed = false
     private var headsetProximityNear = false
     private var lastKeepScreenOn: Boolean? = null
@@ -1088,10 +1090,13 @@ class MainActivity : Activity() {
 
     private fun startCompanionDownload(item: CompanionMediaItem, destDir: File) {
         val client = companionClient ?: return
+        if (item.filename.contains('\\')) return
         val safeName = File(item.filename).name
         if (safeName.isEmpty() || safeName == "." || safeName == "..") return
         val dlKey = DownloadProgressFormatter.downloadKey(item.kind, safeName)
-        if (!activeDownloads.add(dlKey)) return
+        val attemptId = downloadAttemptSeq.incrementAndGet()
+        if (activeDownloads.putIfAbsent(dlKey, attemptId) != null) return
+        val dlEpoch = downloadEpoch.get()
         downloadErrors.remove(dlKey)
         downloadProgress[dlKey] = DownloadProgressSnapshot(
             bytesDownloaded = 0L,
@@ -1106,15 +1111,20 @@ class MainActivity : Activity() {
         ioPool.execute {
             try {
                 client.downloadFileWithProgress(item, destDir) { snap ->
+                    if (downloadEpoch.get() != dlEpoch || companionClient !== client) return@downloadFileWithProgress
                     downloadProgress[dlKey] = snap
                     runOnUiThread {
-                        if (!isFinishing && !isDestroyed && ::hubOverlay.isInitialized) {
+                        if (!isFinishing && !isDestroyed && ::hubOverlay.isInitialized &&
+                            downloadEpoch.get() == dlEpoch && companionClient === client
+                        ) {
                             hubOverlay.updateDownloadProgressOnly(downloadProgress.toMap(), downloadErrors.toMap())
                         }
                     }
                 }
                 runOnUiThread {
-                    if (!isFinishing && !isDestroyed) {
+                    if (!isFinishing && !isDestroyed &&
+                        downloadEpoch.get() == dlEpoch && companionClient === client
+                    ) {
                         refreshLocalLibraries()
                         if (::hubOverlay.isInitialized) {
                             hubOverlay.showHint("Saved ${item.title}")
@@ -1124,19 +1134,28 @@ class MainActivity : Activity() {
                 }
             } catch (err: Throwable) {
                 val tag = CompanionLanClient.redactedErrorTag(err)
-                downloadErrors[dlKey] = tag
-                downloadProgress.remove(dlKey)
-                activeDownloads.remove(dlKey)
-                runOnUiThread {
-                    if (!isFinishing && !isDestroyed && ::hubOverlay.isInitialized) {
-                        hubOverlay.showHint("Download failed $tag — ${item.title}") {
-                            startCompanionDownload(item, destDir)
+                val stillSameServer = downloadEpoch.get() == dlEpoch && companionClient === client
+                if (stillSameServer) {
+                    downloadErrors[dlKey] = tag
+                    downloadProgress.remove(dlKey)
+                }
+                activeDownloads.remove(dlKey, attemptId)
+                if (stillSameServer) {
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed && ::hubOverlay.isInitialized &&
+                            downloadEpoch.get() == dlEpoch && companionClient === client
+                        ) {
+                            hubOverlay.showHint("Download failed $tag — ${item.title}") {
+                                if (downloadEpoch.get() == dlEpoch && companionClient === client) {
+                                    startCompanionDownload(item, destDir)
+                                }
+                            }
+                            hubOverlay.updateDownloadProgressOnly(downloadProgress.toMap(), downloadErrors.toMap())
                         }
-                        hubOverlay.updateDownloadProgressOnly(downloadProgress.toMap(), downloadErrors.toMap())
                     }
                 }
             } finally {
-                activeDownloads.remove(dlKey)
+                activeDownloads.remove(dlKey, attemptId)
                 runOnUiThread {
                     if (!isFinishing && !isDestroyed) {
                         syncKeepScreenOn()
@@ -1267,6 +1286,7 @@ class MainActivity : Activity() {
             prev.host.equals(cfg.host, ignoreCase = true) &&
             prev.port == cfg.port
         if (!sameServer) {
+            downloadEpoch.incrementAndGet()
             downloadProgress.clear()
             downloadErrors.clear()
         }
@@ -1282,6 +1302,7 @@ class MainActivity : Activity() {
             .commit()
         catalogFetchEpoch.incrementAndGet()
         catalogFetchInFlight = false
+        downloadEpoch.incrementAndGet()
         companionClient = null
         downloadProgress.clear()
         downloadErrors.clear()
@@ -1343,7 +1364,11 @@ class MainActivity : Activity() {
         downloadProgress.entries.removeIf { (key, snap) ->
             if (snap.percent < 100) return@removeIf false
             val name = key.substringAfter('/').lowercase()
-            if (snap.kind.equals("experiences", ignoreCase = true)) name !in localExpNames else name !in localMovieNames
+            if (key.substringBefore('/') == "experiences") name !in localExpNames else name !in localMovieNames
+        }
+        downloadErrors.entries.removeIf { (key, _) ->
+            val name = key.substringAfter('/').lowercase()
+            if (key.substringBefore('/') == "experiences") name in localExpNames else name in localMovieNames
         }
         if (::hubOverlay.isInitialized) {
             syncHubData()
