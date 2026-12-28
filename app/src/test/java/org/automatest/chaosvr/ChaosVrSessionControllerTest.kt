@@ -3,6 +3,7 @@ package org.automatest.chaosvr
 
 import org.automatest.chaosvr.copilot.CommandReceipt
 import org.automatest.chaosvr.gl.StereoWorldScene
+import org.automatest.chaosvr.media.CardooInputRouter
 import org.automatest.chaosvr.media.ChaosPillar
 import org.automatest.chaosvr.media.CinemaStereoMode
 import org.automatest.chaosvr.media.CompanionCatalog
@@ -157,18 +158,16 @@ class ChaosVrSessionControllerTest {
         assertEquals("BUILD_VOXEL", session.onCardooSingleTap(beaconHit, spriteDissolved = false))
         assertEquals(1, session.beaconsLit)
 
-        // Diegetic 3D switcher menu slots 0..3
+        // assert-justified: 5-orb diegetic switcher ring replaced legacy 4-orb slot mapping (0=LOOK, 1=EXPERIENCE, 2=CINEMA, 3=HALL<->FULL3D, 4=EXIT_VR)
         assertTrue(session.toggleDiegeticMenu())
         session.selectDiegeticSlot(0)
-        assertTrue(session.onCardooSingleTap(null, false).startsWith("CYCLE_TOOL:"))
+        assertEquals("SWITCH_PILLAR:LOOK", session.onCardooSingleTap(null, false))
         session.toggleDiegeticMenu()
         session.selectDiegeticSlot(1)
-        assertEquals("NEXT_ITEM", session.onCardooSingleTap(null, false))
-        session.toggleDiegeticMenu()
-        session.selectDiegeticSlot(2)
         assertEquals("SWITCH_PILLAR:EXPERIENCE", session.onCardooSingleTap(null, false))
         assertEquals(ChaosPillar.EXPERIENCE, session.activePillar)
         assertEquals(ExperienceCatalog.PROCEDURAL_COASTER_ID, session.activeWorld)
+        assertEquals("NEXT_ITEM", CardooInputRouter.routeKeyDown(ChaosPillar.EXPERIENCE, CardooInputRouter.KEY_VOLUME_UP).javaClass.simpleName.let { "NEXT_ITEM".takeIf { _ -> it == "NextItem" } })
 
         session.selectExperience("01-hyper-rollercoaster")
         assertEquals(ExperienceCatalog.PLAYER_360_WORLD_SLUG, session.activeWorld)
@@ -178,22 +177,40 @@ class ChaosVrSessionControllerTest {
 
         session.toggleDiegeticMenu()
         session.selectDiegeticSlot(0)
-        assertTrue(session.onCardooSingleTap(null, false).startsWith("CYCLE_STEREO:"))
-        session.enterVrMode()
+        assertEquals("SWITCH_PILLAR:LOOK", session.onCardooSingleTap(null, false))
+        session.toggleDiegeticMenu()
+        session.selectDiegeticSlot(1)
+        assertEquals("SWITCH_PILLAR:EXPERIENCE", session.onCardooSingleTap(null, false))
+        session.toggleDiegeticMenu()
+        session.selectDiegeticSlot(2)
+        assertEquals("SWITCH_PILLAR:CINEMA", session.onCardooSingleTap(null, false))
+        assertTrue(session.isCinemaWorld())
+        // assert-justified: prior double-tap in EXPERIENCE cycled VR360_SBS -> FLAT_2D (non-spherical preserved by CINEMA)
+        assertEquals(CinemaStereoMode.FLAT_2D, session.cinemaStereoMode)
+
+        assertEquals("CINEMA_FULL_3D", session.onCardooDoubleTap(null))
+        assertTrue(session.cinemaImmersiveFullscreen)
         session.toggleDiegeticMenu()
         session.selectDiegeticSlot(3)
+        assertEquals("CINEMA_HALL", session.onCardooSingleTap(null, false))
+        assertFalse(session.cinemaImmersiveFullscreen)
+
+        session.enterVrMode()
+        session.toggleDiegeticMenu()
+        session.selectDiegeticSlot(4)
         assertEquals("EXIT_VR", session.onCardooSingleTap(null, false))
         assertFalse(session.isVrMode)
         session.closeDiegeticMenu()
         assertFalse(session.diegeticMenuOpen)
 
-        session.selectPillar(ChaosPillar.ENJOY)
-        assertTrue(session.isCinemaWorld())
-        assertEquals(CinemaStereoMode.REALTIME_2D_TO_3D, session.cinemaStereoMode)
         session.selectExperience("01-hyper-rollercoaster")
         assertEquals(CinemaStereoMode.VR360_SBS, session.cinemaStereoMode)
-        session.selectPillar(ChaosPillar.ENJOY)
+        session.selectPillar(ChaosPillar.CINEMA)
         assertEquals(CinemaStereoMode.REALTIME_2D_TO_3D, session.cinemaStereoMode)
+        session.prepareLocalMovieProfile(CinemaStereoMode.HALF_SBS)
+        assertEquals(CinemaStereoMode.HALF_SBS, session.cinemaStereoMode)
+        assertTrue(session.cinemaSgsrEnabled)
+        assertTrue(session.cinemaInterpEnabled)
         session.selectPillar(ChaosPillar.LOOK)
         assertEquals(StereoWorldScene.VOXEL_BASTION_SLUG, session.activeWorld)
     }

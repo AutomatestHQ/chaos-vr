@@ -57,6 +57,7 @@ class ChaosVrGlRenderer(
             field = value.coerceIn(0f, 1.5f)
         }
     @Volatile var cinemaPlayingVideo: Boolean = false
+    @Volatile var cinemaImmersiveFullscreen: Boolean = false
     @Volatile var diegeticMenuOpen: Boolean = false
     @Volatile var gazedDiegeticSlot: Int = 0
         private set
@@ -116,6 +117,8 @@ class ChaosVrGlRenderer(
     private var hudVbo = 0
     private var cinemaScreenVbo = 0
     private var cinemaScreenVertCount = 0
+    private var immersiveFullScreenVbo = 0
+    private var immersiveFullScreenVertCount = 0
 
     // Real-time VR Cinema OES surface & ping-pong RGBA8 history FBOs for motion-compensated interpolation.
     private var videoOesTex = 0
@@ -205,9 +208,12 @@ class ChaosVrGlRenderer(
 
         skyVbo = uploadFloatArray(floatArrayOf(-1f, -1f, 3f, -1f, -1f, 3f))
         hudVbo = uploadFloatArray(floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, -1f, 1f, 1f, -1f, 1f))
-        val screenVerts = buildCurvedCinemaScreenMesh()
+        val screenVerts = buildCurvedCinemaScreenMesh(fullscreen = false)
         cinemaScreenVbo = uploadFloatArray(screenVerts)
         cinemaScreenVertCount = screenVerts.size / 5
+        val fullScreenVerts = buildCurvedCinemaScreenMesh(fullscreen = true)
+        immersiveFullScreenVbo = uploadFloatArray(fullScreenVerts)
+        immersiveFullScreenVertCount = fullScreenVerts.size / 5
         val sphereVerts = buildSphereMesh(32, 16, fullSphere = true)
         sphere360Vbo = uploadFloatArray(sphereVerts)
         sphere360VertCount = sphereVerts.size / 5
@@ -434,6 +440,21 @@ class ChaosVrGlRenderer(
         // Dedicated 360/VR180 spherical playback skips theater geometry entirely for max immersion & FPS.
         if (activeWorldSlug == ExperienceCatalog.PLAYER_360_WORLD_SLUG) {
             drawSphericalExperience(eyeOffsetM, timeS, frameBlend)
+            if (diegeticMenuOpen) drawDiegeticSwitcherRing(timeS, eyeOffsetM)
+            if (showReticle) drawEyeOverlay(gazeHot = diegeticMenuOpen)
+            GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
+            return
+        }
+
+        // Immersive Full-Screen 3D Movie Mode: hides Cinema Hall geometry and fills full stereo FOV.
+        if (currentScene.theme.slug == CINEMA_WORLD_SLUG && cinemaImmersiveFullscreen &&
+            immersiveFullScreenVbo != 0 && immersiveFullScreenVertCount > 0
+        ) {
+            GLES30.glClearColor(0f, 0f, 0f, 1f)
+            GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT or GLES30.GL_DEPTH_BUFFER_BIT)
+            GLES30.glDisable(GLES30.GL_DEPTH_TEST)
+            drawCinemaScreen(eyeOffsetM, timeS, frameBlend, fullscreen = true)
+            GLES30.glEnable(GLES30.GL_DEPTH_TEST)
             if (diegeticMenuOpen) drawDiegeticSwitcherRing(timeS, eyeOffsetM)
             if (showReticle) drawEyeOverlay(gazeHot = diegeticMenuOpen)
             GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
@@ -737,7 +758,7 @@ class ChaosVrGlRenderer(
         return (elapsed / estVideoIntervalNs.coerceAtLeast(10_000_000f)).coerceIn(0f, 1f)
     }
 
-    private fun drawCinemaScreen(eyeOffsetM: Float, timeS: Float, frameBlend: Float) {
+    private fun drawCinemaScreen(eyeOffsetM: Float, timeS: Float, frameBlend: Float, fullscreen: Boolean = false) {
         Matrix.setIdentityM(modelMatrix, 0)
         Matrix.multiplyMM(mvpMatrix, 0, viewMatrix, 0, modelMatrix, 0)
         Matrix.multiplyMM(mvpMatrix, 0, projMatrix, 0, mvpMatrix, 0)
@@ -767,13 +788,15 @@ class ChaosVrGlRenderer(
         GLES30.glUniform1i(GLES30.glGetUniformLocation(cinemaScreenProgram, "uHasVideo"), if (hasValidVideoFrame && cinemaPlayingVideo) 1 else 0)
         GLES30.glUniform1f(GLES30.glGetUniformLocation(cinemaScreenProgram, "uTime"), timeS)
 
+        val targetVbo = if (fullscreen) immersiveFullScreenVbo else cinemaScreenVbo
+        val targetVerts = if (fullscreen) immersiveFullScreenVertCount else cinemaScreenVertCount
         val stride = 5 * 4
-        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, cinemaScreenVbo)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, targetVbo)
         GLES30.glEnableVertexAttribArray(0)
         GLES30.glVertexAttribPointer(0, 3, GLES30.GL_FLOAT, false, stride, 0)
         GLES30.glEnableVertexAttribArray(1)
         GLES30.glVertexAttribPointer(1, 2, GLES30.GL_FLOAT, false, stride, 12)
-        GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, cinemaScreenVertCount)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, targetVerts)
         GLES30.glDisableVertexAttribArray(0)
         GLES30.glDisableVertexAttribArray(1)
     }
@@ -829,7 +852,7 @@ class ChaosVrGlRenderer(
     private fun drawDiegeticSwitcherRing(timeS: Float, eyeOffsetM: Float) {
         if (diegeticOrbVbo == 0 || diegeticOrbVertCount == 0) return
         val dist = 2.6f
-        val yawAngles = floatArrayOf(-0.45f, -0.15f, 0.15f, 0.45f)
+        val yawAngles = floatArrayOf(-0.56f, -0.28f, 0.0f, 0.28f, 0.56f)
         val mvpLoc = GLES30.glGetUniformLocation(worldProgram, "uMvp")
         val modelLoc = GLES30.glGetUniformLocation(worldProgram, "uModel")
         val pulseLoc = GLES30.glGetUniformLocation(worldProgram, "uPulse")
@@ -838,7 +861,7 @@ class ChaosVrGlRenderer(
 
         var bestSlot = 0
         var bestDot = -2f
-        for (i in 0..3) {
+        for (i in yawAngles.indices) {
             val a = yawAngles[i]
             val ox = camPos[0] + sin(a) * dist
             val oy = camPos[1] - 0.55f + sin(timeS * 2.5f + i) * 0.04f
@@ -904,14 +927,14 @@ class ChaosVrGlRenderer(
         return out
     }
 
-    private fun buildCurvedCinemaScreenMesh(): FloatArray {
-        val segments = 16
-        val radius = 13.55f
+    private fun buildCurvedCinemaScreenMesh(fullscreen: Boolean): FloatArray {
+        val segments = if (fullscreen) 24 else 16
+        val radius = if (fullscreen) 6.5f else 13.55f
         val centerZ = 3.5f
-        val angMin = -0.39f
-        val angMax = 0.39f
-        val yMin = 1.15f
-        val yMax = 6.45f
+        val angMin = if (fullscreen) -0.95f else -0.39f
+        val angMax = if (fullscreen) 0.95f else 0.39f
+        val yMin = if (fullscreen) -1.2f else 1.15f
+        val yMax = if (fullscreen) 5.4f else 6.45f
         val out = FloatArray(segments * 6 * 5)
         var k = 0
         for (i in 0 until segments) {

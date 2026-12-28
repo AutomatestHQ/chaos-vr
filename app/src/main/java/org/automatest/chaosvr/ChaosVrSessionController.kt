@@ -89,6 +89,8 @@ class ChaosVrSessionController {
         private set
     var cinemaSurroundPreset: Int = 1 // 0=DRY, 1=WARM, 2=HALL
         private set
+    var cinemaImmersiveFullscreen: Boolean = false
+        private set
     var cinemaNowPlaying: String? = null
         private set
     var cinemaPlaying: Boolean = false
@@ -239,7 +241,7 @@ class ChaosVrSessionController {
             } else {
                 ExperienceCatalog.PLAYER_360_WORLD_SLUG
             }
-            ChaosPillar.ENJOY -> {
+            ChaosPillar.CINEMA -> {
                 activeWorld = CINEMA_WORLD_SLUG
                 if (cinemaStereoMode.isSpherical) {
                     cinemaStereoMode = CinemaStereoMode.REALTIME_2D_TO_3D
@@ -300,31 +302,32 @@ class ChaosVrSessionController {
     }
 
     fun selectDiegeticSlot(slot: Int) {
-        diegeticSelectedSlot = slot.coerceIn(0, 3)
+        diegeticSelectedSlot = slot.coerceIn(0, 4)
     }
 
     /**
      * Maps a single CardoO Action Button tap in zero-HUD VR mode.
-     * Returns a typed action string for MainActivity to trigger audio/video/GL feedback.
+     * 5-orb diegetic ring: 0=LOOK, 1=EXPERIENCE, 2=CINEMA, 3=HALL<->FULL3D, 4=EXIT_VR.
      */
     fun onCardooSingleTap(gazedVoxel: VoxelHit?, spriteDissolved: Boolean): String {
         if (diegeticMenuOpen) {
             diegeticMenuOpen = false
             return when (diegeticSelectedSlot) {
                 0 -> {
-                    if (activePillar == ChaosPillar.LOOK) {
-                        val all = BastionSlot.values()
-                        activeSlot = all[(activeSlot.ordinal + 1) % all.size]
-                        "CYCLE_TOOL:${activeSlot.name}"
-                    } else {
-                        "CYCLE_STEREO:${cycleCinemaStereoMode().label}"
-                    }
-                }
-                1 -> "NEXT_ITEM"
-                2 -> {
-                    val all = ChaosPillar.values()
-                    selectPillar(all[(activePillar.ordinal + 1) % all.size])
+                    selectPillar(ChaosPillar.LOOK)
                     "SWITCH_PILLAR:${activePillar.title}"
+                }
+                1 -> {
+                    selectPillar(ChaosPillar.EXPERIENCE)
+                    "SWITCH_PILLAR:${activePillar.title}"
+                }
+                2 -> {
+                    selectPillar(ChaosPillar.CINEMA)
+                    "SWITCH_PILLAR:${activePillar.title}"
+                }
+                3 -> {
+                    val full = toggleCinemaImmersiveFullscreen()
+                    if (full) "CINEMA_FULL_3D" else "CINEMA_HALL"
                 }
                 else -> {
                     exitVrMode()
@@ -355,7 +358,28 @@ class ChaosVrSessionController {
             activeSlot = all[(activeSlot.ordinal + 1) % all.size]
             return "CYCLE_TOOL:${activeSlot.name}"
         }
+        if (activePillar == ChaosPillar.CINEMA) {
+            val full = toggleCinemaImmersiveFullscreen()
+            return if (full) "CINEMA_FULL_3D" else "CINEMA_HALL"
+        }
         return "CYCLE_STEREO:${cycleCinemaStereoMode().label}"
+    }
+
+    fun setCinemaImmersiveFullscreen(enabled: Boolean) {
+        cinemaImmersiveFullscreen = enabled
+    }
+
+    fun toggleCinemaImmersiveFullscreen(): Boolean {
+        cinemaImmersiveFullscreen = !cinemaImmersiveFullscreen
+        return cinemaImmersiveFullscreen
+    }
+
+    fun prepareLocalMovieProfile(detectedMode: CinemaStereoMode) {
+        selectPillar(ChaosPillar.CINEMA)
+        cinemaStereoMode = detectedMode
+        cinemaSgsrEnabled = true
+        cinemaInterpEnabled = true
+        if (cinemaSurroundPreset == 0) cinemaSurroundPreset = 1
     }
 
     fun setCinemaStereoMode(mode: CinemaStereoMode) {
