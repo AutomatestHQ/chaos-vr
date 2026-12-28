@@ -15,6 +15,7 @@ import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
@@ -26,6 +27,8 @@ import org.automatest.chaosvr.media.CinemaPreferencesState
 import org.automatest.chaosvr.media.CinemaStereoMode
 import org.automatest.chaosvr.media.CompanionLanClient
 import org.automatest.chaosvr.media.CompanionMediaItem
+import org.automatest.chaosvr.media.DownloadProgressFormatter
+import org.automatest.chaosvr.media.DownloadProgressSnapshot
 import org.automatest.chaosvr.media.ExperienceCatalog
 import org.automatest.chaosvr.media.LocalMovieItem
 import org.automatest.chaosvr.media.VrExperienceItem
@@ -74,6 +77,7 @@ class KidHubOverlay(
     private val activeTitleView: TextView
     private val activeTaglineView: TextView
     private val hintBanner: TextView
+    private val activeDownloadsBanner: TextView
     private val lookTab: TextView
     private val expTab: TextView
     private val enjoyTab: TextView
@@ -86,6 +90,26 @@ class KidHubOverlay(
     private val localMoviesRow: LinearLayout
     private val companionStatusExp: TextView
     private val companionStatusEnjoy: TextView
+    private val expDownloadSlots = mutableMapOf<String, MutableList<DownloadSlotViews>>()
+    private val cinemaDownloadSlots = mutableMapOf<String, MutableList<DownloadSlotViews>>()
+    private var lastExpRenderKey: String? = null
+    private var lastCinemaRemoteKey: String? = null
+    private var lastLocalMoviesKey: String? = null
+
+    private class DownloadSlotViews(
+        val actionBtn: TextView,
+        val progressContainer: LinearLayout,
+        val progressBar: ProgressBar,
+        val progressLabel: TextView,
+        val statusBadge: TextView? = null,
+        val defaultBadgeText: String = "",
+        val defaultBadgeColor: String = "#CBD5E1",
+        val itemIndex: Int = 0,
+        val isExtra: Boolean = false,
+        val isLocalReady: Boolean = false,
+        val stereoLabel: String = "",
+        val baseActionLabel: String = "SAVE",
+    )
     private val stereoBtn: TextView
     private val viewModeBtn: TextView
     private val reclineBtn: TextView
@@ -201,7 +225,34 @@ class KidHubOverlay(
         topBar.addView(hintBanner)
         topBar.addView(gap(6))
         topBar.addView(parentBtn)
-        addView(topBar, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.TOP))
+
+        activeDownloadsBanner = TextView(context).apply {
+            text = ""
+            contentDescription = "active_downloads_banner"
+            textSize = 10.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#FFFFFF"))
+            gravity = Gravity.CENTER
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            visibility = GONE
+            setPadding((12f * density).toInt(), (4f * density).toInt(), (12f * density).toInt(), (4f * density).toInt())
+            background = roundCard(Color.argb(225, 15, 23, 42), "#4ADE32", 12f, 1.4f)
+        }
+        val topChrome = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            addView(topBar, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+            addView(
+                activeDownloadsBanner,
+                LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                    leftMargin = padH
+                    rightMargin = padH
+                    bottomMargin = (4f * density).toInt()
+                },
+            )
+        }
+        addView(topChrome, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.TOP))
 
         // Bottom dynamic pillar container + primary CTA
         val bottomCol = LinearLayout(context).apply {
@@ -333,7 +384,7 @@ class KidHubOverlay(
         enjoyHeader.addView(pickBtn)
 
         val moviesScroll = ScrollView(context).apply {
-            layoutParams = LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, (100f * density).toInt())
+            layoutParams = LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, (112f * density).toInt())
         }
         companionMoviesList = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -549,6 +600,8 @@ class KidHubOverlay(
         remoteItems: List<CompanionMediaItem>,
         connectedLabel: String,
         companionClient: CompanionLanClient? = null,
+        downloadProgress: Map<String, DownloadProgressSnapshot> = emptyMap(),
+        failedDownloads: Map<String, String> = emptyMap(),
     ) {
         companionStatusExp.text = connectedLabel
         companionStatusEnjoy.text = connectedLabel
@@ -567,136 +620,193 @@ class KidHubOverlay(
         }
         refreshHeaderCard()
 
-        expListRow.removeAllViews()
-        val thumbW = (160f * density).toInt()
-        val thumbH = (90f * density).toInt()
-        for (item in ExperienceCatalog.ALL_EXPERIENCES) {
-            val local = ExperienceCatalog.matchLocalFile(item, localFiles)
-            val remote = ExperienceCatalog.matchCompanionItem(item, remoteItems)
-            val isSelected = item.id == selectedId
-            val card = LinearLayout(context).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding((9f * density).toInt(), (7f * density).toInt(), (9f * density).toInt(), (7f * density).toInt())
-                layoutParams = LinearLayout.LayoutParams((178f * density).toInt(), LayoutParams.WRAP_CONTENT).apply {
-                    rightMargin = (8f * density).toInt()
-                }
-                background = roundCard(
-                    if (isSelected) Color.parseColor("#1E3A2A") else Color.argb(215, 15, 23, 42),
-                    if (isSelected) "#4ADE32" else "#64748B",
-                    14f,
-                    if (isSelected) 2.5f else 1.5f,
-                )
-                contentDescription = "exp_card_${item.id}"
-                setOnClickListener { onSelectExperience(item) }
-            }
-            val thumbView = makeRoundedPoster(thumbW, thumbH, 10f)
-            when {
-                item.isBuiltInProcedural -> thumbnailLoader?.loadProceduralCoasterPoster(thumbView)
-                local != null -> thumbnailLoader?.loadLocal(thumbView, local.videoFile, local.detectedStereoMode, item.title)
-                remote != null -> thumbnailLoader?.loadRemote(thumbView, companionClient, remote, item.title)
-                else -> thumbnailLoader?.loadPlaceholderPoster(thumbView, item.title, item.defaultStereoMode)
-            }
-            card.addView(thumbView)
-
-            val badgeText = when {
-                item.isBuiltInProcedural -> "#10 BUILT-IN 3D"
-                local != null -> "#${item.index} OFFLINE READY"
-                remote != null -> "#${item.index} ON COMPANION"
-                else -> "#${item.index} SYNC ON PC"
-            }
-            card.addView(TextView(context).apply {
-                text = badgeText
-                textSize = 9f
-                typeface = Typeface.DEFAULT_BOLD
-                setPadding(0, (4f * density).toInt(), 0, 0)
-                setTextColor(Color.parseColor(if (item.isBuiltInProcedural || local != null) "#4ADE32" else "#CBD5E1"))
-            })
-            card.addView(TextView(context).apply {
-                text = item.title
-                textSize = 11.5f
-                typeface = Typeface.DEFAULT_BOLD
-                setTextColor(Color.parseColor("#FFFFFF"))
-                maxLines = 1
-                ellipsize = android.text.TextUtils.TruncateAt.END
-            })
-            if (!item.isBuiltInProcedural && remote != null) {
-                val actRow = LinearLayout(context).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    setPadding(0, (4f * density).toInt(), 0, 0)
-                }
-                actRow.addView(makeSmallBtn("STREAM", "#3C8527", "exp_stream_${item.id}") {
-                    onStreamExperience(item, remote)
-                })
-                actRow.addView(gap(4))
-                actRow.addView(makeSmallBtn(if (local != null) "SAVED" else "SAVE", "#162033", "exp_save_${item.id}") {
-                    onDownloadExperience(item, remote)
-                })
-                card.addView(actRow)
-            }
-            expListRow.addView(card)
+        val renderKey = buildString {
+            append(selectedId)
+            append('|')
+            append(System.identityHashCode(companionClient))
+            append('|')
+            localFiles.forEach { append(it.videoFile.name).append(':').append(it.detectedStereoMode.name).append(';') }
+            append('|')
+            remoteItems.forEach { append(it.renderFingerprint()).append(';') }
         }
-
-        // Dynamically append any extra user-imported Companion rides beyond #1-#9.
-        for ((extraIdx, remote) in extraRemote.withIndex()) {
-            val num = 11 + extraIdx
-            val isSelected = remote.id == selectedId
-            val card = LinearLayout(context).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding((9f * density).toInt(), (7f * density).toInt(), (9f * density).toInt(), (7f * density).toInt())
-                layoutParams = LinearLayout.LayoutParams((178f * density).toInt(), LayoutParams.WRAP_CONTENT).apply {
-                    rightMargin = (8f * density).toInt()
+        if (renderKey != lastExpRenderKey) {
+            lastExpRenderKey = renderKey
+            expDownloadSlots.clear()
+            expListRow.removeAllViews()
+            val thumbW = (160f * density).toInt()
+            val thumbH = (90f * density).toInt()
+            for (item in ExperienceCatalog.ALL_EXPERIENCES) {
+                val local = ExperienceCatalog.matchLocalFile(item, localFiles)
+                val remote = ExperienceCatalog.matchCompanionItem(item, remoteItems)
+                val isSelected = item.id == selectedId
+                val card = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding((9f * density).toInt(), (7f * density).toInt(), (9f * density).toInt(), (7f * density).toInt())
+                    layoutParams = LinearLayout.LayoutParams((178f * density).toInt(), LayoutParams.WRAP_CONTENT).apply {
+                        rightMargin = (8f * density).toInt()
+                    }
+                    background = roundCard(
+                        if (isSelected) Color.parseColor("#1E3A2A") else Color.argb(215, 15, 23, 42),
+                        if (isSelected) "#4ADE32" else "#64748B",
+                        14f,
+                        if (isSelected) 2.5f else 1.5f,
+                    )
+                    contentDescription = "exp_card_${item.id}"
+                    setOnClickListener { onSelectExperience(item) }
                 }
-                background = roundCard(
-                    if (isSelected) Color.parseColor("#1E3A2A") else Color.argb(215, 15, 23, 42),
-                    if (isSelected) "#4ADE32" else "#64748B",
-                    14f,
-                    if (isSelected) 2.5f else 1.5f,
-                )
-                contentDescription = "exp_extra_${remote.id}"
-                setOnClickListener { onStreamExtraExperience(remote) }
+                val thumbView = makeRoundedPoster(thumbW, thumbH, 10f)
+                when {
+                    item.isBuiltInProcedural -> thumbnailLoader?.loadProceduralCoasterPoster(thumbView)
+                    local != null -> thumbnailLoader?.loadLocal(thumbView, local.videoFile, local.detectedStereoMode, item.title)
+                    remote != null -> thumbnailLoader?.loadRemote(thumbView, companionClient, remote, item.title)
+                    else -> thumbnailLoader?.loadPlaceholderPoster(thumbView, item.title, item.defaultStereoMode)
+                }
+                card.addView(thumbView)
+
+                val badgeText = when {
+                    item.isBuiltInProcedural -> "#10 BUILT-IN 3D"
+                    local != null -> "#${item.index} OFFLINE READY"
+                    remote != null -> "#${item.index} ON COMPANION"
+                    else -> "#${item.index} SYNC ON PC"
+                }
+                val badgeColor = if (item.isBuiltInProcedural || local != null) "#4ADE32" else "#CBD5E1"
+                val badgeView = TextView(context).apply {
+                    text = badgeText
+                    textSize = 9f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setPadding(0, (4f * density).toInt(), 0, 0)
+                    setTextColor(Color.parseColor(badgeColor))
+                }
+                card.addView(badgeView)
+                card.addView(TextView(context).apply {
+                    text = item.title
+                    textSize = 11.5f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(Color.parseColor("#FFFFFF"))
+                    maxLines = 1
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                })
+                if (!item.isBuiltInProcedural && remote != null) {
+                    val actRow = LinearLayout(context).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        setPadding(0, (4f * density).toInt(), 0, 0)
+                    }
+                    actRow.addView(makeSmallBtn("STREAM", "#3C8527", "exp_stream_${item.id}") {
+                        onStreamExperience(item, remote)
+                    })
+                    actRow.addView(gap(4))
+                    val saveBtn = makeSmallBtn(if (local != null) "SAVED" else "SAVE", "#162033", "exp_save_${item.id}") {
+                        onDownloadExperience(item, remote)
+                    }
+                    actRow.addView(saveBtn)
+                    card.addView(actRow)
+                    val (progWrap, progBar, progLbl) = makeDownloadProgressViews("exp_progress_${item.id}")
+                    card.addView(progWrap)
+                    expDownloadSlots.getOrPut(DownloadProgressFormatter.downloadKey(remote.kind, remote.filename)) { mutableListOf() }.add(
+                        DownloadSlotViews(
+                            actionBtn = saveBtn,
+                            progressContainer = progWrap,
+                            progressBar = progBar,
+                            progressLabel = progLbl,
+                            statusBadge = badgeView,
+                            defaultBadgeText = badgeText,
+                            defaultBadgeColor = badgeColor,
+                            itemIndex = item.index,
+                            isExtra = false,
+                            isLocalReady = local != null,
+                            stereoLabel = item.defaultStereoMode.label,
+                            baseActionLabel = "SAVE",
+                        ),
+                    )
+                }
+                expListRow.addView(card)
             }
-            val localExtra = localFiles.firstOrNull { it.videoFile.name.equals(remote.filename, ignoreCase = true) }
-            val thumbView = makeRoundedPoster(thumbW, thumbH, 10f)
-            if (localExtra != null) {
-                thumbnailLoader?.loadLocal(thumbView, localExtra.videoFile, localExtra.detectedStereoMode, remote.title)
-            } else {
-                thumbnailLoader?.loadRemote(thumbView, companionClient, remote, remote.title)
-            }
-            card.addView(thumbView)
-            card.addView(TextView(context).apply {
-                text = if (localExtra != null) {
+
+            // Dynamically append any extra user-imported Companion rides beyond #1-#9.
+            for ((extraIdx, remote) in extraRemote.withIndex()) {
+                val num = 11 + extraIdx
+                val isSelected = remote.id == selectedId
+                val card = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding((9f * density).toInt(), (7f * density).toInt(), (9f * density).toInt(), (7f * density).toInt())
+                    layoutParams = LinearLayout.LayoutParams((178f * density).toInt(), LayoutParams.WRAP_CONTENT).apply {
+                        rightMargin = (8f * density).toInt()
+                    }
+                    background = roundCard(
+                        if (isSelected) Color.parseColor("#1E3A2A") else Color.argb(215, 15, 23, 42),
+                        if (isSelected) "#4ADE32" else "#64748B",
+                        14f,
+                        if (isSelected) 2.5f else 1.5f,
+                    )
+                    contentDescription = "exp_extra_${remote.id}"
+                    setOnClickListener { onStreamExtraExperience(remote) }
+                }
+                val localExtra = localFiles.firstOrNull { it.videoFile.name.equals(remote.filename, ignoreCase = true) }
+                val thumbView = makeRoundedPoster(thumbW, thumbH, 10f)
+                if (localExtra != null) {
+                    thumbnailLoader?.loadLocal(thumbView, localExtra.videoFile, localExtra.detectedStereoMode, remote.title)
+                } else {
+                    thumbnailLoader?.loadRemote(thumbView, companionClient, remote, remote.title)
+                }
+                card.addView(thumbView)
+                val badgeText = if (localExtra != null) {
                     "#$num OFFLINE • ${localExtra.detectedStereoMode.label}"
                 } else {
                     "#$num IMPORTED • ${remote.stereoMode.label}"
                 }
-                textSize = 9f
-                typeface = Typeface.DEFAULT_BOLD
-                setPadding(0, (4f * density).toInt(), 0, 0)
-                setTextColor(Color.parseColor("#4ADE32"))
-            })
-            card.addView(TextView(context).apply {
-                text = remote.title
-                textSize = 11.5f
-                typeface = Typeface.DEFAULT_BOLD
-                setTextColor(Color.parseColor("#FFFFFF"))
-                maxLines = 1
-                ellipsize = android.text.TextUtils.TruncateAt.END
-            })
-            val actRow = LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                setPadding(0, (4f * density).toInt(), 0, 0)
+                val badgeView = TextView(context).apply {
+                    text = badgeText
+                    textSize = 9f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setPadding(0, (4f * density).toInt(), 0, 0)
+                    setTextColor(Color.parseColor("#4ADE32"))
+                }
+                card.addView(badgeView)
+                card.addView(TextView(context).apply {
+                    text = remote.title
+                    textSize = 11.5f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(Color.parseColor("#FFFFFF"))
+                    maxLines = 1
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                })
+                val actRow = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    setPadding(0, (4f * density).toInt(), 0, 0)
+                }
+                actRow.addView(makeSmallBtn("STREAM", "#3C8527", "exp_extra_stream_${remote.id}") {
+                    onStreamExtraExperience(remote)
+                })
+                actRow.addView(gap(4))
+                val extraStub = VrExperienceItem(num, remote.id, remote.title, "custom", "Imported ride", remote.stereoMode, false)
+                val saveBtn = makeSmallBtn(if (localExtra != null) "SAVED" else "SAVE", "#162033", "exp_extra_save_${remote.id}") {
+                    onDownloadExperience(extraStub, remote)
+                }
+                actRow.addView(saveBtn)
+                card.addView(actRow)
+                val (progWrap, progBar, progLbl) = makeDownloadProgressViews("exp_extra_progress_${remote.id}")
+                card.addView(progWrap)
+                expDownloadSlots.getOrPut(DownloadProgressFormatter.downloadKey(remote.kind, remote.filename)) { mutableListOf() }.add(
+                    DownloadSlotViews(
+                        actionBtn = saveBtn,
+                        progressContainer = progWrap,
+                        progressBar = progBar,
+                        progressLabel = progLbl,
+                        statusBadge = badgeView,
+                        defaultBadgeText = badgeText,
+                        defaultBadgeColor = "#4ADE32",
+                        itemIndex = num,
+                        isExtra = true,
+                        isLocalReady = localExtra != null,
+                        stereoLabel = localExtra?.detectedStereoMode?.label ?: remote.stereoMode.label,
+                        baseActionLabel = "SAVE",
+                    ),
+                )
+                expListRow.addView(card)
             }
-            actRow.addView(makeSmallBtn("STREAM", "#3C8527", "exp_extra_stream_${remote.id}") {
-                onStreamExtraExperience(remote)
-            })
-            actRow.addView(gap(4))
-            val extraStub = VrExperienceItem(num, remote.id, remote.title, "custom", "Imported ride", remote.stereoMode, false)
-            actRow.addView(makeSmallBtn(if (localExtra != null) "SAVED" else "SAVE", "#162033", "exp_extra_save_${remote.id}") {
-                onDownloadExperience(extraStub, remote)
-            })
-            card.addView(actRow)
-            expListRow.addView(card)
         }
+        applyDownloadProgress(expDownloadSlots, downloadProgress, failedDownloads)
+        updateActiveDownloadsBanner(downloadProgress)
     }
 
     fun updateCinemaPanel(
@@ -709,121 +819,172 @@ class KidHubOverlay(
         sgsrOn: Boolean,
         interpOn: Boolean,
         surroundLabel: String,
-        downloadProgress: Map<String, Int>,
+        downloadProgress: Map<String, DownloadProgressSnapshot>,
         preparedLocalMovies: Set<String> = emptySet(),
         resumePositionsMs: Map<String, Long> = emptyMap(),
         companionClient: CompanionLanClient? = null,
+        failedDownloads: Map<String, String> = emptyMap(),
     ) {
         companionStatusEnjoy.text = statusText
         companionStatusExp.text = statusText
         val rowThumbW = (96f * density).toInt()
         val rowThumbH = (54f * density).toInt()
 
-        companionMoviesList.removeAllViews()
-        if (remoteMovies.isEmpty()) {
-            companionMoviesList.addView(TextView(context).apply {
-                text = "Tap PAIR to connect your Companion computer, or REFRESH to reload movies."
-                textSize = 11f
-                setTextColor(Color.parseColor("#CBD5E1"))
-                setPadding(0, (6f * density).toInt(), 0, (4f * density).toInt())
-            })
-        } else {
-            for (m in remoteMovies) {
-                val row = LinearLayout(context).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    setPadding(0, (3f * density).toInt(), 0, (3f * density).toInt())
-                }
-                val thumbView = makeRoundedPoster(rowThumbW, rowThumbH, 8f)
-                thumbnailLoader?.loadRemote(thumbView, companionClient, m, m.title)
-                row.addView(thumbView)
-                row.addView(gap(8))
-
-                val ch = if (m.audioChannels >= 6) " • ${m.audioChannels}ch" else ""
-                val enhancedTag = if (m.enhanced) " • 3D+" else ""
-                val info = TextView(context).apply {
-                    text = "${m.title} [${m.stereoMode.label}$ch$enhancedTag]"
-                    textSize = 11.5f
-                    setTextColor(Color.parseColor("#FFFFFF"))
-                    layoutParams = LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
-                    maxLines = 2
-                    ellipsize = android.text.TextUtils.TruncateAt.END
-                }
-                val pct = downloadProgress[m.filename]
-                val dlLabel = if (pct != null && pct in 0..99) "$pct%" else if (pct == 100) "SAVED" else "DOWNLOAD"
+        val localMovieNames = localMovies.mapTo(HashSet()) { it.videoFile.name.lowercase() }
+        val remoteKey = buildString {
+            append(System.identityHashCode(companionClient))
+            append('|')
+            remoteMovies.forEach { m ->
                 val resumeMs = resumePositionsMs[CinemaPreferencesState.normalizeKey(m.filename)] ?: 0L
-                val streamLabel = if (resumeMs > 0L) "RESUME ${CinemaPreferencesState.formatTimeMs(resumeMs)}" else "STREAM"
-                row.addView(info)
-                row.addView(gap(6))
-                if (!m.enhanced) {
-                    row.addView(makeSmallBtn("ENHANCE 3D", "#162033", "movie_enhance_${m.id}") { onEnhanceMovie(m) })
-                    row.addView(gap(5))
-                }
-                row.addView(makeSmallBtn(streamLabel, "#3C8527", "movie_stream_${m.id}") { onStreamMovie(m) })
-                row.addView(gap(5))
-                row.addView(makeSmallBtn(dlLabel, "#162033", "movie_dl_${m.id}") { onDownloadMovie(m) })
-                companionMoviesList.addView(row)
+                val isLocal = localMovieNames.contains(m.filename.lowercase())
+                append(m.renderFingerprint()).append(':').append(isLocal).append(':').append(resumeMs).append(';')
             }
         }
-
-        localMoviesRow.removeAllViews()
-        for (loc in localMovies) {
-            val isReady = preparedLocalMovies.contains(loc.videoFile.name)
-            val resumeMs = resumePositionsMs[CinemaPreferencesState.normalizeKey(loc.videoFile.name)] ?: 0L
-            val playLabel = if (resumeMs > 0L) {
-                "RESUME ${CinemaPreferencesState.formatTimeMs(resumeMs)}"
+        if (remoteKey != lastCinemaRemoteKey) {
+            lastCinemaRemoteKey = remoteKey
+            cinemaDownloadSlots.clear()
+            companionMoviesList.removeAllViews()
+            if (remoteMovies.isEmpty()) {
+                companionMoviesList.addView(TextView(context).apply {
+                    text = "Tap PAIR to connect your Companion computer, or REFRESH to reload movies."
+                    textSize = 11f
+                    setTextColor(Color.parseColor("#CBD5E1"))
+                    setPadding(0, (6f * density).toInt(), 0, (4f * density).toInt())
+                })
             } else {
-                "PLAY [${loc.detectedStereoMode.label}]"
-            }
-            val localCard = LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding((6f * density).toInt(), (4f * density).toInt(), (6f * density).toInt(), (4f * density).toInt())
-                background = roundCard(Color.parseColor("#0F172A"), if (isReady) "#4ADE32" else "#64748B", 10f, 1.2f)
-                layoutParams = LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
-                    rightMargin = (8f * density).toInt()
+                for (m in remoteMovies) {
+                    val rowOuter = LinearLayout(context).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(0, (3f * density).toInt(), 0, (3f * density).toInt())
+                    }
+                    val thumbView = makeRoundedPoster(rowThumbW, rowThumbH, 8f)
+                    thumbnailLoader?.loadRemote(thumbView, companionClient, m, m.title)
+                    rowOuter.addView(thumbView)
+                    rowOuter.addView(gap(8))
+
+                    val mainCol = LinearLayout(context).apply {
+                        orientation = LinearLayout.VERTICAL
+                        layoutParams = LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
+                    }
+                    val topLine = LinearLayout(context).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                    }
+                    val ch = if (m.audioChannels >= 6) " • ${m.audioChannels}ch" else ""
+                    val enhancedTag = if (m.enhanced) " • 3D+" else ""
+                    val info = TextView(context).apply {
+                        text = "${m.title} [${m.stereoMode.label}$ch$enhancedTag]"
+                        textSize = 11.5f
+                        setTextColor(Color.parseColor("#FFFFFF"))
+                        layoutParams = LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
+                        maxLines = 2
+                        ellipsize = android.text.TextUtils.TruncateAt.END
+                    }
+                    val resumeMs = resumePositionsMs[CinemaPreferencesState.normalizeKey(m.filename)] ?: 0L
+                    val streamLabel = if (resumeMs > 0L) "RESUME ${CinemaPreferencesState.formatTimeMs(resumeMs)}" else "STREAM"
+                    topLine.addView(info)
+                    topLine.addView(gap(6))
+                    if (!m.enhanced) {
+                        topLine.addView(makeSmallBtn("ENHANCE 3D", "#162033", "movie_enhance_${m.id}") { onEnhanceMovie(m) })
+                        topLine.addView(gap(5))
+                    }
+                    topLine.addView(makeSmallBtn(streamLabel, "#3C8527", "movie_stream_${m.id}") { onStreamMovie(m) })
+                    topLine.addView(gap(5))
+                    val dlBtn = makeSmallBtn("DOWNLOAD", "#162033", "movie_dl_${m.id}") { onDownloadMovie(m) }
+                    topLine.addView(dlBtn)
+                    mainCol.addView(topLine)
+
+                    val (progWrap, progBar, progLbl) = makeDownloadProgressViews("movie_progress_${m.id}")
+                    mainCol.addView(progWrap)
+                    rowOuter.addView(mainCol)
+                    companionMoviesList.addView(rowOuter)
+
+                    cinemaDownloadSlots.getOrPut(DownloadProgressFormatter.downloadKey(m.kind, m.filename)) { mutableListOf() }.add(
+                        DownloadSlotViews(
+                            actionBtn = dlBtn,
+                            progressContainer = progWrap,
+                            progressBar = progBar,
+                            progressLabel = progLbl,
+                            isLocalReady = localMovieNames.contains(m.filename.lowercase()),
+                            baseActionLabel = "DOWNLOAD",
+                        ),
+                    )
                 }
             }
-            val thumbView = makeRoundedPoster(rowThumbW, rowThumbH, 7f)
-            thumbnailLoader?.loadLocal(thumbView, loc.videoFile, loc.detectedStereoMode, loc.title)
-            localCard.addView(thumbView)
-            localCard.addView(gap(6))
-            val metaCol = LinearLayout(context).apply {
-                orientation = LinearLayout.VERTICAL
+        }
+        applyDownloadProgress(cinemaDownloadSlots, downloadProgress, failedDownloads)
+        updateActiveDownloadsBanner(downloadProgress)
+
+        val localKey = buildString {
+            localMovies.forEach { loc ->
+                val isReady = preparedLocalMovies.contains(loc.videoFile.name)
+                val resumeMs = resumePositionsMs[CinemaPreferencesState.normalizeKey(loc.videoFile.name)] ?: 0L
+                append(loc.videoFile.name).append(':').append(loc.detectedStereoMode.name)
+                    .append(':').append(isReady).append(':').append(resumeMs).append(';')
             }
-            metaCol.addView(TextView(context).apply {
-                text = loc.title
-                textSize = 10.5f
-                typeface = Typeface.DEFAULT_BOLD
-                setTextColor(Color.parseColor("#FFFFFF"))
-                maxLines = 1
-                ellipsize = android.text.TextUtils.TruncateAt.END
-                maxWidth = (150f * density).toInt()
-            })
-            val btnRow = LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                setPadding(0, (3f * density).toInt(), 0, 0)
+        }
+        if (localKey != lastLocalMoviesKey) {
+            lastLocalMoviesKey = localKey
+            localMoviesRow.removeAllViews()
+            for (loc in localMovies) {
+                val isReady = preparedLocalMovies.contains(loc.videoFile.name)
+                val resumeMs = resumePositionsMs[CinemaPreferencesState.normalizeKey(loc.videoFile.name)] ?: 0L
+                val playLabel = if (resumeMs > 0L) {
+                    "RESUME ${CinemaPreferencesState.formatTimeMs(resumeMs)}"
+                } else {
+                    "PLAY [${loc.detectedStereoMode.label}]"
+                }
+                val localCard = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding((6f * density).toInt(), (4f * density).toInt(), (6f * density).toInt(), (4f * density).toInt())
+                    background = roundCard(Color.parseColor("#0F172A"), if (isReady) "#4ADE32" else "#64748B", 10f, 1.2f)
+                    layoutParams = LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                        rightMargin = (8f * density).toInt()
+                    }
+                }
+                val thumbView = makeRoundedPoster(rowThumbW, rowThumbH, 7f)
+                thumbnailLoader?.loadLocal(thumbView, loc.videoFile, loc.detectedStereoMode, loc.title)
+                localCard.addView(thumbView)
+                localCard.addView(gap(6))
+                val metaCol = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                }
+                metaCol.addView(TextView(context).apply {
+                    text = loc.title
+                    textSize = 10.5f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(Color.parseColor("#FFFFFF"))
+                    maxLines = 1
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                    maxWidth = (150f * density).toInt()
+                })
+                val btnRow = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    setPadding(0, (3f * density).toInt(), 0, 0)
+                }
+                btnRow.addView(
+                    makeSmallBtn(playLabel, "#162033", "local_movie_${loc.title}") {
+                        onSelectLocalMovie(loc)
+                    },
+                )
+                btnRow.addView(gap(4))
+                btnRow.addView(
+                    makeSmallBtn(
+                        if (isReady) "3D+ READY" else "PREPARE 3D+",
+                        if (isReady) "#25601B" else "#3C8527",
+                        "local_prepare_${loc.title}",
+                    ) {
+                        onPrepareLocalMovie(loc)
+                    }.apply {
+                        if (isReady) background = roundCard(Color.parseColor("#25601B"), "#4ADE32", 12f, 1.8f)
+                    },
+                )
+                metaCol.addView(btnRow)
+                localCard.addView(metaCol)
+                localMoviesRow.addView(localCard)
             }
-            btnRow.addView(
-                makeSmallBtn(playLabel, "#162033", "local_movie_${loc.title}") {
-                    onSelectLocalMovie(loc)
-                },
-            )
-            btnRow.addView(gap(4))
-            btnRow.addView(
-                makeSmallBtn(
-                    if (isReady) "3D+ READY" else "PREPARE 3D+",
-                    if (isReady) "#25601B" else "#3C8527",
-                    "local_prepare_${loc.title}",
-                ) {
-                    onPrepareLocalMovie(loc)
-                }.apply {
-                    if (isReady) background = roundCard(Color.parseColor("#25601B"), "#4ADE32", 12f, 1.8f)
-                },
-            )
-            metaCol.addView(btnRow)
-            localCard.addView(metaCol)
-            localMoviesRow.addView(localCard)
         }
 
         viewModeBtn.text = if (immersiveFullscreen) "VIEW: FULL 3D" else "VIEW: CINEMA HALL"
@@ -838,6 +999,126 @@ class KidHubOverlay(
         styleToggle(sgsrBtn, "SUPER-RES", sgsrOn)
         styleToggle(interpBtn, "SMOOTH FPS", interpOn)
         surroundBtn.text = "SURROUND: $surroundLabel"
+    }
+
+    /**
+     * Fast in-place progress update called on throttled download ticks so scroll position
+     * and thumbnails are never disturbed.
+     */
+    fun updateDownloadProgressOnly(
+        downloadProgress: Map<String, DownloadProgressSnapshot>,
+        failedDownloads: Map<String, String> = emptyMap(),
+    ) {
+        applyDownloadProgress(expDownloadSlots, downloadProgress, failedDownloads)
+        applyDownloadProgress(cinemaDownloadSlots, downloadProgress, failedDownloads)
+        updateActiveDownloadsBanner(downloadProgress)
+    }
+
+    private fun updateActiveDownloadsBanner(downloadProgress: Map<String, DownloadProgressSnapshot>) {
+        val text = DownloadProgressFormatter.formatBanner(downloadProgress)
+        if (text == null) {
+            activeDownloadsBanner.visibility = GONE
+        } else {
+            activeDownloadsBanner.text = text
+            activeDownloadsBanner.visibility = VISIBLE
+        }
+    }
+
+    private fun applyDownloadProgress(
+        slotMap: Map<String, List<DownloadSlotViews>>,
+        downloadProgress: Map<String, DownloadProgressSnapshot>,
+        failedDownloads: Map<String, String>,
+    ) {
+        for ((filename, slots) in slotMap) {
+            val snap = downloadProgress[filename]
+            val errTag = failedDownloads[filename]
+            for (slot in slots) {
+                when {
+                    snap != null && snap.percent < 100 -> {
+                        slot.progressContainer.visibility = VISIBLE
+                        slot.progressContainer.background = null
+                        slot.progressContainer.setPadding(0, (3f * density).toInt(), 0, 0)
+                        slot.progressBar.visibility = VISIBLE
+                        slot.progressBar.isIndeterminate = snap.isIndeterminate
+                        if (!snap.isIndeterminate) {
+                            slot.progressBar.progress = snap.percent.coerceIn(0, 99)
+                        }
+                        slot.progressLabel.text = DownloadProgressFormatter.formatLabel(snap)
+                        slot.progressLabel.setTextColor(Color.parseColor("#4ADE32"))
+                        slot.actionBtn.text = if (snap.isIndeterminate) "SAVING" else "${snap.percent.coerceIn(0, 99)}%"
+                        slot.actionBtn.isEnabled = false
+                        slot.actionBtn.alpha = 0.65f
+                    }
+                    errTag != null -> {
+                        slot.progressContainer.visibility = VISIBLE
+                        slot.progressContainer.background = roundCard(Color.parseColor("#C4162A"), "#FFFFFF", 6f, 1f)
+                        val p = (3f * density).toInt()
+                        slot.progressContainer.setPadding(p * 2, p, p * 2, p)
+                        slot.progressBar.visibility = GONE
+                        slot.progressLabel.text = "Failed $errTag"
+                        slot.progressLabel.setTextColor(Color.parseColor("#FFFFFF"))
+                        slot.actionBtn.text = "RETRY"
+                        slot.actionBtn.isEnabled = true
+                        slot.actionBtn.alpha = 1.0f
+                    }
+                    else -> {
+                        slot.progressContainer.visibility = GONE
+                        slot.progressContainer.background = null
+                        slot.progressBar.visibility = VISIBLE
+                        slot.progressBar.isIndeterminate = false
+                        slot.progressBar.progress = 0
+                        slot.actionBtn.isEnabled = true
+                        slot.actionBtn.alpha = 1.0f
+                        if (snap?.percent == 100 || slot.isLocalReady) {
+                            slot.actionBtn.text = "SAVED"
+                            slot.statusBadge?.text = if (slot.isExtra) {
+                                "#${slot.itemIndex} OFFLINE • ${slot.stereoLabel}"
+                            } else {
+                                "#${slot.itemIndex} OFFLINE READY"
+                            }
+                            slot.statusBadge?.setTextColor(Color.parseColor("#4ADE32"))
+                        } else {
+                            slot.actionBtn.text = slot.baseActionLabel
+                            slot.statusBadge?.text = slot.defaultBadgeText
+                            slot.statusBadge?.setTextColor(Color.parseColor(slot.defaultBadgeColor))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun CompanionMediaItem.renderFingerprint(): String =
+        "$id:$kind:$filename:$title:$extension:$sizeBytes:$sha256:$streamPath:$downloadPath:${stereoMode.name}:$enhanced:$audioChannels:$thumbPath"
+
+    private fun makeDownloadProgressViews(a11yId: String): Triple<LinearLayout, ProgressBar, TextView> {
+        val emeraldTint = ColorStateList.valueOf(Color.parseColor("#4ADE32"))
+        val bar = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progress = 0
+            progressTintList = emeraldTint
+            indeterminateTintList = emeraldTint
+            progressBackgroundTintList = ColorStateList.valueOf(Color.parseColor("#334155"))
+            layoutParams = LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, (6f * density).toInt())
+        }
+        val label = TextView(context).apply {
+            text = ""
+            contentDescription = a11yId
+            textSize = 9.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#4ADE32"))
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setPadding(0, (2f * density).toInt(), 0, 0)
+        }
+        val wrap = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = GONE
+            setPadding(0, (3f * density).toInt(), 0, 0)
+            addView(bar)
+            addView(label)
+        }
+        return Triple(wrap, bar, label)
     }
 
     fun isPointInsideTimelineScrubber(rawX: Float, rawY: Float): Boolean {

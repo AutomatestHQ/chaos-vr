@@ -514,6 +514,20 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
         destDir: File,
         onProgress: (percent: Int) -> Unit,
     ): File {
+        var lastPct = -1
+        return downloadFileWithProgress(item, destDir) { snap ->
+            if ((snap.totalBytes > 0L || snap.percent == 100) && snap.percent != lastPct) {
+                lastPct = snap.percent
+                onProgress(snap.percent)
+            }
+        }
+    }
+
+    fun downloadFileWithProgress(
+        item: CompanionMediaItem,
+        destDir: File,
+        onProgressSnapshot: (DownloadProgressSnapshot) -> Unit,
+    ): File {
         destDir.mkdirs()
         val safeName = File(item.filename).name
         require(
@@ -558,7 +572,17 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
             }
             val md = MessageDigest.getInstance("SHA-256")
             var written = 0L
-            var lastPct = -1
+            var lastPct: Int? = 0
+            var lastEmitMs: Long? = clockMs()
+            onProgressSnapshot(
+                DownloadProgressSnapshot(
+                    bytesDownloaded = 0L,
+                    totalBytes = total,
+                    percent = 0,
+                    title = item.title,
+                    kind = item.kind,
+                ),
+            )
             conn.inputStream.use { input ->
                 FileOutputStream(tmpFile).use { out ->
                     val buf = ByteArray(128 * 1024)
@@ -571,12 +595,24 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
                         }
                         out.write(buf, 0, n)
                         md.update(buf, 0, n)
-                        if (total > 0L) {
-                            val pct = ((written * 100L) / total).toInt().coerceIn(0, 100)
-                            if (pct != lastPct) {
-                                lastPct = pct
-                                onProgress(pct)
-                            }
+                        val pct = if (total > 0L) {
+                            ((written * 100L) / total).toInt().coerceIn(0, 99)
+                        } else {
+                            -1
+                        }
+                        val nowMs = clockMs()
+                        if (DownloadProgressFormatter.shouldEmit(lastPct, lastEmitMs, pct, nowMs)) {
+                            lastPct = pct
+                            lastEmitMs = nowMs
+                            onProgressSnapshot(
+                                DownloadProgressSnapshot(
+                                    bytesDownloaded = written,
+                                    totalBytes = total,
+                                    percent = if (pct >= 0) pct else 0,
+                                    title = item.title,
+                                    kind = item.kind,
+                                ),
+                            )
                         }
                     }
                     out.flush()
@@ -600,7 +636,15 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
             }
             promotePartFile(tmpFile, destFile)
             promoted = true
-            onProgress(100)
+            onProgressSnapshot(
+                DownloadProgressSnapshot(
+                    bytesDownloaded = written,
+                    totalBytes = if (total > 0L) total else written,
+                    percent = 100,
+                    title = item.title,
+                    kind = item.kind,
+                ),
+            )
             return destFile
         } catch (err: Throwable) {
             tmpFile.delete()
