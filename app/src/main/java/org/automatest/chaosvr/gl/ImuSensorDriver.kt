@@ -41,6 +41,7 @@ class ImuSensorDriver(context: Context) : SensorEventListener {
 
     private var hasSensorSample = false
     private var needsRecenter = true
+    private var needsYawOnlyRecenter = false
     private var recenterYawRad = 0f
     private var reclineMode = false
     private var reclinePitchOffsetRad = 0f
@@ -198,6 +199,23 @@ class ImuSensorDriver(context: Context) : SensorEventListener {
             playerOffsetZ = 0f
             walkVelocityMps = 0f
             captureRecenterOffsetsLocked()
+        }
+    }
+
+    /**
+     * Yaw-only gravity-locked recenter (used by look-straight-down gaze recenter).
+     * Never overwrites Cinema recline pitch offset while looking toward nadir.
+     */
+    fun recenterYawOnly() {
+        synchronized(lock) {
+            touchYawDeg = 0f
+            if (hasSensorSample) {
+                recenterYawRad = VrImuMath.computeYawRadFromGlBasis(rawGlBasis)
+                needsRecenter = false
+                needsYawOnlyRecenter = false
+            } else {
+                needsYawOnlyRecenter = true
+            }
         }
     }
 
@@ -361,6 +379,10 @@ class ImuSensorDriver(context: Context) : SensorEventListener {
             hasSensorSample = true
             if (needsRecenter) {
                 captureRecenterOffsetsLocked()
+                needsYawOnlyRecenter = false
+            } else if (needsYawOnlyRecenter) {
+                recenterYawRad = VrImuMath.computeYawRadFromGlBasis(rawGlBasis)
+                needsYawOnlyRecenter = false
             }
         }
     }

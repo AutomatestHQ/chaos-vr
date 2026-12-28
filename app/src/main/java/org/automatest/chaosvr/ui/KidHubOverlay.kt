@@ -2,6 +2,7 @@
 package org.automatest.chaosvr.ui
 
 import android.content.Context
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Outline
 import android.graphics.Typeface
@@ -15,6 +16,7 @@ import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.TextView
 import org.automatest.chaosvr.gl.StereoWorldScene
 import org.automatest.chaosvr.gl.WorldTheme
@@ -58,6 +60,7 @@ class KidHubOverlay(
     private val onToggleInterp: () -> Unit,
     private val onCycleSurround: () -> Unit,
     private val onSeekCinema: (Long) -> Unit = {},
+    private val onScrubToCinema: (Long) -> Unit = {},
     private val onTogglePlayPauseCinema: () -> Unit = {},
     private val onPlayVr: () -> Unit,
     private val onToggleExplore: () -> Unit,
@@ -89,8 +92,13 @@ class KidHubOverlay(
     private val sgsrBtn: TextView
     private val interpBtn: TextView
     private val surroundBtn: TextView
+    private val timelineText: TextView
+    private val timelineScrubber: SeekBar
     private val playVrBtn: TextView
     private val exploreButton: TextView
+    private var timelineDurationMs: Long = 0L
+    private var isScrubbingTimeline: Boolean = false
+    private var scrubCanceled: Boolean = false
     private var hubVisibleUi = true
     private var currentPillar: ChaosPillar = ChaosPillar.LOOK
     private var currentWorldSlug: String = initialWorldSlug
@@ -364,17 +372,80 @@ class KidHubOverlay(
         val seekFwdBtn = makePill("+15s", "#162033", "#64748B", "#FFFFFF", "cinema_seek_fwd_btn") {
             onSeekCinema(CardooInputRouter.SEEK_STEP_MS)
         }
+        val emeraldTint = ColorStateList.valueOf(Color.parseColor("#4ADE32"))
+        val slateTint = ColorStateList.valueOf(Color.parseColor("#64748B"))
+        timelineText = TextView(context).apply {
+            text = CinemaPreferencesState.formatTimelineLabel(0L, 0L)
+            contentDescription = "cinema_timeline_text"
+            textSize = 10f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#CBD5E1"))
+            setPadding((6f * density).toInt(), 0, (6f * density).toInt(), 0)
+        }
+        timelineScrubber = SeekBar(context).apply {
+            contentDescription = "cinema_timeline_scrubber"
+            max = CinemaPreferencesState.SCRUBBER_MAX
+            progress = 0
+            isEnabled = false
+            progressTintList = emeraldTint
+            thumbTintList = emeraldTint
+            progressBackgroundTintList = slateTint
+            setOnTouchListener { _, event ->
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> scrubCanceled = false
+                    MotionEvent.ACTION_CANCEL -> scrubCanceled = true
+                }
+                false
+            }
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                    if (fromUser && timelineDurationMs > 0L) {
+                        val previewMs = CinemaPreferencesState.progressToSeekMs(progress, timelineDurationMs)
+                        timelineText.text = CinemaPreferencesState.formatTimelineLabel(previewMs, timelineDurationMs)
+                    }
+                }
+
+                override fun onStartTrackingTouch(seekBar: SeekBar?) {
+                    isScrubbingTimeline = true
+                    scrubCanceled = false
+                }
+
+                override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                    isScrubbingTimeline = false
+                    if (!scrubCanceled && timelineDurationMs > 0L && seekBar != null) {
+                        val targetMs = CinemaPreferencesState.progressToSeekMs(seekBar.progress, timelineDurationMs)
+                        onScrubToCinema(targetMs)
+                    }
+                    scrubCanceled = false
+                }
+            })
+        }
+        val timelinePill = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            contentDescription = "cinema_timeline_pill"
+            setPadding((8f * density).toInt(), (4f * density).toInt(), (8f * density).toInt(), (4f * density).toInt())
+            background = roundCard(Color.parseColor("#162033"), "#64748B", 18f, 1.4f)
+            addView(timelineText)
+            addView(timelineScrubber, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+        }
+        val transportRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, (4f * density).toInt(), 0, (4f * density).toInt())
+            addView(seekBackBtn)
+            addView(gap(6))
+            addView(playPauseBtn)
+            addView(gap(6))
+            addView(seekFwdBtn)
+            addView(gap(8))
+            addView(timelinePill, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+        }
         formatRow.addView(viewModeBtn)
         formatRow.addView(gap(6))
         formatRow.addView(reclineBtn)
         formatRow.addView(gap(6))
         formatRow.addView(stereoBtn)
-        formatRow.addView(gap(6))
-        formatRow.addView(seekBackBtn)
-        formatRow.addView(gap(6))
-        formatRow.addView(playPauseBtn)
-        formatRow.addView(gap(6))
-        formatRow.addView(seekFwdBtn)
         formatRow.addView(gap(6))
         formatRow.addView(sgsrBtn)
         formatRow.addView(gap(6))
@@ -386,6 +457,7 @@ class KidHubOverlay(
         enjoyCard.addView(enjoyHeader)
         enjoyCard.addView(moviesScroll)
         enjoyCard.addView(localScroll)
+        enjoyCard.addView(transportRow)
         enjoyCard.addView(formatScroll)
         enjoyPanel.addView(enjoyCard)
 
@@ -766,6 +838,26 @@ class KidHubOverlay(
         styleToggle(sgsrBtn, "SUPER-RES", sgsrOn)
         styleToggle(interpBtn, "SMOOTH FPS", interpOn)
         surroundBtn.text = "SURROUND: $surroundLabel"
+    }
+
+    fun isPointInsideTimelineScrubber(rawX: Float, rawY: Float): Boolean {
+        if (visibility != VISIBLE || enjoyPanel.visibility != VISIBLE || !timelineScrubber.isShown) {
+            return false
+        }
+        val loc = IntArray(2)
+        timelineScrubber.getLocationOnScreen(loc)
+        return rawX >= loc[0] && rawX <= loc[0] + timelineScrubber.width &&
+            rawY >= loc[1] && rawY <= loc[1] + timelineScrubber.height
+    }
+
+    fun updateCinemaTimeline(positionMs: Long, durationMs: Long) {
+        timelineDurationMs = durationMs.coerceAtLeast(0L)
+        val hasDuration = timelineDurationMs > 0L
+        timelineScrubber.isEnabled = hasDuration
+        if (!isScrubbingTimeline) {
+            timelineScrubber.progress = CinemaPreferencesState.positionToProgress(positionMs, timelineDurationMs)
+            timelineText.text = CinemaPreferencesState.formatTimelineLabel(positionMs, timelineDurationMs)
+        }
     }
 
     private fun makeRoundedPoster(widthPx: Int, heightPx: Int, radiusDp: Float): ImageView {

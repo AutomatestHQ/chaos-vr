@@ -529,6 +529,63 @@ class CompanionServerTest(unittest.TestCase):
                 self.assertIsNone(state.get_or_create_thumbnail("movies", bad))
                 self.assertEqual(ff_calls, first_calls)
 
+    def test_companion_server_pairing_uri_and_beacon_interval_wiring(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            srv = CompanionServer(
+                root / "movies",
+                root / "experiences",
+                host="127.0.0.1",
+                port=0,
+                cert_dir=root / "tls",
+                thumbs_dir=root / "thumbs",
+            )
+            try:
+                base_uri = srv.pairing_uri(advertise_host="192.168.1.10", tunnel_url="https://demo-vr.trycloudflare.com")
+                self.assertTrue(base_uri.startswith("chaosvr://pair?"))
+                self.assertIn("host=192.168.1.10", base_uri)
+                self.assertIn(f"port={srv.port}", base_uri)
+                self.assertIn(f"pin={srv.spki_sha256}", base_uri)
+                self.assertIn("tunnel=https%3A%2F%2Fdemo-vr.trycloudflare.com", base_uri)
+                self.assertNotIn("relay=", base_uri)
+
+                explicit = srv.pairing_uri(
+                    advertise_host="192.168.1.10",
+                    relay_url="https://relay.example.org:8443/",
+                )
+                self.assertIn("relay=https%3A%2F%2Frelay.example.org%3A8443", explicit)
+
+                mgr = CloudflaredTunnelManager(
+                    srv.port,
+                    cert_dir=root / "tls",
+                    beacon_enabled=True,
+                    beacon_relay_url="https://custom-relay.example",
+                    beacon_interval_s=1800.0,
+                    beacon_failure_retry_s=120.0,
+                )
+                srv.attach_tunnel_manager(mgr)
+                auto_uri = srv.pairing_uri(advertise_host="192.168.1.10")
+                self.assertIn("relay=https%3A%2F%2Fcustom-relay.example", auto_uri)
+                self.assertIsNotNone(mgr._beacon_publisher)
+                assert mgr._beacon_publisher is not None
+                self.assertEqual(mgr._beacon_publisher.interval_s, 1800.0)
+                self.assertEqual(mgr._beacon_publisher.failure_retry_s, 120.0)
+
+                # Disabled beacon must not advertise relay.
+                mgr_off = CloudflaredTunnelManager(srv.port, cert_dir=root / "tls", beacon_enabled=False)
+                srv.attach_tunnel_manager(mgr_off)
+                self.assertNotIn("relay=", srv.pairing_uri(advertise_host="192.168.1.10"))
+
+                # Direct CloudflaredTunnelManager rejects bad beacon_interval_s / beacon_failure_retry_s.
+                for bad_int in (True, 0, 5, float("nan"), float("inf")):
+                    with self.assertRaises(ValueError):
+                        CloudflaredTunnelManager(srv.port, cert_dir=root / "tls", beacon_enabled=True, beacon_interval_s=bad_int)  # type: ignore[arg-type]
+                for bad_retry in (True, 0, -1, float("nan"), float("inf")):
+                    with self.assertRaises(ValueError):
+                        CloudflaredTunnelManager(srv.port, cert_dir=root / "tls", beacon_enabled=True, beacon_failure_retry_s=bad_retry)  # type: ignore[arg-type]
+            finally:
+                srv.httpd.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

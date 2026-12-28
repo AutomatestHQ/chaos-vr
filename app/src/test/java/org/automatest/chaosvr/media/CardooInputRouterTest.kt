@@ -208,4 +208,60 @@ class CardooInputRouterTest {
             assertTrue(CardooInputRouter.feedbackCueLabel(kind).isNotBlank())
         }
     }
+
+    @Test
+    fun gazeRecenterDwellTrackerTriggersOncePerDiveAndCancelsCleanlyOnExit() {
+        val tracker = CardooInputRouter.GazeRecenterDwellTracker()
+
+        // Opt-in OFF never activates.
+        val off = tracker.update(enabled = false, pitchDeg = -80f, nowMs = 1000L)
+        assertFalse(off.active)
+        assertFalse(off.triggered)
+        assertEquals(0f, off.progress, 1e-4f)
+
+        // Start nadir dwell at -70 deg.
+        val start = tracker.update(enabled = true, pitchDeg = -70f, nowMs = 1000L)
+        assertTrue(start.active)
+        assertFalse(start.triggered)
+        assertEquals(0f, start.progress, 1e-4f)
+
+        // Mid-dwell inside hysteresis band (-62 deg) keeps progressing.
+        val mid = tracker.update(enabled = true, pitchDeg = -62f, nowMs = 2000L)
+        assertTrue(mid.active)
+        assertFalse(mid.triggered)
+        assertEquals(0.5f, mid.progress, 1e-3f)
+
+        // Exiting nadir above -58 deg cancels cleanly.
+        val cancelled = tracker.update(enabled = true, pitchDeg = -50f, nowMs = 2500L)
+        assertFalse(cancelled.active)
+        assertFalse(cancelled.triggered)
+        assertEquals(0f, cancelled.progress, 1e-4f)
+
+        // Fresh dive completes at 2000ms and fires exactly once.
+        tracker.update(enabled = true, pitchDeg = -75f, nowMs = 3000L)
+        val backJump = tracker.update(enabled = true, pitchDeg = -75f, nowMs = 2900L)
+        assertTrue(backJump.active)
+        assertEquals(0f, backJump.progress, 1e-4f)
+
+        val fire = tracker.update(enabled = true, pitchDeg = -75f, nowMs = 5000L)
+        assertFalse(fire.active)
+        assertTrue(fire.triggered)
+        assertEquals(1f, fire.progress, 1e-4f)
+
+        // Staying straight down does NOT re-trigger.
+        val held = tracker.update(enabled = true, pitchDeg = -80f, nowMs = 8000L)
+        assertFalse(held.active)
+        assertFalse(held.triggered)
+
+        // Looking up resets so a subsequent dive triggers again.
+        tracker.update(enabled = true, pitchDeg = -10f, nowMs = 8500L)
+        tracker.update(enabled = true, pitchDeg = -72f, nowMs = 9000L)
+        val second = tracker.update(enabled = true, pitchDeg = -72f, nowMs = 11000L)
+        assertTrue(second.triggered)
+
+        // Non-finite pitch resets safely.
+        val nan = tracker.update(enabled = true, pitchDeg = Float.NaN, nowMs = 12000L)
+        assertFalse(nan.active)
+        assertFalse(nan.triggered)
+    }
 }

@@ -201,4 +201,33 @@ class CinemaPreferencesAndRetryTest {
         assertEquals(1, secTries)
         ds.close()
     }
+
+    @Test
+    fun gazeRecenterPrefAndCinemaTimelineScrubberHelpersRoundTrip() {
+        val defaultPrefs = CinemaPreferencesState()
+        assertFalse(defaultPrefs.gazeRecenterEnabled)
+
+        val session = ChaosVrSessionController()
+        assertFalse(session.gazeRecenterEnabled)
+        assertTrue(session.toggleGazeRecenter())
+        assertTrue(session.gazeRecenterEnabled)
+        val raw = session.snapshotCinemaPreferences().serialize()
+
+        val restored = ChaosVrSessionController()
+        restored.applyCinemaPreferences(CinemaPreferencesState.deserialize(raw))
+        assertTrue(restored.gazeRecenterEnabled)
+        restored.setGazeRecenterEnabled(false)
+        assertFalse(restored.gazeRecenterEnabled)
+
+        // Timeline scrubber formatting & seek conversion helpers
+        assertEquals("0:00 / --:--", CinemaPreferencesState.formatTimelineLabel(0L, 0L))
+        assertEquals("0:30 / 2:00", CinemaPreferencesState.formatTimelineLabel(30_000L, 120_000L))
+        assertEquals("2:00 / 2:00", CinemaPreferencesState.formatTimelineLabel(999_000L, 120_000L))
+        assertEquals(0, CinemaPreferencesState.positionToProgress(10_000L, 0L))
+        assertEquals(250, CinemaPreferencesState.positionToProgress(30_000L, 120_000L))
+        assertEquals(1000, CinemaPreferencesState.positionToProgress(200_000L, 120_000L))
+        assertEquals(0L, CinemaPreferencesState.progressToSeekMs(500, 0L))
+        assertEquals(60_000L, CinemaPreferencesState.progressToSeekMs(500, 120_000L))
+        assertEquals(120_000L, CinemaPreferencesState.progressToSeekMs(1500, 120_000L))
+    }
 }

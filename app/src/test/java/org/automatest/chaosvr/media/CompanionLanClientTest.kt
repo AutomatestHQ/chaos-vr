@@ -765,4 +765,61 @@ class CompanionLanClientTest {
         }
         assertTrue(caughtTrav)
     }
+
+    @Test
+    fun resolveStartupPairingRespectsManualUnpairedFlag() {
+        val sealedCfg = CompanionPairingConfig(
+            host = "192.168.100.25",
+            port = 8765,
+            spkiPinHex = pin,
+            token = token,
+            relayUrl = "https://relay.example.org",
+        )
+        var assetCalls = 0
+        val loader = {
+            assetCalls++
+            sealedCfg
+        }
+
+        // Fresh install (manualUnpaired = false, no saved URI): auto-imports sealed asset.
+        val (freshCfg, freshAuto) = CompanionPairingConfig.resolveStartupPairing(null, false, loader)
+        assertEquals(sealedCfg, freshCfg)
+        assertTrue(freshAuto)
+        assertEquals(1, assetCalls)
+
+        // Explicit unpair (manualUnpaired = true): NEVER re-imports sealed asset!
+        val (unpairedCfg, unpairedAuto) = CompanionPairingConfig.resolveStartupPairing(null, true, loader)
+        assertNull(unpairedCfg)
+        assertFalse(unpairedAuto)
+        assertEquals(1, assetCalls)
+
+        // Even if a stale saved URI exists while manualUnpaired = true, stay unpaired.
+        val (staleCfg, staleAuto) = CompanionPairingConfig.resolveStartupPairing(sealedCfg.toPairingUri(), true, loader)
+        assertNull(staleCfg)
+        assertFalse(staleAuto)
+        assertEquals(1, assetCalls)
+
+        // Explicit re-pair (manualUnpaired = false, saved URI present): loads saved URI without reading asset.
+        val (savedCfg, savedAuto) = CompanionPairingConfig.resolveStartupPairing(sealedCfg.toPairingUri(), false, loader)
+        assertEquals(sealedCfg, savedCfg)
+        assertFalse(savedAuto)
+        assertEquals(1, assetCalls)
+
+        // Corrupt saved URI does not silently overwrite with sealed asset.
+        val (badCfg, badAuto) = CompanionPairingConfig.resolveStartupPairing("not-a-uri", false, loader)
+        assertNull(badCfg)
+        assertFalse(badAuto)
+        assertEquals(1, assetCalls)
+
+        // Tunnel URL validation rejects backslash, CRLF, C1, Unicode line sep, and embedded whitespace.
+        for (badUrl in listOf(
+            "https://evil.example\\",
+            "https://evil.example\r\nX-Test: 1",
+            "https://evil.example\u0085",
+            "https://evil.example\u2028",
+            "https://evil example.com",
+        )) {
+            assertNull("expected null for $badUrl", CompanionPairingConfig.validateTunnelUrl(badUrl))
+        }
+    }
 }

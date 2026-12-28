@@ -5,18 +5,28 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import zipfile
 from pathlib import Path
+from typing import Iterable
 
 ROOT = Path(__file__).resolve().parents[2]
 OWNER_COMPANION_ASSET_REL = Path("app/src/main/assets/owner-companion.uri")
 DEFAULT_COMPANION_TLS_DIR = Path.home() / ".config/chaos-vr/companion-tls"
+DEFAULT_MIN_VERSION_CODE = 4
+EXPECTED_PACKAGE_NAME = "org.automatest.chaosvr"
 FIXED_ZIP_DATE = (2026, 1, 1, 0, 0, 0)
 SKIP_PARTS = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", "dist", "build"})
+_BADGING_PKG_RE = re.compile(r"\bname='([^']+)'")
+_BADGING_VC_RE = re.compile(r"\bversionCode='(\d+)'")
+_BADGING_VN_RE = re.compile(r"\bversionName='([^']+)'")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_UPLOAD_VER_RE = re.compile(r"^[0-9][0-9A-Za-z._-]*$")
 
 
 def sha256_file(path: Path) -> str:
@@ -179,12 +189,185 @@ def _parse_apksigner_sha256(output: str) -> str:
     raise RuntimeError("could not parse certificate SHA-256 digest from apksigner output")
 
 
+def parse_aapt2_badging(output: str) -> tuple[str, int]:
+    """Extract (versionName, versionCode) from `aapt2 dump badging <apk>` output."""
+    _, version_name, version_code = _parse_aapt2_badging_full(output)
+    return version_name, version_code
+
+
+def _parse_aapt2_badging_full(output: str) -> tuple[str, str, int]:
+    for line in output.splitlines():
+        if not line.startswith("package:"):
+            continue
+        m_pkg = _BADGING_PKG_RE.search(line)
+        m_vc = _BADGING_VC_RE.search(line)
+        m_vn = _BADGING_VN_RE.search(line)
+        if not m_pkg or not m_vc or not m_vn:
+            raise RuntimeError("aapt2 badging package line missing name, versionCode, or versionName")
+        return m_pkg.group(1), m_vn.group(1), int(m_vc.group(1))
+    raise RuntimeError("could not find package line in aapt2 dump badging output")
+
+
+def verify_apk_badging(
+    apk_path: Path,
+    expected_version_name: str,
+    expected_version_code: int,
+    *,
+    baseline_version_code: int = DEFAULT_MIN_VERSION_CODE,
+    expected_package_name: str = EXPECTED_PACKAGE_NAME,
+    aapt2_bin: Path | None = None,
+) -> tuple[str, int]:
+    """Assert sealed APK reports expected CalVer versionName and strictly increasing versionCode."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools" / "rog-baker"))
+    from chaos_vr_baker.version_resolver import parse_commit_version, version_to_android_code
+
+    if isinstance(baseline_version_code, bool) or baseline_version_code < 0:
+        raise ValueError(f"invalid baseline_version_code: {baseline_version_code!r}")
+    parse_commit_version(expected_version_name)
+    derived_code = version_to_android_code(expected_version_name)
+    if isinstance(expected_version_code, bool) or expected_version_code != derived_code:
+        raise RuntimeError(
+            f"expected versionCode {expected_version_code} does not match CalVer {expected_version_name} -> {derived_code}"
+        )
+    if expected_version_code <= baseline_version_code:
+        raise RuntimeError(
+            f"APK versionCode downgrade/stagnation blocked: "
+            f"expected={expected_version_code} must be > baseline={baseline_version_code}"
+        )
+    tool = aapt2_bin if aapt2_bin is not None else _find_build_tool("aapt2")
+    proc = subprocess.run(
+        [str(tool), "dump", "badging", str(apk_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    if proc.returncode != 0:
+        err_tail = (proc.stderr or proc.stdout or "").strip().replace("\n", " ")[:240]
+        raise RuntimeError(f"aapt2 dump badging failed (rc={proc.returncode}): {err_tail}")
+    actual_pkg, actual_name, actual_code = _parse_aapt2_badging_full(proc.stdout)
+    if actual_pkg != expected_package_name:
+        raise RuntimeError(
+            f"APK package name mismatch: aapt2={actual_pkg!r} != expected={expected_package_name!r}"
+        )
+    parse_commit_version(actual_name)
+    if actual_name != expected_version_name:
+        raise RuntimeError(
+            f"APK versionName mismatch: aapt2={actual_name!r} != expected={expected_version_name!r}"
+        )
+    if actual_code != expected_version_code or actual_code != version_to_android_code(actual_name):
+        raise RuntimeError(
+            f"APK versionCode mismatch: aapt2={actual_code} != expected={expected_version_code}"
+        )
+    if actual_code <= baseline_version_code:
+        raise RuntimeError(
+            f"APK versionCode downgrade/stagnation blocked: aapt2={actual_code} <= baseline={baseline_version_code}"
+        )
+    return actual_name, actual_code
+
+
+def compute_fresh_upload_names(
+    version_str: str,
+    apk_sha256: str,
+    zip_sha256: str | None = None,
+    *,
+    short_len: int = 8,
+) -> dict[str, str]:
+    """Build digest-suffixed Drive-cache-safe release upload filenames."""
+    clean_ver = version_str.strip().removeprefix("v")
+    if not _UPLOAD_VER_RE.fullmatch(clean_ver) or ".." in clean_ver:
+        raise ValueError(f"invalid version for upload naming: {version_str!r}")
+    clean_apk_sha = apk_sha256.strip().lower()
+    if not _SHA256_RE.fullmatch(clean_apk_sha):
+        raise ValueError("apk_sha256 must be 64 lowercase hex characters")
+    if short_len < 6 or short_len > 64:
+        raise ValueError("short_len must be in 6..64")
+    names = {
+        "fresh_upload_apk_name": f"chaos-vr-v{clean_ver}-{clean_apk_sha[:short_len]}.apk",
+    }
+    if zip_sha256 is not None:
+        clean_zip_sha = zip_sha256.strip().lower()
+        if not _SHA256_RE.fullmatch(clean_zip_sha):
+            raise ValueError("zip_sha256 must be 64 lowercase hex characters")
+        names["fresh_upload_zip_name"] = f"chaos-vr-rog-baker-v{clean_ver}-{clean_zip_sha[:short_len]}.zip"
+    return names
+
+
+def verify_drive_upload_collision(candidate_name: str, existing_names: Iterable[str]) -> None:
+    """Fail closed if a fresh-upload filename collides with any previously uploaded Drive filename."""
+    norm_cand = candidate_name.strip().lower()
+    if not norm_cand:
+        raise ValueError("candidate_name must be non-empty")
+    existing_lower = {name.strip().lower() for name in existing_names if name and name.strip()}
+    if norm_cand in existing_lower:
+        raise RuntimeError(
+            f"Drive-cache filename collision detected for {candidate_name!r}; rebuild or bump version"
+        )
+
+
+def _load_known_drive_names(path: Path) -> list[str]:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError as exc:
+        if path.is_symlink():
+            raise ValueError(f"known-drive-names symlink rejected: {path}") from exc
+        raise FileNotFoundError(f"known-drive-names file not found: {path}") from exc
+    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        text = fh.read()
+    stripped = text.strip()
+    if not stripped:
+        return []
+    if stripped.startswith("["):
+        data = json.loads(stripped)
+        if not isinstance(data, list):
+            raise ValueError("known-drive-names JSON must be a list")
+        out_list: list[str] = []
+        for entry in data:
+            if isinstance(entry, str):
+                out_list.append(entry)
+            elif isinstance(entry, dict):
+                raw_name = entry.get("Name")
+                raw_path = entry.get("Path")
+                if isinstance(raw_name, str) and raw_name.strip():
+                    out_list.append(raw_name.strip())
+                elif isinstance(raw_path, str) and raw_path.strip():
+                    out_list.append(Path(raw_path.strip()).name)
+                else:
+                    raise ValueError("known-drive-names JSON list items must be strings or rclone lsjson objects")
+            else:
+                raise ValueError("known-drive-names JSON list items must be strings or rclone lsjson objects")
+        return out_list
+    if stripped.startswith("{"):
+        data = json.loads(stripped)
+        if not isinstance(data, dict):
+            raise ValueError("known-drive-names JSON must be an object or list")
+        recognized_keys = ("fresh_upload_apk_name", "fresh_upload_zip_name", "names", "files")
+        matched = [k for k in recognized_keys if k in data]
+        if not matched:
+            raise ValueError("known-drive-names JSON object has no recognized filename keys")
+        out: list[str] = []
+        for k in matched:
+            v = data[k]
+            if isinstance(v, str):
+                out.append(v)
+            elif isinstance(v, list):
+                if not all(isinstance(item, str) for item in v):
+                    raise ValueError(f"known-drive-names field {k!r} must contain only strings")
+                out.extend(v)
+            else:
+                raise ValueError(f"known-drive-names field {k!r} must be a string or list of strings")
+        return out
+    return [line.strip() for line in text.splitlines() if line.strip() and not line.strip().startswith("#")]
+
+
 def stage_owner_companion_asset(
     repo_root: Path,
     tls_dir: Path,
     *,
     host: str | None = None,
     port: int = 8765,
+    relay_url: str | None = None,
 ) -> tuple[Path, list[Path]]:
     """Write a temporary 0600 owner-companion.uri asset for local sealed APK builds."""
     if isinstance(port, bool) or not (1 <= int(port) <= 65535):
@@ -206,8 +389,13 @@ def stage_owner_companion_asset(
         build_pairing_uri,
         detect_local_lan_ips,
         read_tunnel_state,
+        validate_relay_url,
         validate_tunnel_url,
     )
+
+    clean_relay = ""
+    if relay_url is not None:
+        clean_relay = validate_relay_url(relay_url)
 
     eff_host = (host or "").strip()
     if not eff_host:
@@ -222,7 +410,14 @@ def stage_owner_companion_asset(
         except ValueError:
             tunnel_url = ""
 
-    uri = build_pairing_uri(eff_host, int(port), pin_hex, token, tunnel_url=tunnel_url)
+    uri = build_pairing_uri(
+        eff_host,
+        int(port),
+        pin_hex,
+        token,
+        tunnel_url=tunnel_url,
+        relay_url=clean_relay,
+    )
     asset_path = repo_root / OWNER_COMPANION_ASSET_REL
     created_dirs: list[Path] = []
     cur = asset_path.parent
@@ -280,18 +475,63 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--companion-tls-dir", type=Path, default=DEFAULT_COMPANION_TLS_DIR, help="Directory containing spki.sha256 and token.hex")
     parser.add_argument("--companion-host", default=None, help="LAN host/IP for sealed owner pairing URI")
     parser.add_argument("--companion-port", type=int, default=8765, help="Companion TLS port for sealed owner pairing URI")
+    parser.add_argument("--companion-relay-url", default=None, help="Custom HTTPS-only CVRB1 beacon relay origin to seal into owner-companion.uri")
+    parser.add_argument(
+        "--baseline-version-code",
+        type=int,
+        default=DEFAULT_MIN_VERSION_CODE,
+        help=f"Strict lower bound for sealed APK versionCode (default: {DEFAULT_MIN_VERSION_CODE})",
+    )
+    parser.add_argument(
+        "--known-drive-names",
+        type=Path,
+        default=None,
+        help="Optional newline or JSON file listing previously uploaded Drive filenames to prevent cache collisions",
+    )
     args = parser.parse_args(argv)
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools" / "rog-baker"))
-    from chaos_vr_baker.version_resolver import derive_from_git, version_to_android_code
-    if args.version:
-        version_str = args.version.lstrip("v")
-        version_code = version_to_android_code(version_str) if version_str.count(".") == 2 and len(version_str.split(".")[1]) == 8 else 4
+    from chaos_vr_baker.companion_server import validate_relay_url
+    from chaos_vr_baker.version_resolver import derive_from_git, parse_commit_version, version_to_android_code
+    clean_relay: str | None = None
+    if args.companion_relay_url is not None:
+        if not args.seal_owner_companion:
+            print("[RELEASE-FAIL] --companion-relay-url requires --seal-owner-companion", file=sys.stderr)
+            return 2
+        try:
+            clean_relay = validate_relay_url(args.companion_relay_url)
+        except ValueError as exc:
+            print(f"[RELEASE-FAIL] invalid --companion-relay-url: {exc}", file=sys.stderr)
+            return 2
+
+    if args.version is not None:
+        version_str = args.version.strip().removeprefix("v")
+        try:
+            parse_commit_version(version_str)
+            version_code = version_to_android_code(version_str)
+        except ValueError as exc:
+            print(f"[RELEASE-FAIL] invalid CalVer --version: {exc}", file=sys.stderr)
+            return 2
         release_meta = {"schema_version": 1, "version": version_str, "android_version_code": version_code}
     else:
         release_meta = derive_from_git(ROOT, major=1)
         version_str = str(release_meta["version"])
         version_code = int(release_meta["android_version_code"])
+
+    if args.baseline_version_code < 0 or version_code <= args.baseline_version_code:
+        print(
+            f"[RELEASE-FAIL] versionCode {version_code} must be strictly greater than baseline {args.baseline_version_code}",
+            file=sys.stderr,
+        )
+        return 2
+
+    known_drive_names: list[str] | None = None
+    if args.known_drive_names is not None:
+        try:
+            known_drive_names = _load_known_drive_names(args.known_drive_names)
+        except (OSError, ValueError) as exc:
+            print(f"[RELEASE-FAIL] invalid --known-drive-names: {exc}", file=sys.stderr)
+            return 2
 
     if args.seal_owner_companion and args.skip_gradle:
         print("[RELEASE-FAIL] --seal-owner-companion cannot be combined with --skip-gradle", file=sys.stderr)
@@ -332,6 +572,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.companion_tls_dir,
                 host=args.companion_host,
                 port=args.companion_port,
+                relay_url=clean_relay,
             )
         if not args.skip_gradle:
             subprocess.run(
@@ -385,17 +626,43 @@ def main(argv: list[str] | None = None) -> int:
         return 3
 
     verify_apk_contents(signed_apk, require_owner_companion=args.seal_owner_companion)
+    verify_apk_badging(
+        signed_apk,
+        version_str,
+        version_code,
+        baseline_version_code=args.baseline_version_code,
+    )
     subprocess.run(
         [sys.executable, str(ROOT / "scripts/ci/check_lgpl_ffmpeg_audit.py"), "--apk", str(signed_apk)],
         check=True,
     )
 
-    build_deterministic_baker_zip(ROOT / "tools/rog-baker", dist_dir / zip_name, version=version_str, release_meta=release_meta)
-    import json
-    (dist_dir / "RELEASE_META.json").write_text(json.dumps(release_meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    baker_zip = build_deterministic_baker_zip(
+        ROOT / "tools/rog-baker",
+        dist_dir / zip_name,
+        version=version_str,
+        release_meta=release_meta,
+    )
+    fresh_names = compute_fresh_upload_names(
+        version_str,
+        sha256_file(signed_apk),
+        sha256_file(baker_zip),
+    )
+    if known_drive_names is not None:
+        try:
+            verify_drive_upload_collision(fresh_names["fresh_upload_apk_name"], known_drive_names)
+            verify_drive_upload_collision(fresh_names["fresh_upload_zip_name"], known_drive_names)
+        except (RuntimeError, ValueError) as exc:
+            print(f"[RELEASE-FAIL] {exc}", file=sys.stderr)
+            return 3
+    out_meta = dict(release_meta)
+    out_meta.update(fresh_names)
+    (dist_dir / "RELEASE_META.json").write_text(json.dumps(out_meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     sums_path = write_and_verify_sha256sums(dist_dir, [apk_name, zip_name, "RELEASE_META.json"])
     print(f"PASS: Sealed release v{version_str} (versionCode={version_code}) ready in {dist_dir}")
     print(f"CERT_SHA256={actual_fp}")
+    print(f"FRESH_UPLOAD_APK={fresh_names['fresh_upload_apk_name']}")
+    print(f"FRESH_UPLOAD_ZIP={fresh_names['fresh_upload_zip_name']}")
     print(sums_path.read_text(encoding="utf-8").strip())
     return 0
 

@@ -401,6 +401,122 @@ class LibraryManagerAndGuiTest(unittest.TestCase):
             self.assertEqual(b2, fake_png)
             self.assertEqual(calls, 1)
 
+    def test_move_to_archive_defaults_to_archive_rejects_symlinks_and_wires_gui(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_home = root / "home"
+            with mock.patch("chaos_vr_baker.library_manager.Path.home", return_value=fake_home):
+                mgr = ChaosVrLibraryManager()
+            self.assertEqual(mgr.archive_dir, (fake_home / "ChaosVR" / "Archive").resolve())
+
+            vid = mgr.experiences_dir / "10-busch-gardens-coaster.360.mp4"
+            vid.write_bytes(b"COASTER_ONE")
+            sidecar = vid.with_suffix(".meta.json")
+            sidecar.write_text('{"title":"Busch Gardens"}', encoding="utf-8")
+
+            # Pre-seed an existing archive file and a dangling symlink at -1 to prove zero overwrite.
+            arch_exp = mgr.archive_dir / "experiences"
+            arch_exp.mkdir(parents=True, exist_ok=True)
+            (arch_exp / vid.name).write_bytes(b"EXISTING_ARCHIVE")
+            (arch_exp / "10-busch-gardens-coaster.360-1.mp4").symlink_to(root / "nonexistent-target")
+
+            res = mgr.move_to_archive("experiences", vid.name)
+            self.assertEqual(res["action"], "removed_to_archive")
+            self.assertFalse(vid.exists())
+            self.assertFalse(sidecar.exists())
+            self.assertEqual((arch_exp / vid.name).read_bytes(), b"EXISTING_ARCHIVE")
+            # Whole stem family moves together to matching -2 suffix without detaching sidecar!
+            self.assertEqual((arch_exp / "10-busch-gardens-coaster.360-2.mp4").read_bytes(), b"COASTER_ONE")
+            self.assertTrue((arch_exp / "10-busch-gardens-coaster.360-2.meta.json").is_file())
+            self.assertFalse((arch_exp / sidecar.name).exists())
+
+            # Cross-FS fallback (EXDEV) copies atomically via O_EXCL|O_NOFOLLOW without overwriting.
+            vid2 = mgr.experiences_dir / "exdev_clip.360.mp4"
+            vid2.write_bytes(b"EXDEV_PAYLOAD")
+            with mock.patch("chaos_vr_baker.library_manager.os.link", side_effect=OSError(18, "cross-device link")):
+                res_exdev = mgr.move_to_archive("experiences", vid2.name)
+            self.assertFalse(vid2.exists())
+            self.assertEqual(Path(res_exdev["archived"][0]).read_bytes(), b"EXDEV_PAYLOAD")
+
+            # EXDEV FileExistsError MUST preserve pre-existing destination file and dangling symlink!
+            from chaos_vr_baker.library_manager import _atomic_move_no_overwrite
+            src_keep = mgr.experiences_dir / "keep_src.mp4"
+            src_keep.write_bytes(b"SRC_KEEP")
+            existing_dst = arch_exp / "existing_dst.mp4"
+            existing_dst.write_bytes(b"DO_NOT_DELETE")
+            dangling_dst = arch_exp / "dangling_dst.mp4"
+            dangling_dst.symlink_to(root / "missing-target")
+            with mock.patch("chaos_vr_baker.library_manager.os.link", side_effect=OSError(18, "EXDEV")):
+                with self.assertRaises(FileExistsError):
+                    _atomic_move_no_overwrite(src_keep, existing_dst)
+                with self.assertRaises(FileExistsError):
+                    _atomic_move_no_overwrite(src_keep, dangling_dst)
+            self.assertTrue(src_keep.is_file())
+            self.assertEqual(existing_dst.read_bytes(), b"DO_NOT_DELETE")
+            self.assertTrue(dangling_dst.is_symlink())
+
+            # Mid-batch non-FileExistsError rolls back already-moved target so stem family never splits!
+            vid3 = mgr.experiences_dir / "rollback_clip.360.mp4"
+            vid3.write_bytes(b"VID3")
+            meta3 = vid3.with_suffix(".meta.json")
+            meta3.write_text('{"title":"Rollback"}', encoding="utf-8")
+            real_move = _atomic_move_no_overwrite
+            move_calls = 0
+
+            def _fail_second(s: Path, d: Path) -> None:
+                nonlocal move_calls
+                move_calls += 1
+                if move_calls == 2:
+                    raise OSError(28, "No space left on device")
+                real_move(s, d)
+
+            with mock.patch("chaos_vr_baker.library_manager._atomic_move_no_overwrite", side_effect=_fail_second):
+                with self.assertRaises(OSError):
+                    mgr.move_to_archive("experiences", vid3.name)
+            self.assertTrue(vid3.is_file())
+            self.assertTrue(meta3.is_file())
+            self.assertFalse((arch_exp / vid3.name).exists())
+
+            # Symlink media item inside library dir must be rejected.
+            real_inner = mgr.experiences_dir / "real.mp4"
+            real_inner.write_bytes(b"REAL")
+            sym_inner = mgr.experiences_dir / "link.mp4"
+            sym_inner.symlink_to(real_inner)
+            with self.assertRaises(ValueError):
+                mgr.move_to_archive("experiences", "link.mp4")
+            self.assertTrue(real_inner.is_file())
+
+            # Symlink archive subdir must be rejected.
+            sym_movies_arch = mgr.archive_dir / "movies"
+            sym_movies_arch.symlink_to(root)
+            mv = mgr.movies_dir / "safe.mp4"
+            mv.write_bytes(b"KEEP")
+            with self.assertRaises(ValueError):
+                mgr.move_to_archive("movies", "safe.mp4")
+            self.assertTrue(mv.is_file())
+
+            # GUI _archive_selected calls move_to_archive and updates status/refresh.
+            mod = importlib.import_module("chaos_vr_baker.desktop_gui")
+            app = mod.ChaosVrCompanionApp.__new__(mod.ChaosVrCompanionApp)
+            app.manager = mock.Mock()
+            app.manager.archive_dir = mgr.archive_dir
+            app.manager.move_to_archive.return_value = {"archived": [str(arch_exp / "a.mp4")]}
+            app._selected_filename = mock.Mock(return_value="a.mp4")
+            app.status_var = mock.Mock()
+            app.refresh_all = mock.Mock()
+            app._archive_selected("experiences")
+            app.manager.move_to_archive.assert_called_once_with("experiences", "a.mp4")
+            app.refresh_all.assert_called_once()
+            self.assertIn("Moved 'a.mp4'", app.status_var.set.call_args.args[0])
+
+            # Error path surfaces clean error dialog & status without uncaught Tk exception.
+            app.manager.move_to_archive.side_effect = ValueError("Symlink rejected: 'bad.mp4'")
+            app._selected_filename = mock.Mock(return_value="bad.mp4")
+            with mock.patch("chaos_vr_baker.desktop_gui.messagebox.showerror") as mock_err:
+                app._archive_selected("experiences")
+            mock_err.assert_called_once()
+            self.assertIn("[INVALID_INPUT]", app.status_var.set.call_args.args[0])
+
 
 if __name__ == "__main__":
     unittest.main()
