@@ -22,8 +22,11 @@ from chaos_vr_baker.cvr3d_format import (  # noqa: E402
     write_cvr3d_sidecar,
 )
 from chaos_vr_baker.pipeline import (  # noqa: E402
+    ANDROID_MOVIES_DIR,
     TemporalDepthSmoother,
+    build_adb_transfer_cmds,
     build_decode_cmd,
+    build_drive_transfer_cmds,
     build_hevc_nvenc_cmd,
     compute_max_disparity_px,
     warp_dibr_full_sbs_rgb,
@@ -106,12 +109,32 @@ class RogBakerTest(unittest.TestCase):
         sbs = warp_dibr_full_sbs_rgb(rgb, depth, w, h, parallax_deg=1.5)
         self.assertEqual(len(sbs), w * 2 * h * 3)
 
-        dec = build_decode_cmd(Path("in.mp4"))
+        dec = build_decode_cmd(Path("in.mp4"), upscale="sgsr", interpolate_fps=60.0)
         self.assertIn("rawvideo", dec)
         self.assertIn("rgb24", dec)
-        enc = build_hevc_nvenc_cmd(Path("out.sbs.mp4"))
+        vf = dec[dec.index("-vf") + 1]
+        self.assertIn("minterpolate=fps=60.000", vf)
+        self.assertIn("unsharp=5:5:0.8:5:5:0.0", vf)
+
+        enc = build_hevc_nvenc_cmd(
+            Path("out.sbs.mp4"),
+            fps=60.0,
+            source_audio_path=Path("in.mp4"),
+            preserve_surround=True,
+        )
         self.assertIn("hevc_nvenc", enc)
         self.assertIn("3840x1080", enc)
+        self.assertIn("1:a?", enc)
+        self.assertIn("384k", enc)
+
+        adb_cmds = build_adb_transfer_cmds(Path("/tmp/m.sbs.mp4"), Path("/tmp/m.cvr3d"), serial="SER1")
+        self.assertEqual(adb_cmds[0][:3], ["adb", "-s", "SER1"])
+        self.assertIn(ANDROID_MOVIES_DIR, adb_cmds[0])
+        self.assertEqual(adb_cmds[-1][3:5], ["shell", "sha256sum"])
+
+        drive_cmds = build_drive_transfer_cmds(Path("/tmp/m.sbs.mp4"), Path("/tmp/m.cvr3d"))
+        self.assertEqual(drive_cmds[0][0:2], ["rclone", "copy"])
+        self.assertEqual(drive_cmds[2][0:2], ["rclone", "check"])
 
     def test_cli_bake_and_verify_deterministic_ci_mode(self) -> None:
         env_key = "CVR_BAKER_TEST_KEY"
