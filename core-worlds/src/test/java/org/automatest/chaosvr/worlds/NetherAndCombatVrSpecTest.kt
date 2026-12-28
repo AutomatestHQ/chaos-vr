@@ -25,6 +25,7 @@ class NetherAndCombatVrSpecTest {
         assertEquals(4, loadout.effectiveDamage(10))
         assertEquals(0, loadout.effectiveDamage(0))
         assertEquals(0, loadout.effectiveDamage(-5))
+        assertEquals(0, loadout.effectiveDamage(Int.MIN_VALUE))
 
         val blocking = loadout.copy(shieldRaised = true)
         assertFalse(blocking.canFireBow())

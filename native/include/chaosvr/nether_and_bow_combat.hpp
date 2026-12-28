@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 
 namespace chaosvr::mcvr::nether {
@@ -53,7 +54,7 @@ inline float computeBowDrawSpeedMps(float pull_seconds) {
 }
 
 inline int computeArrowImpactDamage(float speed_mps, bool critical_full_draw) {
-    if (!std::isfinite(speed_mps) || speed_mps <= 0.0f) return critical_full_draw ? 4 : 1;
+    if (!std::isfinite(speed_mps) || speed_mps <= 0.0f) return 1;
     const float bounded = std::min(speed_mps, 100.0f);
     const int base = std::max(1, static_cast<int>(std::ceil(bounded * 0.22f)));
     return critical_full_draw ? (base + 3) : base;
@@ -75,6 +76,13 @@ inline void stepArrowFlight60Hz(ArrowState& a) {
     a.vx *= 0.995f;
     a.vz *= 0.995f;
     a.vy = (a.vy - 20.0f * dt) * 0.995f;
+    if (
+        !std::isfinite(a.x) || !std::isfinite(a.y) || !std::isfinite(a.z) ||
+        !std::isfinite(a.vx) || !std::isfinite(a.vy) || !std::isfinite(a.vz)
+    ) {
+        a.active = false;
+        return;
+    }
     if (a.y <= 0.0f) {
         a.y = 0.0f;
         a.active = false;
@@ -85,8 +93,8 @@ inline int mitigateIncomingDamage(int raw_damage, int armor_points, bool frontal
     if (raw_damage <= 0 || frontal_shield_raised) return 0;
     const int pts = std::clamp(armor_points, 0, 20);
     const double factor = 1.0 - static_cast<double>(pts) * 0.04;
-    const long scaled = std::lround(static_cast<double>(raw_damage) * factor);
-    return static_cast<int>(std::clamp(scaled, 1L, static_cast<long>(raw_damage)));
+    const long long scaled = std::llround(static_cast<double>(raw_damage) * factor);
+    return static_cast<int>(std::clamp(scaled, 1LL, static_cast<long long>(raw_damage)));
 }
 
 // Validates a 4-wide x 5-tall Obsidian portal frame (2x3 interior AIR) and ignites NETHER_PORTAL blocks.
@@ -123,19 +131,31 @@ inline bool stepPortalWarp20Hz(PortalTraveler& tr, bool inside_portal) {
         tr.portal_ticks = 0;
         return false;
     }
-    tr.portal_ticks = std::max(0, tr.portal_ticks) + 1;
-    if (tr.portal_ticks < 80) return false;
+    const int ticks = std::max(0, tr.portal_ticks);
+    if (ticks < 79) {
+        tr.portal_ticks = ticks + 1;
+        return false;
+    }
     tr.portal_ticks = 0;
     if (tr.dimension == DimensionKind::OVERWORLD) {
+        const float nx = tr.x * 0.125f;
+        const float nz = tr.z * 0.125f;
+        if (!std::isfinite(nx) || !std::isfinite(nz)) return false;
         tr.dimension = DimensionKind::NETHER;
-        tr.x *= 0.125f;
-        tr.z *= 0.125f;
-    } else {
-        tr.dimension = DimensionKind::OVERWORLD;
-        tr.x *= 8.0f;
-        tr.z *= 8.0f;
+        tr.x = nx;
+        tr.z = nz;
+        return true;
     }
-    return true;
+    if (tr.dimension == DimensionKind::NETHER) {
+        const float nx = tr.x * 8.0f;
+        const float nz = tr.z * 8.0f;
+        if (!std::isfinite(nx) || !std::isfinite(nz)) return false;
+        tr.dimension = DimensionKind::OVERWORLD;
+        tr.x = nx;
+        tr.z = nz;
+        return true;
+    }
+    return false;
 }
 
 inline bool canSleepInDimension(DimensionKind dim) {
