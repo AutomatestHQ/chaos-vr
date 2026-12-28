@@ -8,8 +8,16 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-from .companion_server import DEFAULT_CERT_DIR, build_pairing_uri, detect_local_lan_ips, ensure_auth_token, ensure_pinned_tls_cert
+from .companion_server import (
+    DEFAULT_CERT_DIR,
+    build_pairing_uri,
+    detect_local_lan_ips,
+    ensure_auth_token,
+    ensure_pinned_tls_cert,
+    read_tunnel_state,
+)
 from .library_manager import ChaosVrLibraryManager
+from .version_resolver import resolve_runtime_version
 
 # Caliber v2.0 + Voxel Emerald palette (zero legacy sapphire hexes).
 BG_DARK = "#0F172A"
@@ -50,7 +58,11 @@ def _service_is_active() -> bool:
 class ChaosVrCompanionApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
-        self.root.title("Chaos VR Companion")
+        ver = resolve_runtime_version(
+            repo_root=Path(__file__).resolve().parents[3],
+            release_meta_path=Path(__file__).resolve().parents[1] / "RELEASE_META.json",
+        )["version"]
+        self.root.title(f"Chaos VR Companion v{ver}")
         self.root.geometry("980x660")
         self.root.minsize(820, 540)
         self.root.configure(bg=BG_DARK)
@@ -118,7 +130,7 @@ class ChaosVrCompanionApp:
         right = tk.Frame(hdr, bg=CARD_BG)
         right.pack(side="right")
         self._btn(right, "Start / Stop Server", self._toggle_server, bg=EMERALD_BG, border=EMERALD_HI).pack(side="left", padx=4)
-        self._btn(right, "Copy Pairing URI", self._copy_pairing_uri).pack(side="left", padx=4)
+        self._btn(right, "Copy Pairing URI (LAN + Internet)", self._copy_pairing_uri).pack(side="left", padx=4)
         self._btn(right, "Refresh", self.refresh_all).pack(side="left", padx=4)
 
     def _build_tabs(self) -> None:
@@ -207,7 +219,10 @@ class ChaosVrCompanionApp:
 
     def refresh_all(self) -> None:
         active = _service_is_active()
-        self.srv_var.set(f"Server: {'RUNNING' if active else 'STOPPED'}  |  Movies: {self.manager.movies_dir}  |  Rides: {self.manager.experiences_dir}")
+        t_state = read_tunnel_state(DEFAULT_CERT_DIR)
+        t_url = str(t_state.get("tunnel_url", "")).strip()
+        net_label = f"Internet: {t_url}" if t_url else "Internet: OFF"
+        self.srv_var.set(f"Server: {'RUNNING' if active else 'STOPPED'}  |  {net_label}  |  Movies: {self.manager.movies_dir}  |  Rides: {self.manager.experiences_dir}")
         self._reload_tree(self.movies_tree, self.manager.list_items("movies"))
         self._reload_tree(self.exp_tree, self.manager.list_items("experiences"))
 
@@ -248,10 +263,12 @@ class ChaosVrCompanionApp:
         host = ips[0] if ips else "127.0.0.1"
         _, _, pin = ensure_pinned_tls_cert(DEFAULT_CERT_DIR, san_ips=ips)
         token = ensure_auth_token(DEFAULT_CERT_DIR)
-        uri = build_pairing_uri(host, 8765, pin, token)
+        tunnel_url = str(read_tunnel_state(DEFAULT_CERT_DIR).get("tunnel_url", "")).strip()
+        uri = build_pairing_uri(host, 8765, pin, token, tunnel_url=tunnel_url)
         self.root.clipboard_clear()
         self.root.clipboard_append(uri)
-        self.status_var.set("Copied pinned TLSv1.3 pairing URI to clipboard.")
+        scope = "LAN + Internet tunnel" if tunnel_url else "LAN only"
+        self.status_var.set(f"Copied pairing URI ({scope}) to clipboard.")
 
     def _import_movie(self) -> None:
         path = filedialog.askopenfilename(title="Import Movie into Chaos VR Library")

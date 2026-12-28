@@ -8,26 +8,51 @@ import java.net.URL
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.security.MessageDigest
+import java.security.SecureRandom
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 import javax.net.ssl.HostnameVerifier
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLContext
+import javax.net.ssl.TrustManagerFactory
 
 data class CompanionPairingConfig(
     val host: String,
     val port: Int,
     val spkiPinHex: String,
     val token: String,
+    val tunnelUrl: String? = null,
 ) {
     fun baseUrl(): String = "https://$host:$port"
+
+    fun normalizedTunnelUrl(): String? = validateTunnelUrl(tunnelUrl)
 
     fun toPairingUri(): String {
         val h = URLEncoder.encode(host, "UTF-8")
         val p = URLEncoder.encode(spkiPinHex.lowercase(), "UTF-8")
         val t = URLEncoder.encode(token, "UTF-8")
-        return "chaosvr://pair?host=$h&port=$port&pin=$p&token=$t"
+        val base = "chaosvr://pair?host=$h&port=$port&pin=$p&token=$t"
+        val cleanTunnel = normalizedTunnelUrl() ?: return base
+        return "$base&tunnel=${URLEncoder.encode(cleanTunnel, "UTF-8")}"
     }
 
     companion object {
+        fun validateTunnelUrl(raw: String?): String? {
+            val cleaned = raw?.trim()?.trimEnd('/') ?: return null
+            if (cleaned.isEmpty()) return null
+            if (!cleaned.startsWith("https://", ignoreCase = true)) return null
+            return try {
+                val u = URL(cleaned)
+                if (!u.protocol.equals("https", ignoreCase = true)) return null
+                if (u.host.isNullOrBlank() || !u.userInfo.isNullOrEmpty()) return null
+                if (!u.query.isNullOrEmpty() || !u.ref.isNullOrEmpty()) return null
+                val portSuffix = if (u.port > 0 && u.port != 443) ":${u.port}" else ""
+                "https://${u.host}$portSuffix"
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
         fun parsePairingUri(raw: String): CompanionPairingConfig? {
             val trimmed = raw.trim()
             if (!trimmed.startsWith("chaosvr://pair?")) return null
@@ -44,10 +69,13 @@ data class CompanionPairingConfig(
             val port = params["port"]?.toIntOrNull() ?: return null
             val pin = params["pin"]?.trim()?.lowercase().orEmpty()
             val token = params["token"]?.trim().orEmpty()
+            val rawTunnel = params["tunnel"]?.trim()
+            if (rawTunnel != null && rawTunnel.isNotEmpty() && validateTunnelUrl(rawTunnel) == null) return null
+            val cleanTunnel = validateTunnelUrl(rawTunnel)
             if (host.isEmpty() || port !in 1..65535) return null
             if (pin.length != 64 || !pin.all { it in '0'..'9' || it in 'a'..'f' }) return null
             if (token.length < 16) return null
-            return CompanionPairingConfig(host, port, pin, token)
+            return CompanionPairingConfig(host, port, pin, token, cleanTunnel)
         }
     }
 }
@@ -73,38 +101,141 @@ data class CompanionCatalog(
 )
 
 /**
- * Pure TLSv1.3 leaf-SPKI pinned HTTPS client for browsing, streaming, and downloading movies
- * and Top-10 VR experiences from the local Companion Computer. Zero public CA fallback.
+ * Dual-transport zero-trust TLSv1.3 client:
+ * - LAN transport: leaf-SPKI pinned DualPinSpkiTrustManager (zero public CA fallback, 2.5s fast probe).
+ * - Internet tunnel transport (when tunnelUrl is set): standard TLSv1.3 scoped strictly to this client
+ *   plus mandatory constant-time X-ChaosVR-Server-Proof HMAC-SHA256 bound to (token, spkiPinHex, nonce, path).
  */
 class CompanionLanClient(val config: CompanionPairingConfig) {
     private val pinBytes: ByteArray = hexToBytes(config.spkiPinHex)
-    private val sslContext: SSLContext = SSLContext.getInstance(DualPinSpkiTrustManager.REQUIRED_TLS_PROTOCOL).apply {
+    private val nonceRng = SecureRandom()
+    private val lanSslContext: SSLContext = SSLContext.getInstance(DualPinSpkiTrustManager.REQUIRED_TLS_PROTOCOL).apply {
         init(null, arrayOf(DualPinSpkiTrustManager(pinBytes, pinBytes)), null)
     }
-    private val hostnameVerifier = HostnameVerifier { hostname, _ ->
+    private val tunnelSslContext: SSLContext? = config.normalizedTunnelUrl()?.let {
+        val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
+            init(null as java.security.KeyStore?)
+        }
+        SSLContext.getInstance(DualPinSpkiTrustManager.REQUIRED_TLS_PROTOCOL).apply {
+            init(null, tmf.trustManagers, null)
+        }
+    }
+    private val lanHostnameVerifier = HostnameVerifier { hostname, _ ->
         hostname.equals(config.host, ignoreCase = true) ||
             hostname.equals("localhost", ignoreCase = true) ||
             hostname == "127.0.0.1"
     }
+    @Volatile private var preferTunnel: Boolean = false
 
-    fun openPinnedConnection(path: String, method: String = "GET", rangeHeader: String? = null): HttpsURLConnection {
-        val url = URL("${config.baseUrl()}$path")
+    fun activeTransportLabel(): String = if (preferTunnel && tunnelSslContext != null) "Internet" else "LAN"
+
+    fun isUsingTunnel(): Boolean = preferTunnel && tunnelSslContext != null
+
+    private fun nextNonceHex(): String {
+        val buf = ByteArray(16)
+        nonceRng.nextBytes(buf)
+        return buf.joinToString("") { "%02x".format(it) }
+    }
+
+    private fun openSingleConnection(
+        base: String,
+        path: String,
+        useTunnel: Boolean,
+        method: String,
+        rangeHeader: String?,
+        nonce: String,
+        connectTimeoutMs: Int,
+    ): HttpsURLConnection {
+        val url = URL("$base$path")
         val conn = (url.openConnection() as HttpsURLConnection)
-        conn.sslSocketFactory = sslContext.socketFactory
-        conn.hostnameVerifier = hostnameVerifier
+        if (useTunnel) {
+            conn.sslSocketFactory = requireNotNull(tunnelSslContext).socketFactory
+            conn.hostnameVerifier = HttpsURLConnection.getDefaultHostnameVerifier()
+        } else {
+            conn.sslSocketFactory = lanSslContext.socketFactory
+            conn.hostnameVerifier = lanHostnameVerifier
+        }
         conn.requestMethod = method
-        conn.connectTimeout = 8000
-        conn.readTimeout = 20000
+        conn.connectTimeout = connectTimeoutMs
+        conn.readTimeout = 25000
         conn.useCaches = false
         conn.setRequestProperty("X-ChaosVR-Token", config.token)
+        conn.setRequestProperty("X-ChaosVR-Nonce", nonce)
         if (!rangeHeader.isNullOrBlank()) {
             conn.setRequestProperty("Range", rangeHeader)
         }
         return conn
     }
 
+    private fun verifyTunnelProofOrThrow(conn: HttpsURLConnection, nonce: String, pathOnly: String) {
+        val proof = conn.getHeaderField("X-ChaosVR-Server-Proof").orEmpty().trim().lowercase()
+        val spki = conn.getHeaderField("X-ChaosVR-SPKI").orEmpty().trim().lowercase()
+        if (proof.isEmpty() || !MessageDigest.isEqual(
+                spki.toByteArray(Charsets.US_ASCII),
+                config.spkiPinHex.lowercase().toByteArray(Charsets.US_ASCII),
+            )
+        ) {
+            throw SecurityException("FAIL-CLOSED: missing or mismatched tunnel SPKI identity header")
+        }
+        if (!verifyServerProof(config.token, config.spkiPinHex, nonce, pathOnly, proof)) {
+            throw SecurityException("FAIL-CLOSED: invalid tunnel X-ChaosVR-Server-Proof HMAC")
+        }
+    }
+
+    fun openPinnedConnection(path: String, method: String = "GET", rangeHeader: String? = null): HttpsURLConnection {
+        return openAuthenticatedConnection(path, method, rangeHeader).first
+    }
+
+    internal fun openAuthenticatedConnection(
+        path: String,
+        method: String = "GET",
+        rangeHeader: String? = null,
+    ): Pair<HttpsURLConnection, Boolean> {
+        val tunnelBase = config.normalizedTunnelUrl()
+        val nonce = nextNonceHex()
+        val pathOnly = path.substringBefore("?")
+        if (!preferTunnel || tunnelBase == null) {
+            val lanTimeout = if (tunnelBase != null) 2500 else 8000
+            val lanConn = openSingleConnection(config.baseUrl(), path, false, method, rangeHeader, nonce, lanTimeout)
+            if (tunnelBase == null) {
+                return lanConn to false
+            }
+            try {
+                lanConn.connect()
+                val _code = lanConn.responseCode
+                if (_code in 200..399) {
+                    return lanConn to false
+                }
+                return lanConn to false
+            } catch (_: Throwable) {
+                lanConn.disconnect()
+                preferTunnel = true
+            }
+        }
+        val tConn = openSingleConnection(
+            requireNotNull(tunnelBase),
+            path,
+            true,
+            method,
+            rangeHeader,
+            nonce,
+            12000,
+        )
+        val code = tConn.responseCode
+        if (code in 200..399) {
+            try {
+                verifyTunnelProofOrThrow(tConn, nonce, pathOnly)
+            } catch (sec: Throwable) {
+                tConn.disconnect()
+                throw sec
+            }
+        }
+        return tConn to true
+    }
+
     fun fetchCatalog(): CompanionCatalog {
-        val conn = openPinnedConnection("/api/v1/catalog")
+        preferTunnel = false
+        val (conn, _) = openAuthenticatedConnection("/api/v1/catalog")
         try {
             val code = conn.responseCode
             if (code != 200) {
@@ -119,7 +250,7 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
 
     fun requestEnhance(kind: String, filename: String): Boolean {
         val encoded = URLEncoder.encode(filename, "UTF-8").replace("+", "%20")
-        val conn = openPinnedConnection("/api/v1/enhance/$kind/$encoded", method = "POST")
+        val (conn, _) = openAuthenticatedConnection("/api/v1/enhance/$kind/$encoded", method = "POST")
         return try {
             conn.responseCode in 200..202
         } finally {
@@ -136,7 +267,7 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
         val safeName = File(item.filename).name
         val destFile = File(destDir, safeName)
         val tmpFile = File(destDir, "$safeName.part")
-        val conn = openPinnedConnection(item.downloadPath)
+        val (conn, _) = openAuthenticatedConnection(item.downloadPath)
         try {
             val code = conn.responseCode
             if (code != 200) {
@@ -184,6 +315,28 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
     }
 
     companion object {
+        fun computeServerProof(token: String, spkiPinHex: String, nonce: String, requestPath: String): String {
+            val mac = Mac.getInstance("HmacSHA256")
+            mac.init(SecretKeySpec(token.toByteArray(Charsets.UTF_8), "HmacSHA256"))
+            val msg = "chaos-vr-v1|${spkiPinHex.trim().lowercase()}|$nonce|$requestPath".toByteArray(Charsets.UTF_8)
+            return mac.doFinal(msg).joinToString("") { "%02x".format(it) }
+        }
+
+        fun verifyServerProof(
+            token: String,
+            spkiPinHex: String,
+            nonce: String,
+            requestPath: String,
+            receivedProofHex: String,
+        ): Boolean {
+            if (receivedProofHex.length != 64) return false
+            val expected = computeServerProof(token, spkiPinHex, nonce, requestPath)
+            return MessageDigest.isEqual(
+                expected.toByteArray(Charsets.US_ASCII),
+                receivedProofHex.trim().lowercase().toByteArray(Charsets.US_ASCII),
+            )
+        }
+
         fun hexToBytes(hex: String): ByteArray {
             val clean = hex.trim()
             require(clean.length % 2 == 0) { "Invalid hex length" }

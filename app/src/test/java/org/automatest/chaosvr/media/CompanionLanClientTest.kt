@@ -2,6 +2,7 @@
 package org.automatest.chaosvr.media
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -26,6 +27,21 @@ class CompanionLanClientTest {
         assertNull(CompanionPairingConfig.parsePairingUri("chaosvr://pair?host=10.0.0.1&port=99999&pin=$pin&token=1234567890123456"))
         assertNull(CompanionPairingConfig.parsePairingUri("chaosvr://pair?host=10.0.0.1&port=8765&pin=short&token=1234567890123456"))
         assertNull(CompanionPairingConfig.parsePairingUri("chaosvr://pair?host=10.0.0.1&port=8765&pin=$pin&token=short"))
+        assertNull(CompanionPairingConfig.parsePairingUri("chaosvr://pair?host=10.0.0.1&port=8765&pin=$pin&token=1234567890123456&tunnel=http://evil.example"))
+
+        val dualUri = "chaosvr://pair?host=192.168.100.25&port=8765&pin=$pin&token=abcdef0123456789abcdef0123456789&tunnel=https%3A%2F%2Fdemo-vr.trycloudflare.com"
+        val dualCfg = CompanionPairingConfig.parsePairingUri(dualUri)
+        assertNotNull(dualCfg)
+        assertEquals("https://demo-vr.trycloudflare.com", dualCfg!!.normalizedTunnelUrl())
+        assertEquals(dualCfg, CompanionPairingConfig.parsePairingUri(dualCfg.toPairingUri()))
+
+        val token = "abcdef0123456789abcdef0123456789"
+        val nonce = "00112233445566778899aabbccddeeff"
+        val proof = CompanionLanClient.computeServerProof(token, pin, nonce, "/api/v1/catalog")
+        assertTrue(CompanionLanClient.verifyServerProof(token, pin, nonce, "/api/v1/catalog", proof))
+        assertFalse(CompanionLanClient.verifyServerProof(token, pin, nonce, "/api/v1/health", proof))
+        assertFalse(CompanionLanClient.verifyServerProof("wrongtoken0123456789", pin, nonce, "/api/v1/catalog", proof))
+        assertFalse(CompanionLanClient.verifyServerProof(token, pin, nonce, "/api/v1/catalog", "short"))
     }
 
     @Test

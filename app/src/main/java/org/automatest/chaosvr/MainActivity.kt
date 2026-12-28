@@ -217,6 +217,9 @@ class MainActivity : Activity() {
             onDownloadMovie = { remote ->
                 startCompanionDownload(remote, moviesDir())
             },
+            onEnhanceMovie = { remote ->
+                triggerRemoteEnhance("movies", remote)
+            },
             onSelectLocalMovie = { local ->
                 session.selectPillar(ChaosPillar.ENJOY)
                 playLocalMovie(local)
@@ -592,9 +595,27 @@ class MainActivity : Activity() {
             } catch (_: Throwable) {
                 downloadProgress.remove(item.filename)
                 runOnUiThread {
-                    hubOverlay.showHint("Download failed — check LAN connection")
+                    hubOverlay.showHint("Download failed — check LAN / Internet connection")
                     syncHubData()
                 }
+            }
+        }
+    }
+
+    private fun triggerRemoteEnhance(kind: String, item: CompanionMediaItem) {
+        val client = companionClient ?: return
+        hubOverlay.showHint("Queued 3D+ enhance for ${item.title} on PC...")
+        ioPool.execute {
+            val ok = try {
+                client.requestEnhance(kind, item.filename)
+            } catch (_: Throwable) {
+                false
+            }
+            runOnUiThread {
+                hubOverlay.showHint(
+                    if (ok) "3D+ enhance started on PC (${client.activeTransportLabel()})"
+                    else "Could not start PC enhance — check connection",
+                )
             }
         }
     }
@@ -616,7 +637,8 @@ class MainActivity : Activity() {
                 val cat = client.fetchCatalog()
                 runOnUiThread {
                     session.setCompanionState(client.config, cat)
-                    companionStatusText = "Companion Connected (${cat.movies.size} movies, ${cat.experiences.size} rides)"
+                    val mode = client.activeTransportLabel()
+                    companionStatusText = "Companion Connected via $mode (${cat.movies.size} movies, ${cat.experiences.size} rides)"
                     hubOverlay.hideHint()
                     syncHubData()
                 }
