@@ -74,6 +74,7 @@ class MainActivity : Activity() {
     private val downloadProgress = ConcurrentHashMap<String, Int>()
 
     // CardoO VR Max mechanical Action Button & Touch-Shield state
+    private val cardooDebouncer = CardooInputRouter.CardooKeyDebouncer()
     private var lastTouchX = 0f
     private var lastTouchY = 0f
     private var draggingOrbit = false
@@ -371,15 +372,24 @@ class MainActivity : Activity() {
         if (!session.isVrMode || session.parentDrawerOpen) {
             return super.onKeyDown(keyCode, event)
         }
-        return when (CardooInputRouter.routeKeyDown(session.activePillar, keyCode)) {
+        val repeat = event?.repeatCount ?: 0
+        val cmd = cardooDebouncer.routeKeyDown(
+            session.activePillar,
+            keyCode,
+            repeat,
+            System.currentTimeMillis(),
+        )
+        return when (cmd) {
             CardooInputRouter.CardooCommand.CycleHotbar -> {
                 val all = BastionSlot.values()
                 session.selectHotbarSlot(all[(session.activeSlot.ordinal + 1) % all.size])
+                renderer.triggerFeedbackCue(CardooInputRouter.FeedbackCueKind.TOOL_CYCLE)
                 audioEngine.playWorldSwitch()
                 true
             }
             CardooInputRouter.CardooCommand.NextItem -> {
                 cycleNextExperienceOrMovie()
+                renderer.triggerFeedbackCue(CardooInputRouter.FeedbackCueKind.MODE_SWITCH)
                 true
             }
             CardooInputRouter.CardooCommand.BuildOrWalkPulse -> {
@@ -395,33 +405,41 @@ class MainActivity : Activity() {
             CardooInputRouter.CardooCommand.CycleStereoMode -> {
                 session.cycleCinemaStereoMode()
                 syncCinemaParamsToRenderer()
+                renderer.triggerFeedbackCue(CardooInputRouter.FeedbackCueKind.STEREO_CYCLE)
                 audioEngine.playWorldSwitch()
                 true
             }
             CardooInputRouter.CardooCommand.PrevItemOrSurround -> {
                 val preset = session.cycleCinemaSurroundPreset()
                 moviePlayer.setRoomPreset(preset)
+                renderer.triggerFeedbackCue(CardooInputRouter.FeedbackCueKind.STEREO_CYCLE)
                 audioEngine.playWorldSwitch()
                 true
             }
             CardooInputRouter.CardooCommand.ToggleDiegeticMenu -> {
                 val open = session.toggleDiegeticMenu()
                 renderer.diegeticMenuOpen = open
+                renderer.triggerFeedbackCue(CardooInputRouter.FeedbackCueKind.MODE_SWITCH)
                 audioEngine.playWorldSwitch()
                 true
             }
             CardooInputRouter.CardooCommand.ToggleCinemaViewMode -> {
-                session.toggleCinemaImmersiveFullscreen()
+                val full = session.toggleCinemaImmersiveFullscreen()
                 syncCinemaParamsToRenderer()
+                renderer.triggerFeedbackCue(
+                    if (full) CardooInputRouter.FeedbackCueKind.CINEMA_FULL_3D
+                    else CardooInputRouter.FeedbackCueKind.CINEMA_HALL,
+                )
                 audioEngine.playWorldSwitch()
                 true
             }
             CardooInputRouter.CardooCommand.Recenter -> {
                 imuDriver.recenter()
+                renderer.triggerFeedbackCue(CardooInputRouter.FeedbackCueKind.RECENTER)
                 audioEngine.playWorldSwitch()
                 true
             }
-            CardooInputRouter.CardooCommand.None -> super.onKeyDown(keyCode, event)
+            CardooInputRouter.CardooCommand.None -> if (repeat > 0) true else super.onKeyDown(keyCode, event)
         }
     }
 
@@ -531,14 +549,22 @@ class MainActivity : Activity() {
             action.startsWith("SWITCH_PILLAR:") -> {
                 renderer.requestWorldSwitch(session.activeWorld)
                 syncCinemaParamsToRenderer()
+                renderer.triggerFeedbackCue(CardooInputRouter.FeedbackCueKind.MODE_SWITCH)
                 audioEngine.playWorldSwitch()
             }
-            action == "CINEMA_FULL_3D" || action == "CINEMA_HALL" -> {
+            action == "CINEMA_FULL_3D" -> {
                 syncCinemaParamsToRenderer()
+                renderer.triggerFeedbackCue(CardooInputRouter.FeedbackCueKind.CINEMA_FULL_3D)
+                audioEngine.playWorldSwitch()
+            }
+            action == "CINEMA_HALL" -> {
+                syncCinemaParamsToRenderer()
+                renderer.triggerFeedbackCue(CardooInputRouter.FeedbackCueKind.CINEMA_HALL)
                 audioEngine.playWorldSwitch()
             }
             action.startsWith("CYCLE_STEREO:") -> {
                 syncCinemaParamsToRenderer()
+                renderer.triggerFeedbackCue(CardooInputRouter.FeedbackCueKind.STEREO_CYCLE)
                 audioEngine.playWorldSwitch()
             }
         }
@@ -548,12 +574,23 @@ class MainActivity : Activity() {
         val action = session.onCardooDoubleTap(renderer.gazedVoxelHit)
         when {
             action == "BUILD_VOXEL" -> audioEngine.playBlockPlace()
-            action == "CINEMA_FULL_3D" || action == "CINEMA_HALL" -> {
+            action == "CINEMA_FULL_3D" -> {
                 syncCinemaParamsToRenderer()
+                renderer.triggerFeedbackCue(CardooInputRouter.FeedbackCueKind.CINEMA_FULL_3D)
+                audioEngine.playWorldSwitch()
+            }
+            action == "CINEMA_HALL" -> {
+                syncCinemaParamsToRenderer()
+                renderer.triggerFeedbackCue(CardooInputRouter.FeedbackCueKind.CINEMA_HALL)
                 audioEngine.playWorldSwitch()
             }
             action.startsWith("CYCLE_STEREO:") -> {
                 syncCinemaParamsToRenderer()
+                renderer.triggerFeedbackCue(CardooInputRouter.FeedbackCueKind.STEREO_CYCLE)
+                audioEngine.playWorldSwitch()
+            }
+            action.startsWith("CYCLE_TOOL:") -> {
+                renderer.triggerFeedbackCue(CardooInputRouter.FeedbackCueKind.TOOL_CYCLE)
                 audioEngine.playWorldSwitch()
             }
             else -> audioEngine.playWorldSwitch()

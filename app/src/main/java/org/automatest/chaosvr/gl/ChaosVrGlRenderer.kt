@@ -7,6 +7,7 @@ import android.opengl.GLES30
 import android.opengl.GLSurfaceView
 import android.opengl.Matrix
 import android.view.Surface
+import org.automatest.chaosvr.media.CardooInputRouter
 import org.automatest.chaosvr.media.CinemaStereoMode
 import org.automatest.chaosvr.media.ExperienceCatalog
 import org.automatest.chaosvr.optics.KidIpdController
@@ -146,6 +147,8 @@ class ChaosVrGlRenderer(
 
     @Volatile private var fadeStartNs = 0L
     @Volatile private var walkVignetteStartNs = 0L
+    @Volatile private var feedbackCueStartNs = 0L
+    @Volatile private var feedbackCueRgb = floatArrayOf(0.29f, 0.87f, 0.20f)
     @Volatile var enableOpticalPrewarp: Boolean = true
 
     data class PlayerBlockSpec(val x: Float, val y: Float, val z: Float, val color: Rgb, val emissive: Float)
@@ -166,6 +169,21 @@ class ChaosVrGlRenderer(
 
     fun triggerWalkVignettePulse() {
         walkVignetteStartNs = System.nanoTime()
+    }
+
+    fun triggerFeedbackCue(kind: CardooInputRouter.FeedbackCueKind) {
+        feedbackCueRgb = when (kind) {
+            CardooInputRouter.FeedbackCueKind.MODE_SWITCH,
+            CardooInputRouter.FeedbackCueKind.CINEMA_FULL_3D,
+            -> floatArrayOf(0.29f, 0.87f, 0.20f)
+            CardooInputRouter.FeedbackCueKind.CINEMA_HALL,
+            CardooInputRouter.FeedbackCueKind.RECENTER,
+            -> floatArrayOf(0.32f, 0.78f, 0.74f)
+            CardooInputRouter.FeedbackCueKind.STEREO_CYCLE,
+            CardooInputRouter.FeedbackCueKind.TOOL_CYCLE,
+            -> floatArrayOf(0.98f, 0.82f, 0.30f)
+        }
+        feedbackCueStartNs = System.nanoTime()
     }
 
     fun placeBlockInFront(isBeacon: Boolean) {
@@ -314,6 +332,12 @@ class ChaosVrGlRenderer(
         return (sin(p * Math.PI).toFloat() * 0.55f).coerceIn(0f, 0.55f)
     }
 
+    private fun computeFeedbackCueAlpha(nowNs: Long): Float {
+        if (feedbackCueStartNs == 0L) return 0f
+        val elapsedMs = (nowNs - feedbackCueStartNs) / 1_000_000L
+        return CardooInputRouter.computeFeedbackCueAlpha(elapsedMs)
+    }
+
     private fun setupEyeFbo(eyeW: Int, eyeH: Int) {
         releaseEyeFbo()
         val w = eyeW.coerceIn(64, 1920)
@@ -441,7 +465,11 @@ class ChaosVrGlRenderer(
         if (activeWorldSlug == ExperienceCatalog.PLAYER_360_WORLD_SLUG) {
             drawSphericalExperience(eyeOffsetM, timeS, frameBlend)
             if (diegeticMenuOpen) drawDiegeticSwitcherRing(timeS, eyeOffsetM)
-            if (showReticle) drawEyeOverlay(gazeHot = diegeticMenuOpen)
+            if (showReticle) {
+                drawEyeOverlay(gazeHot = diegeticMenuOpen)
+                val cueAlpha = computeFeedbackCueAlpha(System.nanoTime())
+                if (cueAlpha > 0.005f) drawPeripheralCue(cueAlpha)
+            }
             GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
             return
         }
@@ -456,7 +484,11 @@ class ChaosVrGlRenderer(
             drawCinemaScreen(eyeOffsetM, timeS, frameBlend, fullscreen = true)
             GLES30.glEnable(GLES30.GL_DEPTH_TEST)
             if (diegeticMenuOpen) drawDiegeticSwitcherRing(timeS, eyeOffsetM)
-            if (showReticle) drawEyeOverlay(gazeHot = diegeticMenuOpen)
+            if (showReticle) {
+                drawEyeOverlay(gazeHot = diegeticMenuOpen)
+                val cueAlpha = computeFeedbackCueAlpha(System.nanoTime())
+                if (cueAlpha > 0.005f) drawPeripheralCue(cueAlpha)
+            }
             GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
             return
         }
@@ -649,9 +681,11 @@ class ChaosVrGlRenderer(
             drawDiegeticSwitcherRing(timeS, eyeOffsetM)
         }
 
-        // 4. Optional VR vignette + subtle gaze reticle per eye
+        // 4. Optional VR vignette + subtle gaze reticle + transient peripheral cue per eye
         if (showReticle) {
             drawEyeOverlay(gazeHot = gazingSpriteIndex >= 0 || gazedVoxelHit != null || diegeticMenuOpen)
+            val cueAlpha = computeFeedbackCueAlpha(System.nanoTime())
+            if (cueAlpha > 0.005f) drawPeripheralCue(cueAlpha)
         }
         GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
     }
@@ -983,6 +1017,22 @@ class ChaosVrGlRenderer(
         GLES30.glUseProgram(hudProgram)
         GLES30.glUniform1i(GLES30.glGetUniformLocation(hudProgram, "uMode"), 0)
         GLES30.glUniform1f(GLES30.glGetUniformLocation(hudProgram, "uHot"), if (gazeHot) 1f else 0f)
+        GLES30.glUniform3f(GLES30.glGetUniformLocation(hudProgram, "uCueColor"), 0.29f, 0.87f, 0.20f)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, hudVbo)
+        GLES30.glEnableVertexAttribArray(0)
+        GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 8, 0)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 6)
+        GLES30.glDisableVertexAttribArray(0)
+        GLES30.glEnable(GLES30.GL_DEPTH_TEST)
+    }
+
+    private fun drawPeripheralCue(alpha: Float) {
+        val c = feedbackCueRgb
+        GLES30.glDisable(GLES30.GL_DEPTH_TEST)
+        GLES30.glUseProgram(hudProgram)
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(hudProgram, "uMode"), 2)
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(hudProgram, "uHot"), alpha)
+        GLES30.glUniform3f(GLES30.glGetUniformLocation(hudProgram, "uCueColor"), c[0], c[1], c[2])
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, hudVbo)
         GLES30.glEnableVertexAttribArray(0)
         GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 8, 0)
@@ -1272,6 +1322,7 @@ precision mediump float;
 in vec2 vUv;
 uniform int uMode;
 uniform float uHot;
+uniform vec3 uCueColor;
 out vec4 outColor;
 
 void main() {
@@ -1280,6 +1331,15 @@ void main() {
         return;
     }
     vec2 p = vUv * 2.0 - 1.0;
+    if (uMode == 2) {
+        // Pure-GL peripheral confirmation pulse (outer lens ring 0.78..0.98, zero center clutter)
+        float r = length(p);
+        float band = smoothstep(0.76, 0.88, r) * (1.0 - smoothstep(0.95, 1.04, r));
+        float glow = smoothstep(0.72, 0.96, r) * 0.35;
+        float alpha = clamp((band * 0.85 + glow) * uHot, 0.0, 0.88);
+        outColor = vec4(uCueColor, alpha);
+        return;
+    }
     float edge = smoothstep(0.82, 1.38, dot(p, p));
     float d = length(p);
     float ringR = mix(0.032, 0.052, uHot);
