@@ -60,6 +60,12 @@ object DownloadProgressFormatter {
         }
     }
 
+    fun downloadKey(kind: String, filename: String): String {
+        val safeKind = kind.trim().lowercase(Locale.US).ifEmpty { "media" }
+        val safeName = filename.substringAfterLast('/').substringAfterLast('\\')
+        return "$safeKind/$safeName"
+    }
+
     fun formatBanner(downloads: Map<String, DownloadProgressSnapshot>): String? {
         val active = downloads.values.filter { it.percent < 100 }
         if (active.isEmpty()) return null
@@ -67,13 +73,17 @@ object DownloadProgressFormatter {
             val single = active[0]
             return "Downloading ${single.title} • ${formatLabel(single)}"
         }
-        val totalDone = active.sumOf { it.bytesDownloaded.coerceAtLeast(0L) }
+        val totalDone = active.sumOf { it.bytesDownloaded.coerceAtLeast(0L).toDouble() }
         return if (active.all { it.totalBytes > 0L }) {
-            val totalSize = active.sumOf { it.totalBytes }
-            val pct = ((totalDone * 100L) / totalSize).toInt().coerceIn(0, 99)
-            "Downloading ${active.size} items • $pct% • ${formatMb(totalDone)} / ${formatMb(totalSize)} MB"
+            val totalSize = active.sumOf { it.totalBytes.toDouble() }
+            val pct = if (totalSize > 0.0) {
+                ((totalDone * 100.0) / totalSize).toInt().coerceIn(0, 99)
+            } else {
+                0
+            }
+            "Downloading ${active.size} items • $pct% • ${formatMb(totalDone.toLong())} / ${formatMb(totalSize.toLong())} MB"
         } else {
-            "Downloading ${active.size} items • ${formatMb(totalDone)} MB"
+            "Downloading ${active.size} items • ${formatMb(totalDone.toLong())} MB"
         }
     }
 }

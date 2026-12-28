@@ -246,6 +246,8 @@ class KidHubOverlay(
             addView(
                 activeDownloadsBanner,
                 LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                    leftMargin = padH
+                    rightMargin = padH
                     bottomMargin = (4f * density).toInt()
                 },
             )
@@ -625,10 +627,7 @@ class KidHubOverlay(
             append('|')
             localFiles.forEach { append(it.videoFile.name).append(':').append(it.detectedStereoMode.name).append(';') }
             append('|')
-            remoteItems.forEach {
-                append(it.id).append(':').append(it.filename).append(':').append(it.stereoMode.name)
-                    .append(':').append(it.thumbPath).append(';')
-            }
+            remoteItems.forEach { append(it.renderFingerprint()).append(';') }
         }
         if (renderKey != lastExpRenderKey) {
             lastExpRenderKey = renderKey
@@ -703,7 +702,7 @@ class KidHubOverlay(
                     card.addView(actRow)
                     val (progWrap, progBar, progLbl) = makeDownloadProgressViews("exp_progress_${item.id}")
                     card.addView(progWrap)
-                    expDownloadSlots.getOrPut(remote.filename) { mutableListOf() }.add(
+                    expDownloadSlots.getOrPut(DownloadProgressFormatter.downloadKey(remote.kind, remote.filename)) { mutableListOf() }.add(
                         DownloadSlotViews(
                             actionBtn = saveBtn,
                             progressContainer = progWrap,
@@ -787,7 +786,7 @@ class KidHubOverlay(
                 card.addView(actRow)
                 val (progWrap, progBar, progLbl) = makeDownloadProgressViews("exp_extra_progress_${remote.id}")
                 card.addView(progWrap)
-                expDownloadSlots.getOrPut(remote.filename) { mutableListOf() }.add(
+                expDownloadSlots.getOrPut(DownloadProgressFormatter.downloadKey(remote.kind, remote.filename)) { mutableListOf() }.add(
                     DownloadSlotViews(
                         actionBtn = saveBtn,
                         progressContainer = progWrap,
@@ -831,14 +830,14 @@ class KidHubOverlay(
         val rowThumbW = (96f * density).toInt()
         val rowThumbH = (54f * density).toInt()
 
+        val localMovieNames = localMovies.mapTo(HashSet()) { it.videoFile.name.lowercase() }
         val remoteKey = buildString {
             append(System.identityHashCode(companionClient))
             append('|')
             remoteMovies.forEach { m ->
                 val resumeMs = resumePositionsMs[CinemaPreferencesState.normalizeKey(m.filename)] ?: 0L
-                append(m.id).append(':').append(m.filename).append(':').append(m.stereoMode.name)
-                    .append(':').append(m.enhanced).append(':').append(m.audioChannels)
-                    .append(':').append(m.thumbPath).append(':').append(resumeMs).append(';')
+                val isLocal = localMovieNames.contains(m.filename.lowercase())
+                append(m.renderFingerprint()).append(':').append(isLocal).append(':').append(resumeMs).append(';')
             }
         }
         if (remoteKey != lastCinemaRemoteKey) {
@@ -901,12 +900,13 @@ class KidHubOverlay(
                     rowOuter.addView(mainCol)
                     companionMoviesList.addView(rowOuter)
 
-                    cinemaDownloadSlots.getOrPut(m.filename) { mutableListOf() }.add(
+                    cinemaDownloadSlots.getOrPut(DownloadProgressFormatter.downloadKey(m.kind, m.filename)) { mutableListOf() }.add(
                         DownloadSlotViews(
                             actionBtn = dlBtn,
                             progressContainer = progWrap,
                             progressBar = progBar,
                             progressLabel = progLbl,
+                            isLocalReady = localMovieNames.contains(m.filename.lowercase()),
                             baseActionLabel = "DOWNLOAD",
                         ),
                     )
@@ -1088,11 +1088,16 @@ class KidHubOverlay(
         }
     }
 
+    private fun CompanionMediaItem.renderFingerprint(): String =
+        "$id:$kind:$filename:$title:$extension:$sizeBytes:$sha256:$streamPath:$downloadPath:${stereoMode.name}:$enhanced:$audioChannels:$thumbPath"
+
     private fun makeDownloadProgressViews(a11yId: String): Triple<LinearLayout, ProgressBar, TextView> {
+        val emeraldTint = ColorStateList.valueOf(Color.parseColor("#4ADE32"))
         val bar = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
             progress = 0
-            progressTintList = ColorStateList.valueOf(Color.parseColor("#4ADE32"))
+            progressTintList = emeraldTint
+            indeterminateTintList = emeraldTint
             progressBackgroundTintList = ColorStateList.valueOf(Color.parseColor("#334155"))
             layoutParams = LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, (6f * density).toInt())
         }

@@ -38,6 +38,7 @@ import org.automatest.chaosvr.media.CompanionCatalog
 import org.automatest.chaosvr.media.CompanionLanClient
 import org.automatest.chaosvr.media.CompanionMediaItem
 import org.automatest.chaosvr.media.CompanionPairingConfig
+import org.automatest.chaosvr.media.DownloadProgressFormatter
 import org.automatest.chaosvr.media.DownloadProgressSnapshot
 import org.automatest.chaosvr.media.ExperienceCatalog
 import org.automatest.chaosvr.media.LocalMovieItem
@@ -107,6 +108,7 @@ class MainActivity : Activity() {
     private val proximitySensor by lazy { sensorManager?.getDefaultSensor(Sensor.TYPE_PROXIMITY) }
     private val proximityListener = object : SensorEventListener {
         override fun onSensorChanged(event: SensorEvent) {
+            if (!isActivityResumed) return
             val dist = event.values.firstOrNull() ?: return
             val near = KeepScreenOnPolicy.isProximityNear(dist, event.sensor.maximumRange)
             if (near != headsetProximityNear) {
@@ -1086,10 +1088,12 @@ class MainActivity : Activity() {
 
     private fun startCompanionDownload(item: CompanionMediaItem, destDir: File) {
         val client = companionClient ?: return
-        val safeKey = File(item.filename).name
-        if (safeKey.isEmpty() || !activeDownloads.add(safeKey)) return
-        downloadErrors.remove(item.filename)
-        downloadProgress[item.filename] = DownloadProgressSnapshot(
+        val safeName = File(item.filename).name
+        if (safeName.isEmpty() || safeName == "." || safeName == "..") return
+        val dlKey = DownloadProgressFormatter.downloadKey(item.kind, safeName)
+        if (!activeDownloads.add(dlKey)) return
+        downloadErrors.remove(dlKey)
+        downloadProgress[dlKey] = DownloadProgressSnapshot(
             bytesDownloaded = 0L,
             totalBytes = item.sizeBytes,
             percent = 0,
@@ -1102,7 +1106,7 @@ class MainActivity : Activity() {
         ioPool.execute {
             try {
                 client.downloadFileWithProgress(item, destDir) { snap ->
-                    downloadProgress[item.filename] = snap
+                    downloadProgress[dlKey] = snap
                     runOnUiThread {
                         if (!isFinishing && !isDestroyed && ::hubOverlay.isInitialized) {
                             hubOverlay.updateDownloadProgressOnly(downloadProgress.toMap(), downloadErrors.toMap())
@@ -1119,9 +1123,10 @@ class MainActivity : Activity() {
                     }
                 }
             } catch (err: Throwable) {
-                downloadProgress.remove(item.filename)
                 val tag = CompanionLanClient.redactedErrorTag(err)
-                downloadErrors[item.filename] = tag
+                downloadErrors[dlKey] = tag
+                downloadProgress.remove(dlKey)
+                activeDownloads.remove(dlKey)
                 runOnUiThread {
                     if (!isFinishing && !isDestroyed && ::hubOverlay.isInitialized) {
                         hubOverlay.showHint("Download failed $tag — ${item.title}") {
@@ -1131,7 +1136,7 @@ class MainActivity : Activity() {
                     }
                 }
             } finally {
-                activeDownloads.remove(safeKey)
+                activeDownloads.remove(dlKey)
                 runOnUiThread {
                     if (!isFinishing && !isDestroyed) {
                         syncKeepScreenOn()
@@ -1261,6 +1266,10 @@ class MainActivity : Activity() {
             prev.spkiPinHex.equals(cfg.spkiPinHex, ignoreCase = true) &&
             prev.host.equals(cfg.host, ignoreCase = true) &&
             prev.port == cfg.port
+        if (!sameServer) {
+            downloadProgress.clear()
+            downloadErrors.clear()
+        }
         val nextCat = if (sameServer) session.companionCatalog else CompanionCatalog(emptyList(), emptyList())
         session.setCompanionState(cfg, nextCat)
     }
@@ -1274,6 +1283,8 @@ class MainActivity : Activity() {
         catalogFetchEpoch.incrementAndGet()
         catalogFetchInFlight = false
         companionClient = null
+        downloadProgress.clear()
+        downloadErrors.clear()
         session.setCompanionState(null, CompanionCatalog(emptyList(), emptyList()))
         companionStatusText = "Companion: Not paired — tap PAIR"
         syncHubData()
@@ -1327,6 +1338,13 @@ class MainActivity : Activity() {
     private fun refreshLocalLibraries() {
         cachedLocalMovies = CinemaLibraryManager.scanMoviesDir(moviesDir())
         cachedLocalExperiences = CinemaLibraryManager.scanExperiencesDir(experiencesDir())
+        val localMovieNames = cachedLocalMovies.mapTo(HashSet()) { it.videoFile.name.lowercase() }
+        val localExpNames = cachedLocalExperiences.mapTo(HashSet()) { it.videoFile.name.lowercase() }
+        downloadProgress.entries.removeIf { (key, snap) ->
+            if (snap.percent < 100) return@removeIf false
+            val name = key.substringAfter('/').lowercase()
+            if (snap.kind.equals("experiences", ignoreCase = true)) name !in localExpNames else name !in localMovieNames
+        }
         if (::hubOverlay.isInitialized) {
             syncHubData()
         }

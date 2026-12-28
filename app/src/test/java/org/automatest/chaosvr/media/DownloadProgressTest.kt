@@ -30,6 +30,9 @@ class DownloadProgressTest {
 
         assertEquals("0.0", DownloadProgressFormatter.formatMb(-50L))
         assertEquals("1.5", DownloadProgressFormatter.formatMb((1.5 * mib).toLong()))
+        assertEquals("movies/demo.mp4", DownloadProgressFormatter.downloadKey("movies", "sub/demo.mp4"))
+        assertEquals("experiences/demo.mp4", DownloadProgressFormatter.downloadKey("experiences", "demo.mp4"))
+        assertEquals("media/demo.mp4", DownloadProgressFormatter.downloadKey("", "dir\\demo.mp4"))
 
         val known = DownloadProgressSnapshot(
             bytesDownloaded = (18.4 * mib).toLong(),
@@ -114,14 +117,12 @@ class DownloadProgressTest {
             val knownSnaps = mutableListOf<DownloadProgressSnapshot>()
             val savedKnown = client.downloadFileWithProgress(knownItem, dir) { knownSnaps += it }
             assertTrue(savedKnown.isFile)
-            assertEquals(0, knownSnaps.first().percent)
+            assertEquals(listOf(0, 25, 50, 75, 99, 100), knownSnaps.map { it.percent })
             assertEquals(0L, knownSnaps.first().bytesDownloaded)
             assertEquals("Coral Reef", knownSnaps.first().title)
             assertEquals("experiences", knownSnaps.first().kind)
-            assertEquals(100, knownSnaps.last().percent)
             assertEquals(4000L, knownSnaps.last().bytesDownloaded)
             assertEquals(4000L, knownSnaps.last().totalBytes)
-            assertTrue(knownSnaps.size >= 4)
 
             clock.set(5_000L)
             val unknownItem = knownItem.copy(filename = "unknown.mp4", sizeBytes = -1L, title = "Mystery Movie", kind = "movies")
@@ -144,6 +145,68 @@ class DownloadProgressTest {
             assertEquals(4, unknownSnaps.size)
             assertEquals(2048L, unknownSnaps[1].bytesDownloaded)
             assertEquals(4096L, unknownSnaps[2].bytesDownloaded)
+
+            // Backward-compatible Int callback wrapper: unknown-size emits only [100]; known-size deduplicates.
+            val compatUnknown = mutableListOf<Int>()
+            client.downloadFile(unknownItem.copy(filename = "compat_u.mp4"), dir) { compatUnknown += it }
+            assertEquals(listOf(100), compatUnknown)
+
+            val compatKnown = mutableListOf<Int>()
+            val dedupSizes = intArrayOf(10, 10, 1980, 2000)
+            nextConn = { url ->
+                FakeHttpsURLConnection(
+                    url,
+                    statusCode = 200,
+                    declaredContentLength = 4000L,
+                    streamFactory = {
+                        var idx = 0
+                        object : InputStream() {
+                            override fun read(): Int = -1
+                            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                                if (idx >= dedupSizes.size) return -1
+                                clock.addAndGet(200L)
+                                val count = minOf(dedupSizes[idx++], len)
+                                for (i in 0 until count) b[off + i] = 0x2A
+                                return count
+                            }
+                        }
+                    },
+                )
+            }
+            client.downloadFile(knownItem.copy(filename = "compat_k.mp4"), dir) { compatKnown += it }
+            assertEquals(listOf(0, 50, 99, 100), compatKnown)
+
+            // Failures never emit percent == 100 and leave zero .part files behind.
+            val failCases = listOf<Pair<CompanionMediaItem, (URL) -> FakeHttpsURLConnection>>(
+                knownItem.copy(filename = "bad_sha.mp4", sha256 = "f".repeat(64)) to { url ->
+                    FakeHttpsURLConnection(url, statusCode = 200, bodyBytes = ByteArray(4000) { 1 })
+                },
+                knownItem.copy(filename = "trunc.mp4", sizeBytes = 4000L) to { url ->
+                    FakeHttpsURLConnection(url, statusCode = 200, bodyBytes = ByteArray(1000) { 1 }, declaredContentLength = 4000L)
+                },
+                knownItem.copy(filename = "over.mp4", sizeBytes = 4000L) to { url ->
+                    FakeHttpsURLConnection(url, statusCode = 200, bodyBytes = ByteArray(5000) { 1 }, declaredContentLength = -1L)
+                },
+                knownItem.copy(filename = "empty.mp4", sizeBytes = -1L) to { url ->
+                    FakeHttpsURLConnection(url, statusCode = 200, bodyBytes = ByteArray(0), declaredContentLength = -1L)
+                },
+                knownItem.copy(filename = "http404.mp4") to { url ->
+                    FakeHttpsURLConnection(url, statusCode = 404)
+                },
+            )
+            for ((failItem, factory) in failCases) {
+                nextConn = factory
+                val snaps = mutableListOf<DownloadProgressSnapshot>()
+                var threw = false
+                try {
+                    client.downloadFileWithProgress(failItem, dir) { snaps += it }
+                } catch (_: Throwable) {
+                    threw = true
+                }
+                assertTrue("expected failure for ${failItem.filename}", threw)
+                assertTrue("never emit 100% for ${failItem.filename}", snaps.none { it.percent == 100 })
+                assertTrue("no .part files after ${failItem.filename}", dir.listFiles().orEmpty().none { it.name.endsWith(".part") })
+            }
         } finally {
             dir.deleteRecursively()
         }
