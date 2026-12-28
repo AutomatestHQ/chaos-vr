@@ -1,0 +1,85 @@
+{
+  "adaptiveIconMetrics": {
+    "canvasDp": 108,
+    "maxVertexRadiusDp": 24.86,
+    "minAirGapMoatDp": 3.23,
+    "safeZoneLimitDp": 25.0,
+    "translateDp": [
+      18,
+      18
+    ],
+    "viewportScale": 0.0703125
+  },
+  "canonicalName": "Chaos VR",
+  "designSystem": "Caliber Design System v2.0",
+  "files": {
+    "app/src/main/res/drawable/ic_launcher_background.xml": {
+      "bytes": 365,
+      "sha256": "a572a547252d1c1214217345f9523afa6624492b3cd7d6045d3b30937682f019"
+    },
+    "app/src/main/res/drawable/ic_launcher_foreground.xml": {
+      "bytes": 1558,
+      "sha256": "59de38590a24f22bca3dcf1647c9ae5f82e3a3e0a9d8a05f235abc4064ed7eed"
+    },
+    "app/src/main/res/drawable/ic_launcher_monochrome.xml": {
+      "bytes": 1369,
+      "sha256": "8be671c4c1c426c72eaef21f6d842b185a1bf176ac6a3ffda620e3823d39d8ec"
+    },
+    "app/src/main/res/drawable/ic_stat_chaosvr.xml": {
+      "bytes": 957,
+      "sha256": "7c235a740ed990f9fe34d1f757600e645a2a107868165ec52a21831085b2eaef"
+    },
+    "docs/brand/chaos-vr-lockup-dark.svg": {
+      "bytes": 1740,
+      "sha256": "9526c7c47adac46ee7bea9fc001e88c08d167996575ae5f641975e61dc497fd4"
+    },
+    "docs/brand/chaos-vr-lockup-light.svg": {
+      "bytes": 1740,
+      "sha256": "198c78539eacc6210d317fb88957f75d99d47ca15d663d0373d00ad3116a047f"
+    },
+    "docs/brand/chaos-vr-primary.svg": {
+      "bytes": 902,
+      "sha256": "7b21b86967d1c6bc4a085f8ae91d3ca08c619e7458db6b21905c95fb1aacbf64"
+    },
+    "docs/brand/favicon.svg": {
+      "bytes": 1019,
+      "sha256": "aea88aec547172f760721ba4f19a89a4925ffb0fbcf6d00c2071c1515cdf8db8"
+    },
+    "docs/brand/symbol-dark.svg": {
+      "bytes": 962,
+      "sha256": "a5029c083fc4852ebf979baaf313875dbd954ce579afd17d77627342cd5ad169"
+    },
+    "docs/brand/symbol-light.svg": {
+      "bytes": 963,
+      "sha256": "dc83e6c16efb8cef4bfba7deb0250a05b178ad57013fb8cb6c72e013cff1f13e"
+    },
+    "docs/brand/symbol-monochrome-black.svg": {
+      "bytes": 800,
+      "sha256": "1371292d8938eb38b52854039ef0f5a963ec76bf9ffd1c9d7ae07f3dbf791869"
+    },
+    "docs/brand/symbol-monochrome-white.svg": {
+      "bytes": 800,
+      "sha256": "ad84ca27871c270cba9c58f721c13d245020e603916739c7229c290e480b5ce2"
+    },
+    "docs/brand/symbol-primary.svg": {
+      "bytes": 908,
+      "sha256": "72c293df17a8c514139c96ac4a5c7ebd66dc0a57a044388a88910b2911b1b8cb"
+    }
+  },
+  "fontSuite": "Caliber Duo v1.0.0 (caliber-duo-v1)",
+  "geometry": "caliber-v1",
+  "license": "MIT",
+  "package": "org.automatest.chaosvr",
+  "palette": {
+    "anodizedTitanium": "#526378",
+    "calmCanvas": "#FFFFFF",
+    "deepNavy": "#00335C",
+    "kryptonSapphirePct": 0.0,
+    "voxelEmeraldLuminous": "#4ADE32",
+    "voxelEmeraldPrimary": "#3C8527"
+  },
+  "product": "chaos-vr",
+  "repository": "AutomatestHQ/chaos-vr",
+  "schema": "caliber-brand-manifest/v2",
+  "spdxLicenseIdentifier": "MIT"
+}

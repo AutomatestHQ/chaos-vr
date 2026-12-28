@@ -1,4 +1,12 @@
-# ChaosVR (by Automatest)
+<p align="left">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/chaos-vr-lockup-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/brand/chaos-vr-lockup-light.svg">
+    <img alt="Chaos VR" src="docs/brand/chaos-vr-lockup-light.svg" height="64">
+  </picture>
+</p>
+
+# Chaos VR (by Automatest)
 
 Open-source **MIT** Android Cardboard VR cinema, **120 Hz** Asynchronous TimeWarp (ATW) compositor, **CardoO VR Max** `40 mm` pre-warp optics & kid-safe `50–70 mm` IPD engine, Qualcomm **SGSR v1/v2** pre-warp upscaling, live **W8A16 LiteRT/QNN** 2D-to-3D depth synthesis (`<= 1.5°` parallax) + **ROG Companion Baker**, **Media3** + dynamically linked **LGPL FFmpeg** + **Resonance 5.1 HRTF** + compliant **Widevine `EGL_EXT_protected_content`**, clean-room **CC0 Voxel Bastion** + **9 offline CAS 60 fps VR worlds**, and **Kid Safety Guard** paired with **ChaosControl mTLS Dad Co-Pilot**.
 

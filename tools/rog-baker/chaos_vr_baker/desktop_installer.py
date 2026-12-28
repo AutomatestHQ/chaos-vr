@@ -1,61 +1,90 @@
 # SPDX-License-Identifier: MIT
-"""One-click desktop icon & launcher installer for Chaos VR Companion."""
+"""One-click desktop icon & launcher installer for Chaos VR Companion (Caliber v2.0 caliber-v1)."""
 from __future__ import annotations
 
+import math
 import os
 import struct
 import zlib
 from pathlib import Path
 
+# Master 1024x1024 Caliber v2.0 (caliber-v1) polygon contours for Chaos VR
+_BROW_LEFT: tuple[tuple[float, float], ...] = ((340, 246), (484, 246), (484, 322), (264, 322))
+_BROW_RIGHT: tuple[tuple[float, float], ...] = ((540, 246), (684, 246), (760, 322), (540, 322))
+_VISOR_OUTER: tuple[tuple[float, float], ...] = (
+    (264, 368), (760, 368), (840, 448), (840, 644), (736, 748), (592, 748),
+    (532, 688), (492, 688), (432, 748), (288, 748), (184, 644), (184, 448),
+)
+_VISOR_INNER: tuple[tuple[float, float], ...] = (
+    (280, 436), (744, 436), (772, 464), (772, 616), (708, 680), (582, 680),
+    (534, 632), (490, 632), (442, 680), (316, 680), (252, 616), (252, 464),
+)
+
+
+def _point_in_poly(px: float, py: float, poly: tuple[tuple[float, float], ...]) -> bool:
+    inside = False
+    n = len(poly)
+    j = n - 1
+    for i in range(n):
+        xi, yi = poly[i]
+        xj, yj = poly[j]
+        if ((yi > py) != (yj > py)) and (px < (xj - xi) * (py - yi) / (yj - yi) + xi):
+            inside = not inside
+        j = i
+    return inside
+
+
+def _in_squircle(px: float, py: float, lo: float, hi: float, r: float) -> bool:
+    if px < lo or px > hi or py < lo or py > hi:
+        return False
+    cx = lo + r if px < lo + r else (hi - r if px > hi - r else px)
+    cy = lo + r if py < lo + r else (hi - r if py > hi - r else py)
+    return (px - cx) ** 2 + (py - cy) ** 2 <= r * r
+
+
+def _sample_caliber_rgba(gx: float, gy: float) -> tuple[int, int, int, int]:
+    if not _in_squircle(gx, gy, 16.0, 1008.0, 220.0):
+        return (0, 0, 0, 0)
+    if not _in_squircle(gx, gy, 34.0, 990.0, 202.0):
+        return (203, 213, 225, 255)  # Light Keyline #CBD5E1
+    if (334.0 <= gx < 390.0 or 590.0 <= gx < 646.0) and 502.0 <= gy < 558.0:
+        return (74, 222, 50, 255)    # Voxel Emerald Luminous #4ADE32
+    if (314.0 <= gx < 454.0 or 570.0 <= gx < 710.0) and 482.0 <= gy < 622.0:
+        return (60, 133, 39, 255)    # Voxel Emerald Primary #3C8527
+    if _point_in_poly(gx, gy, _BROW_LEFT) or _point_in_poly(gx, gy, _BROW_RIGHT):
+        return (82, 99, 120, 255)    # Anodized Titanium #526378
+    if _point_in_poly(gx, gy, _VISOR_OUTER) and not _point_in_poly(gx, gy, _VISOR_INNER):
+        return (0, 51, 92, 255)       # Deep Navy #00335C
+    return (255, 255, 255, 255)      # Calm Canvas #FFFFFF
+
 
 def _write_png_stdlib(dest: Path, size: int = 256) -> None:
-    """Write a crisp Caliber v2.0 + Voxel Emerald VR visor icon PNG using stdlib zlib."""
-    bg = (15, 23, 42, 255)         # Stealth Obsidian
-    emerald_dark = (60, 133, 39, 255)   # Voxel Emerald base
-    emerald_hi = (74, 222, 50, 255)     # Voxel Emerald highlight
-    slate = (100, 116, 139, 255)   # WCAG Slate frame
-    white = (255, 255, 255, 255)
-
+    """Write a 2x2-supersampled Caliber v2.0 + Voxel Emerald Chaos VR squircle PNG using stdlib zlib."""
     rows = bytearray()
-    pad = size // 8
-    visor_l = size // 6
-    visor_r = size - visor_l
-    visor_t = int(size * 0.30)
-    visor_b = int(size * 0.72)
-    lens_y = int(size * 0.51)
-    lens_lx = int(size * 0.35)
-    lens_rx = int(size * 0.65)
-    lens_r = int(size * 0.115)
-    notch_l = int(size * 0.44)
-    notch_r = int(size * 0.56)
-    notch_t = int(size * 0.60)
-
+    scale = 1024.0 / float(size)
+    offs = (0.25, 0.75)
     for y in range(size):
         rows.append(0)
         for x in range(size):
-            px = bg
-            # Outer subtle slate frame
-            if pad <= x < size - pad and pad <= y < size - pad:
-                border = (x < pad + 4 or x >= size - pad - 4 or y < pad + 4 or y >= size - pad - 4)
-                if border:
-                    px = slate
-            # VR headset silhouette
-            if visor_l <= x < visor_r and visor_t <= y < visor_b:
-                if x >= notch_l and x < notch_r and y >= notch_t:
-                    px = bg
-                elif x < visor_l + 6 or x >= visor_r - 6 or y < visor_t + 6 or y >= visor_b - 6:
-                    px = emerald_hi
-                else:
-                    px = emerald_dark
-                    dl = (x - lens_lx) ** 2 + (y - lens_y) ** 2
-                    dr = (x - lens_rx) ** 2 + (y - lens_y) ** 2
-                    if dl <= lens_r * lens_r or dr <= lens_r * lens_r:
-                        px = bg
-                        if dl <= (lens_r * 0.45) ** 2 or dr <= (lens_r * 0.45) ** 2:
-                            px = emerald_hi
-                    elif y < visor_t + 18:
-                        px = white if (x % 32 < 10) else emerald_dark
-            rows.extend(px)
+            r_sum = g_sum = b_sum = a_sum = 0
+            for oy in offs:
+                gy = (y + oy) * scale
+                for ox in offs:
+                    gx = (x + ox) * scale
+                    cr, cg, cb, ca = _sample_caliber_rgba(gx, gy)
+                    r_sum += cr * ca
+                    g_sum += cg * ca
+                    b_sum += cb * ca
+                    a_sum += ca
+            if a_sum == 0:
+                rows.extend((0, 0, 0, 0))
+            else:
+                rows.extend((
+                    min(255, round(r_sum / a_sum)),
+                    min(255, round(g_sum / a_sum)),
+                    min(255, round(b_sum / a_sum)),
+                    min(255, a_sum // 4),
+                ))
 
     def _chunk(ctype: bytes, data: bytes) -> bytes:
         crc = zlib.crc32(ctype + data) & 0xFFFFFFFF

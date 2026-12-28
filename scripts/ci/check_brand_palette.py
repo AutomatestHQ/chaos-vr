@@ -193,11 +193,15 @@ def audit_repo(root: Path) -> list[str]:
             findings.append(f"missing app/src/main/res/drawable/{icon_name}")
             continue
         raw = icon_path.read_text(encoding="utf-8")
+        ic_colors = {m.group(0).upper() for m in HEX_RE.finditer(raw)}
         if require_emerald:
-            ic_colors = {m.group(0).upper() for m in HEX_RE.finditer(raw)}
             for req in ("#3C8527", "#4ADE32"):
                 if req not in ic_colors:
                     findings.append(f"{icon_name}: missing Voxel Emerald token {req}")
+        elif len(ic_colors) > 1:
+            findings.append(
+                f"{icon_name}: monochrome layer must use a single alpha-mask fill color (negative-space cutouts only), got {sorted(ic_colors)}"
+            )
         try:
             tree = ET.fromstring(raw)
         except ET.ParseError as exc:
