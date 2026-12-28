@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 
 from .cvr3d_format import DEFAULT_MODEL_ID, MAX_PARALLAX_DEG, verify_cvr3d_sidecar, write_cvr3d_sidecar
-from .pipeline import bake_video_gpu
+from .pipeline import bake_video_gpu, transfer_to_drive, transfer_to_phone_adb
 from .thermal_guard import check_rog_guards
 
 
@@ -32,6 +32,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--parallax-deg", type=float, default=1.0)
     parser.add_argument("--codec", choices=("hevc", "av1"), default="hevc")
     parser.add_argument("--backend", choices=("auto", "torch", "onnx"), default="auto")
+    parser.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto")
+    parser.add_argument("--upscale", choices=("none", "lanczos", "sgsr"), default="sgsr")
+    parser.add_argument("--interpolate-fps", type=float, default=None, help="Optional motion-compensated target FPS (e.g. 60)")
+    parser.add_argument("--no-surround", action="store_true", help="Omit source audio mapping")
+    parser.add_argument("--transfer", choices=("none", "adb", "drive"), default="none")
+    parser.add_argument("--adb-serial", default=None)
+    parser.add_argument("--drive-dir", default="gdrive:chaos-vr/movies")
     parser.add_argument("--onnx-model", type=Path, help="Path to local Apache-2.0 Depth-Anything-V2-Small ONNX model")
     parser.add_argument("--fps", type=float, default=30.0)
     parser.add_argument("--dry-run", action="store_true")
@@ -64,14 +71,20 @@ def main(argv: list[str] | None = None) -> int:
         if not ok_guard:
             print(f"[GUARD-BLOCK] {json.dumps(report)}", file=sys.stderr)
             return 3
+        sbs_out = args.sbs_out or args.out.with_name(f"{args.out.stem}.sbs.mp4")
         if args.dry_run:
             print(json.dumps({
                 "dry_run": True,
                 "model_id": DEFAULT_MODEL_ID,
                 "codec": args.codec,
+                "device": args.device,
+                "upscale": args.upscale,
+                "interpolate_fps": args.interpolate_fps,
+                "preserve_surround": not args.no_surround,
+                "transfer": args.transfer,
                 "input": str(args.bake),
                 "out": str(args.out),
-                "sbs_out": str(args.sbs_out) if args.sbs_out else None,
+                "sbs_out": str(sbs_out),
             }))
             return 0
         try:
@@ -85,7 +98,6 @@ def main(argv: list[str] | None = None) -> int:
             src_digest = hashlib.sha256(args.bake.read_bytes()).digest()
             depth_payload = f"CVR3D-RGBD-V1:ci:{DEFAULT_MODEL_ID}:".encode("ascii") + src_digest
         else:
-            sbs_out = args.sbs_out or args.out.with_name(f"{args.out.stem}.sbs.mp4")
             try:
                 depth_payload = bake_video_gpu(
                     input_path=args.bake,
@@ -94,6 +106,10 @@ def main(argv: list[str] | None = None) -> int:
                     backend=args.backend,
                     onnx_model_path=args.onnx_model,
                     fps=args.fps,
+                    upscale=args.upscale,
+                    interpolate_fps=args.interpolate_fps,
+                    device=args.device,
+                    preserve_surround=not args.no_surround,
                 )
             except (OSError, RuntimeError, ValueError) as exc:
                 print(f"[BAKER-ERROR] {exc}", file=sys.stderr)
@@ -108,6 +124,10 @@ def main(argv: list[str] | None = None) -> int:
             model_id=DEFAULT_MODEL_ID,
             codec=args.codec,
         )
+        if not args.allow_cpu_test and args.transfer == "adb":
+            manifest["transfer"] = transfer_to_phone_adb(sbs_out, args.out, serial=args.adb_serial)
+        elif not args.allow_cpu_test and args.transfer == "drive":
+            manifest["transfer"] = transfer_to_drive(sbs_out, args.out, remote_dir=args.drive_dir)
         print(json.dumps(manifest, indent=2))
         return 0
 
