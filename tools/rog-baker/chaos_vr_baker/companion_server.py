@@ -23,6 +23,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from .cvr3d_format import DEFAULT_MODEL_ID
+from .rendezvous_beacon import (
+    DEFAULT_BEACON_RELAY_URL,
+    RendezvousBeaconPublisher,
+    validate_relay_url,
+    validate_tunnel_url,
+)
 from .version_resolver import resolve_baker_version
 
 SUPPORTED_VIDEO_EXTS: frozenset[str] = frozenset({
@@ -160,29 +166,6 @@ def compute_server_proof(token: str, spki_sha256: str, nonce: str, request_path:
     return hmac.new(token.encode("utf-8"), msg, hashlib.sha256).hexdigest()
 
 
-def validate_tunnel_url(raw: str | None) -> str:
-    """Accept only clean https:// origin URLs without credentials, paths, or query strings."""
-    cleaned = (raw or "").strip().rstrip("/")
-    if not cleaned:
-        return ""
-    parsed = urllib.parse.urlsplit(cleaned)
-    try:
-        _ = parsed.port
-    except ValueError as exc:
-        raise ValueError(f"Invalid HTTPS tunnel URL port: {cleaned!r}") from exc
-    if (
-        parsed.scheme.lower() != "https"
-        or not parsed.hostname
-        or parsed.username is not None
-        or parsed.password is not None
-        or parsed.path
-        or parsed.query
-        or parsed.fragment
-    ):
-        raise ValueError(f"Invalid HTTPS tunnel URL: {cleaned!r}")
-    return f"https://{parsed.netloc}"
-
-
 def read_tunnel_state(cert_dir: Path = DEFAULT_CERT_DIR) -> dict[str, object]:
     path = cert_dir.expanduser().resolve() / TUNNEL_STATE_FILENAME
     if not path.is_file():
@@ -258,6 +241,9 @@ class CloudflaredTunnelManager:
         token_file: Path | None = None,
         named_tunnel_url: str = "",
         cloudflared_bin: str | None = None,
+        beacon_enabled: bool = True,
+        beacon_relay_url: str = DEFAULT_BEACON_RELAY_URL,
+        beacon_publisher: RendezvousBeaconPublisher | None = None,
     ) -> None:
         self.local_port = local_port
         self.cert_dir = cert_dir
@@ -265,6 +251,9 @@ class CloudflaredTunnelManager:
         self.token_file = token_file
         self.named_tunnel_url = validate_tunnel_url(named_tunnel_url) if named_tunnel_url else ""
         self.cloudflared_bin = cloudflared_bin or shutil.which("cloudflared") or "cloudflared"
+        self.beacon_enabled = bool(beacon_enabled)
+        self.beacon_relay_url = validate_relay_url(beacon_relay_url) if self.beacon_enabled else ""
+        self._beacon_publisher: RendezvousBeaconPublisher | None = beacon_publisher
         self.tunnel_url = ""
         self.mode = "disabled"
         self._proc: subprocess.Popen[str] | None = None
@@ -276,6 +265,19 @@ class CloudflaredTunnelManager:
         self._output_ring: deque[str] = deque(maxlen=TUNNEL_LOG_RING_MAXLEN)
         self._last_event: str = ""
         self._active_token: str = ""
+
+    def attach_beacon_publisher(self, publisher: RendezvousBeaconPublisher | None) -> None:
+        with self._lock:
+            self._beacon_publisher = publisher
+
+    def _notify_beacon(self, url: str) -> None:
+        if not url:
+            return
+        with self._lock:
+            publisher = self._beacon_publisher
+            enabled = self.beacon_enabled
+        if enabled and publisher is not None:
+            publisher.notify_tunnel_url(url)
 
     def record_output_line(self, raw_line: str) -> str:
         with self._lock:
@@ -362,6 +364,7 @@ class CloudflaredTunnelManager:
         if mode == "quick":
             adopted_url = self._try_adopt_live_quick_tunnel()
             if adopted_url:
+                self._notify_beacon(adopted_url)
                 return adopted_url
         with self._lock:
             self.mode = mode
@@ -441,6 +444,7 @@ class CloudflaredTunnelManager:
                         m = _TRYCLOUDFLARE_URL_RE.search(line)
                         if m:
                             found = m.group(0)
+                            should_notify = False
                             with self._lock:
                                 if self._stop_event.is_set():
                                     break
@@ -455,21 +459,27 @@ class CloudflaredTunnelManager:
                                         last_event=redacted,
                                         pid=proc.pid,
                                     )
+                                    should_notify = True
                                 self._ready_event.set()
+                            if should_notify:
+                                self._notify_beacon(found)
                     elif mode == "named" and "registered tunnel connection" in redacted.lower():
+                        named_url = ""
                         with self._lock:
                             if self._stop_event.is_set():
                                 break
-                            url = self.tunnel_url
+                            named_url = self.tunnel_url
                             write_tunnel_state(
                                 self.cert_dir,
-                                url,
+                                named_url,
                                 mode,
-                                ready=bool(url),
+                                ready=bool(named_url),
                                 last_event=redacted,
                                 pid=proc.pid,
                             )
                             self._ready_event.set()
+                        if named_url:
+                            self._notify_beacon(named_url)
                     if self._stop_event.is_set():
                         break
             rc = proc.wait()
@@ -496,7 +506,10 @@ class CloudflaredTunnelManager:
         with self._lock:
             proc = self._proc
             adopted = self._adopted_tunnel
+            beacon = self._beacon_publisher
             self._proc = None
+        if beacon is not None:
+            beacon.stop()
         if adopted and proc is None:
             # Preserve an adopted live tunnel across companion restarts (KillMode=process).
             with self._lock:
@@ -691,6 +704,7 @@ def build_pairing_uri(
     spki_sha256: str,
     token: str,
     tunnel_url: str = "",
+    relay_url: str = "",
 ) -> str:
     """Build the QR/clipboard pairing URI consumed by Chaos VR Android."""
     fields = {
@@ -702,6 +716,9 @@ def build_pairing_uri(
     clean_tunnel = validate_tunnel_url(tunnel_url) if tunnel_url else ""
     if clean_tunnel:
         fields["tunnel"] = clean_tunnel
+    clean_relay = validate_relay_url(relay_url) if relay_url else ""
+    if clean_relay:
+        fields["relay"] = clean_relay
     return f"chaosvr://pair?{urllib.parse.urlencode(fields)}"
 
 
@@ -1284,6 +1301,23 @@ class CompanionServer:
 
     def attach_tunnel_manager(self, tunnel_manager: CloudflaredTunnelManager | None) -> None:
         self.state.tunnel_manager = tunnel_manager
+        if tunnel_manager is None or not tunnel_manager.beacon_enabled:
+            return
+        with tunnel_manager._lock:
+            has_publisher = tunnel_manager._beacon_publisher is not None
+            existing_url = tunnel_manager.tunnel_url
+        if not has_publisher:
+            publisher = RendezvousBeaconPublisher(
+                token=self.token,
+                spki_pin_hex=self.spki_sha256,
+                host=self.primary_host,
+                port=self.port,
+                relay_url=tunnel_manager.beacon_relay_url,
+                on_event=tunnel_manager.record_output_line,
+            )
+            tunnel_manager.attach_beacon_publisher(publisher)
+        if existing_url:
+            tunnel_manager._notify_beacon(existing_url)
 
     def pairing_uri(self, advertise_host: str | None = None, tunnel_url: str = "") -> str:
         return build_pairing_uri(

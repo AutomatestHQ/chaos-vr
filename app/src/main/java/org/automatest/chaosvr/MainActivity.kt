@@ -1078,13 +1078,20 @@ class MainActivity : Activity() {
         syncHubData()
         ioPool.execute {
             try {
-                val cat = client.fetchCatalog()
+                val result = client.fetchCatalogWithBeaconRecovery()
+                val activeClient = result.updatedClient ?: client
+                val activeCfg = result.updatedConfig ?: cfg
+                val cat = result.catalog
                 runOnUiThread {
                     if (companionClient !== client || epoch != catalogFetchEpoch.get()) return@runOnUiThread
                     catalogFetchInFlight = false
-                    session.setCompanionState(cfg, cat)
-                    val mode = client.activeTransportLabel()
-                    val endpoint = cfg.displayEndpointLabel(mode)
+                    if (result.updatedConfig != null && result.updatedClient != null) {
+                        saveCompanionConfig(activeCfg)
+                        companionClient = activeClient
+                    }
+                    session.setCompanionState(activeCfg, cat)
+                    val mode = activeClient.activeTransportLabel()
+                    val endpoint = activeCfg.displayEndpointLabel(mode)
                     companionStatusText = "Companion: $mode • $endpoint (${cat.movies.size} movies, ${cat.experiences.size} rides)"
                     hubOverlay.hideHint()
                     syncHubData()
@@ -1103,11 +1110,25 @@ class MainActivity : Activity() {
 
     private fun loadSavedCompanionConfig() {
         val prefs = getSharedPreferences("chaos_vr_companion", Context.MODE_PRIVATE)
-        val raw = prefs.getString("pairing_uri", null) ?: return
-        val cfg = CompanionPairingConfig.parsePairingUri(raw) ?: return
+        val raw = prefs.getString("pairing_uri", null)
+        val cfg = if (!raw.isNullOrBlank()) {
+            CompanionPairingConfig.parsePairingUri(raw)
+        } else {
+            loadOwnerSealedCompanionAsset()?.also { sealedCfg ->
+                prefs.edit().putString("pairing_uri", sealedCfg.toPairingUri()).commit()
+            }
+        } ?: return
         session.setCompanionState(cfg, session.companionCatalog)
         companionClient = CompanionLanClient(cfg)
         fetchCompanionCatalogAsync()
+    }
+
+    private fun loadOwnerSealedCompanionAsset(): CompanionPairingConfig? = try {
+        assets.open(OWNER_COMPANION_ASSET).bufferedReader(Charsets.UTF_8).use { reader ->
+            CompanionPairingConfig.parsePairingUri(reader.readText())
+        }
+    } catch (_: Throwable) {
+        null
     }
 
     private fun saveCompanionConfig(cfg: CompanionPairingConfig) {
@@ -1394,5 +1415,6 @@ class MainActivity : Activity() {
 
     companion object {
         private const val REQ_PICK_MOVIE = 4102
+        private const val OWNER_COMPANION_ASSET = "owner-companion.uri"
     }
 }

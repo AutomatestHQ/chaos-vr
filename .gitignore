@@ -21,6 +21,7 @@ local.properties
 *.key
 .env
 .env.*
+app/src/main/assets/owner-companion.uri
 
 # ML model weights & opaque binaries (on-demand SHA-256 verified only)
 *.tflite
