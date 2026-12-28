@@ -1,0 +1,7 @@
+<!-- SPDX-License-Identifier: MIT -->
+# ADR-016: Tier-1 Host Official Minecraft Java 1.21.4 + Vivecraft Seated/DualSense LAN Streamer & PS5 Bedrock Hook
+
+- **Status:** Accepted (`Wave W9` / `[CVR-MCVR-E1]`)
+- **Decision:**
+  1. **Primary Tier-1 Full Vanilla Survival VR (`HOST_VIVECRAFT_PCVR`):** Launch Faris's Microsoft-authenticated Official Minecraft Java `1.21.4` + Fabric + Vivecraft (`SEATED` mode, `Dual` stereo mirror) + Sodium + Controlify (PS5 DualSense `054C:0CE6`) on the companion host GPU (`RTX 3060 6 GB`) under `ChaosControl` `vr.launch_host_vivecraft` validated by `validate_host_vr_gpu_job` (`prefer_gpusched=False`, `ROLLBACK.md` pausing `llama-coder.service` within `HOST_VRAM_CEILING_MIB = 4740` MiB and `HOST_THERMAL_MAX_C = 90.0` °C, failing closed with `HOST_THERMAL_GATE_TRIPPED` above ceiling). Stream `3840x1080@60/90` `hevc_nvenc` Full-SBS to `Chaos VR` 120 Hz ATW pre-warp while forwarding `200 Hz` phone IMU quaternions as `48`-byte little-endian `OpenTrack` `4242/udp` packets (`[x, y, z, yaw_deg, pitch_deg, roll_deg]`). Note: Native Windows/PSVR Bedrock VR was discontinued in March 2025, making Java + Vivecraft the durable PCVR Survival standard.
+  2. **Tier-1B Couch Co-Op Hook (`PS5_BEDROCK_COOP`):** Delegate PlayStation 5 Official Minecraft split/remote sessions to Wave W7 (`#53` `[CVR-PSRP-E1]`) VirtualDisplay -> `sgsr_v1_oes_4k.frag` -> `<= 1.5 deg` HUD-safe 3D depth theater + 7.1 HRTF surround.

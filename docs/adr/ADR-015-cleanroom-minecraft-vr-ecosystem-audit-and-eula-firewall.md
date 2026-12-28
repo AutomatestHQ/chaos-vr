@@ -1,0 +1,14 @@
+<!-- SPDX-License-Identifier: MIT -->
+# ADR-015: Clean-Room Minecraft VR Ecosystem Audit, Copyleft Firewall & Mojang EULA BYOA Law
+
+- **Status:** Accepted (`Wave W9` / `[CVR-MCVR-E1]`)
+- **Context:** Faris (age 10, CardoO VR Max `40 mm` optics + BT V5.3 stereo + 1 Action Button + PS5 DualSense `054C:0CE6`) wants authentic **Official Minecraft Survival Mode in VR** with genuine main characters and mobs (`Steve`, `Alex`, `Creeper`, `Zombie`, `Skeleton`, `Spider`, `Enderman`, `Villager`, `Iron Golem`, `Wolf`, `Pig`, `Cow`, `Sheep`, `Chicken`, `Piglin`, `Ender Dragon`) rather than knockoff clone sprites, while `AutomatestHQ/chaos-vr` (`MIT`) enforces `check_cleanroom_spdx.py` (`0` Mojang IP in git, `0` GPL/LGPL source contamination) and `check_coppa_zero_egress.py`.
+- **16-Project Upstream Audit Verdict (`0` Copied Lines):**
+  1. `Vivecraft/VivecraftMod` (`26.3-1.3.19`, `LGPL-3.0-or-later`): Gold-standard Official Java `1.21.4` VR mod; run strictly out-of-process on the host workstation (`SEATED` mode + `Dual` stereo mirror) paired with `Controlify` (DualSense support) and `Sodium`.
+  2. `QuestCraftPlusPlus/QuestCraft` (`6.0.0` / `Pojlib` `LGPL-3.0` + `LightThinWrapper` `PolyForm Shield`), `PojavLauncher` (`LGPL-3.0`), `AngelAuraMC/Amethyst-Android` (`LGPL-3.0` + `MobileGlues` `LGPL-2.1` + `pfffft` `ARR`), `mcxr-org/MCXR` (`0.3.2` archived): **FIREWALLED** from MIT `chaos-vr`; QuestCraft requires 6DoF Meta/Pico OpenXR and lacks CardoO phone SBS + DualSense seated mode.
+  3. `PrismarineJS` (`prismarine-web-client@1.6.0`, `prismarine-viewer@1.33.0`, `mineflayer@4.39.1`, `prismarine-physics@1.11.1`, `prismarine-world@3.7.0`, `flying-squid@1.12.0`, `GeyserMC/Geyser`, all `MIT`) & `zardoy/minecraft-web-client` (`MIT` user-supplied Resource Pack pattern): Clean-room architectural inspiration for `1/60 s` AABB kinematics and runtime local `BYOA` asset pack mounting (`0` bundled `minecraft-assets` textures).
+  4. `alvr-org/ALVR` (`v20.12.0`, `MIT`), `opentrack/opentrack` (`ISC`), `LizardByte/Sunshine` (`v2026.914`, `GPL-3.0-only`), `moonlight-stream/moonlight-android` (`v12.2`, `GPL-3.0`): `Sunshine` runs strictly as an external workstation NVENC host daemon; `Chaos VR` decodes SBS `hvc1` via clean-room MIT MediaCodec/GLES32 and transmits `200 Hz` IMU orientation over `OpenTrack` `4242/udp`.
+  5. `luanti-org/luanti` (`5.18.1`, `LGPL-2.1`) + `VoxeLibre` (`0.92.4`, `GPL-3.0`) / `Mineclonia` (`0.113.0`, `GPL-3.0`): **REJECTED** (knockoff replacement mobs/textures + strong GPL/LGPL copyleft).
+- **Mojang EULA & Usage Guidelines Compliance:**
+  - Zero Mojang `.jar` code, textures, models, or sounds are ever committed to git, CI, or public APKs.
+  - Prominent non-affiliation notice required across UI, CLI, and docs: `"NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT."`

@@ -44,6 +44,17 @@ ALLOW_TERM_FILES = frozenset({
     "tests/test_ci_gates.py",
     "tests/test_lgpl_audit.py",
 })
+# Clean-room BYOA path-validator & host launcher files (0 Mojang assets/bytes committed).
+# Exempts ONLY the Mojang/Minecraft text-token rule; GPL, blocking-GL, binary & SPDX checks stay enforced.
+ALLOW_BYOA_REF_FILES = frozenset({
+    "core-worlds/src/main/java/org/automatest/chaosvr/worlds/MinecraftSurvivalVrSpec.kt",
+    "core-worlds/src/test/java/org/automatest/chaosvr/worlds/MinecraftSurvivalVrSpecTest.kt",
+    "native/include/chaosvr/voxel_survival_sim.hpp",
+    "native/tests/test_w9_minecraft_survival_vr.cpp",
+    "tests/test_minecraft_vr_suite.py",
+    "tools/rog-baker/chaos_vr_baker/minecraft_byoa_baker.py",
+    "tools/rog-baker/chaos_vr_baker/vivecraft_rog_streamer.py",
+})
 
 
 def _sha256_file(path: Path) -> str:
@@ -101,6 +112,8 @@ def audit_repo(root: Path, expected_wrapper_sha256: str = PINNED_WRAPPER_JAR_SHA
             if rel in ALLOW_TERM_FILES or rel.startswith("docs/adr/"):
                 continue
             for label, pat in FORBIDDEN_CODE_PATTERNS:
+                if label == "Mojang/Minecraft IP reference" and rel in ALLOW_BYOA_REF_FILES:
+                    continue
                 if pat.search(text):
                     findings.append(f"{rel}: forbidden pattern ({label})")
 

@@ -97,6 +97,20 @@ class CiGatesTest(unittest.TestCase):
             self.assertTrue(any("glFinish" in f for f in findings))
             self.assertTrue(any(".tflite" in f for f in findings))
 
+    def test_spdx_byoa_allowlist_only_exempts_ip_tokens(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            byoa = root / "native/include/chaosvr/voxel_survival_sim.hpp"
+            byoa.parent.mkdir(parents=True)
+            byoa.write_text("// SPDX-License-Identifier: MIT\n// minecraft\nvoid f(){ glFinish(); }\n", encoding="utf-8")
+            other = root / "core-worlds/Other.kt"
+            other.parent.mkdir(parents=True)
+            other.write_text("// SPDX-License-Identifier: MIT\nval s = \"creeper\"\n", encoding="utf-8")
+            findings = check_cleanroom_spdx.audit_repo(root)
+            self.assertFalse(any("voxel_survival_sim.hpp: forbidden pattern (Mojang/Minecraft" in f for f in findings))
+            self.assertTrue(any("voxel_survival_sim.hpp: forbidden pattern (blocking glFinish" in f for f in findings))
+            self.assertTrue(any("Other.kt: forbidden pattern (Mojang/Minecraft" in f for f in findings))
+
     def test_coppa_rejects_camera_and_ad_sdk(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
