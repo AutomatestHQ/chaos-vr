@@ -22,6 +22,7 @@ import android.view.View
 import android.widget.FrameLayout
 import org.automatest.chaosvr.gl.ChaosVrGlRenderer
 import org.automatest.chaosvr.gl.ImuSensorDriver
+import org.automatest.chaosvr.media.CardooInputRouter
 import org.automatest.chaosvr.media.ChaosPillar
 import org.automatest.chaosvr.media.CinemaLibraryManager
 import org.automatest.chaosvr.media.CinemaMoviePlayer
@@ -211,7 +212,7 @@ class MainActivity : Activity() {
             },
             onConnectCompanion = { showCompanionPairingDialog() },
             onStreamMovie = { remote ->
-                session.selectPillar(ChaosPillar.ENJOY)
+                session.selectPillar(ChaosPillar.CINEMA)
                 enterVrModeForActivePillar(streamOverride = remote)
             },
             onDownloadMovie = { remote ->
@@ -221,11 +222,23 @@ class MainActivity : Activity() {
                 triggerRemoteEnhance("movies", remote)
             },
             onSelectLocalMovie = { local ->
-                session.selectPillar(ChaosPillar.ENJOY)
+                session.selectPillar(ChaosPillar.CINEMA)
                 playLocalMovie(local)
                 enterVrModeForActivePillar()
             },
+            onPrepareLocalMovie = { local ->
+                session.prepareLocalMovieProfile(local.detectedStereoMode)
+                playLocalMovie(local)
+                hubOverlay.showHint("Prepared 3D+ real-time profile for ${local.title}")
+                enterVrModeForActivePillar()
+            },
             onPickLocalMovie = ::launchMoviePicker,
+            onToggleCinemaViewMode = {
+                session.toggleCinemaImmersiveFullscreen()
+                syncCinemaParamsToRenderer()
+                audioEngine.playWorldSwitch()
+                syncHubData()
+            },
             onCycleStereoMode = {
                 session.cycleCinemaStereoMode()
                 syncCinemaParamsToRenderer()
@@ -345,7 +358,7 @@ class MainActivity : Activity() {
         if (requestCode == REQ_PICK_MOVIE && resultCode == RESULT_OK) {
             val uri: Uri = data?.data ?: return
             val name = resolveDisplayName(uri)
-            session.selectPillar(ChaosPillar.ENJOY)
+            session.selectPillar(ChaosPillar.CINEMA)
             session.setCinemaStereoMode(CinemaLibraryManager.detectStereoMode(name))
             syncCinemaParamsToRenderer()
             moviePlayer.setRoomPreset(session.cinemaSurroundPreset)
@@ -358,40 +371,57 @@ class MainActivity : Activity() {
         if (!session.isVrMode || session.parentDrawerOpen) {
             return super.onKeyDown(keyCode, event)
         }
-        return when (keyCode) {
-            KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_MEDIA_NEXT -> {
-                if (session.activePillar == ChaosPillar.LOOK) {
-                    val all = BastionSlot.values()
-                    session.selectHotbarSlot(all[(session.activeSlot.ordinal + 1) % all.size])
-                    audioEngine.playWorldSwitch()
+        return when (CardooInputRouter.routeKeyDown(session.activePillar, keyCode)) {
+            CardooInputRouter.CardooCommand.CycleHotbar -> {
+                val all = BastionSlot.values()
+                session.selectHotbarSlot(all[(session.activeSlot.ordinal + 1) % all.size])
+                audioEngine.playWorldSwitch()
+                true
+            }
+            CardooInputRouter.CardooCommand.NextItem -> {
+                cycleNextExperienceOrMovie()
+                true
+            }
+            CardooInputRouter.CardooCommand.BuildOrWalkPulse -> {
+                val hit = renderer.gazedVoxelHit
+                if (hit != null && session.buildVoxel(hit)) {
+                    audioEngine.playBlockPlace()
                 } else {
-                    cycleNextExperienceOrMovie()
+                    imuDriver.walkForwardPulse(0.75f)
+                    renderer.triggerWalkVignettePulse()
                 }
                 true
             }
-            KeyEvent.KEYCODE_VOLUME_DOWN, KeyEvent.KEYCODE_MEDIA_PREVIOUS -> {
-                if (session.activePillar == ChaosPillar.LOOK) {
-                    val hit = renderer.gazedVoxelHit
-                    if (hit != null && session.buildVoxel(hit)) {
-                        audioEngine.playBlockPlace()
-                    } else {
-                        imuDriver.walkForwardPulse(0.75f)
-                        renderer.triggerWalkVignettePulse()
-                    }
-                } else {
-                    val preset = session.cycleCinemaSurroundPreset()
-                    moviePlayer.setRoomPreset(preset)
-                    audioEngine.playWorldSwitch()
-                }
+            CardooInputRouter.CardooCommand.CycleStereoMode -> {
+                session.cycleCinemaStereoMode()
+                syncCinemaParamsToRenderer()
+                audioEngine.playWorldSwitch()
                 true
             }
-            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_HEADSETHOOK, KeyEvent.KEYCODE_DPAD_CENTER -> {
+            CardooInputRouter.CardooCommand.PrevItemOrSurround -> {
+                val preset = session.cycleCinemaSurroundPreset()
+                moviePlayer.setRoomPreset(preset)
+                audioEngine.playWorldSwitch()
+                true
+            }
+            CardooInputRouter.CardooCommand.ToggleDiegeticMenu -> {
                 val open = session.toggleDiegeticMenu()
                 renderer.diegeticMenuOpen = open
                 audioEngine.playWorldSwitch()
                 true
             }
-            else -> super.onKeyDown(keyCode, event)
+            CardooInputRouter.CardooCommand.ToggleCinemaViewMode -> {
+                session.toggleCinemaImmersiveFullscreen()
+                syncCinemaParamsToRenderer()
+                audioEngine.playWorldSwitch()
+                true
+            }
+            CardooInputRouter.CardooCommand.Recenter -> {
+                imuDriver.recenter()
+                audioEngine.playWorldSwitch()
+                true
+            }
+            CardooInputRouter.CardooCommand.None -> super.onKeyDown(keyCode, event)
         }
     }
 
@@ -439,6 +469,12 @@ class MainActivity : Activity() {
                     if (session.touchShield.state == ShieldState.UNLOCKED) {
                         audioEngine.playUnlockChime()
                         openParentDrawer()
+                        return true
+                    }
+                    if (CardooInputRouter.isMediumHoldDiegeticToggle(heldMs) && ev.actionMasked == MotionEvent.ACTION_UP) {
+                        val open = session.toggleDiegeticMenu()
+                        renderer.diegeticMenuOpen = open
+                        audioEngine.playWorldSwitch()
                         return true
                     }
                     if (heldMs < 350L && ev.actionMasked == MotionEvent.ACTION_UP) {
@@ -497,6 +533,10 @@ class MainActivity : Activity() {
                 syncCinemaParamsToRenderer()
                 audioEngine.playWorldSwitch()
             }
+            action == "CINEMA_FULL_3D" || action == "CINEMA_HALL" -> {
+                syncCinemaParamsToRenderer()
+                audioEngine.playWorldSwitch()
+            }
             action.startsWith("CYCLE_STEREO:") -> {
                 syncCinemaParamsToRenderer()
                 audioEngine.playWorldSwitch()
@@ -508,6 +548,10 @@ class MainActivity : Activity() {
         val action = session.onCardooDoubleTap(renderer.gazedVoxelHit)
         when {
             action == "BUILD_VOXEL" -> audioEngine.playBlockPlace()
+            action == "CINEMA_FULL_3D" || action == "CINEMA_HALL" -> {
+                syncCinemaParamsToRenderer()
+                audioEngine.playWorldSwitch()
+            }
             action.startsWith("CYCLE_STEREO:") -> {
                 syncCinemaParamsToRenderer()
                 audioEngine.playWorldSwitch()
@@ -764,6 +808,7 @@ class MainActivity : Activity() {
             remoteMovies = session.companionCatalog.movies,
             localMovies = cachedLocalMovies,
             stereoMode = session.cinemaStereoMode,
+            immersiveFullscreen = session.cinemaImmersiveFullscreen,
             sgsrOn = session.cinemaSgsrEnabled,
             interpOn = session.cinemaInterpEnabled,
             surroundLabel = session.cinemaSurroundLabel(),
@@ -805,6 +850,7 @@ class MainActivity : Activity() {
         renderer.cinemaSgsrEnabled = session.cinemaSgsrEnabled
         renderer.cinemaInterpEnabled = session.cinemaInterpEnabled
         renderer.cinemaParallaxDeg = session.parallaxDeg
+        renderer.cinemaImmersiveFullscreen = session.cinemaImmersiveFullscreen
     }
 
     private fun syncParentDrawer() {

@@ -26,7 +26,7 @@ import org.automatest.chaosvr.media.VrExperienceItem
  * 3-Pillar Explorer Hub shown BEFORE entering zero-HUD VR mode:
  *  - LOOK: Voxel Bastion sandbox & offline worlds + CardoO headset button legend
  *  - EXPERIENCE: Top 10 curated 360/VR180 rides + Experience #11 Emerald Sky Coaster (built-in 3D)
- *  - ENJOY: Private VR Cinema browser (Companion LAN folder, local files, all 3D formats & SGSR/FPS controls)
+ *  - CINEMA: Private VR Cinema browser (Companion LAN/Internet folder, local files, Hall vs Full-3D immersion & SGSR/FPS controls)
  */
 class KidHubOverlay(
     context: Context,
@@ -41,7 +41,9 @@ class KidHubOverlay(
     private val onDownloadMovie: (CompanionMediaItem) -> Unit,
     private val onEnhanceMovie: (CompanionMediaItem) -> Unit = {},
     private val onSelectLocalMovie: (LocalMovieItem) -> Unit,
+    private val onPrepareLocalMovie: (LocalMovieItem) -> Unit = {},
     private val onPickLocalMovie: () -> Unit,
+    private val onToggleCinemaViewMode: () -> Unit = {},
     private val onCycleStereoMode: () -> Unit,
     private val onToggleSgsr: () -> Unit,
     private val onToggleInterp: () -> Unit,
@@ -70,6 +72,7 @@ class KidHubOverlay(
     private val companionStatusExp: TextView
     private val companionStatusEnjoy: TextView
     private val stereoBtn: TextView
+    private val viewModeBtn: TextView
     private val sgsrBtn: TextView
     private val interpBtn: TextView
     private val surroundBtn: TextView
@@ -122,8 +125,8 @@ class KidHubOverlay(
         expTab = makePill("EXPERIENCE", "#162033", "#64748B", "#FFFFFF", "pillar_tab_experience") {
             onSelectPillar(ChaosPillar.EXPERIENCE)
         }
-        enjoyTab = makePill("ENJOY", "#162033", "#64748B", "#FFFFFF", "pillar_tab_enjoy") {
-            onSelectPillar(ChaosPillar.ENJOY)
+        enjoyTab = makePill("CINEMA", "#162033", "#64748B", "#FFFFFF", "pillar_tab_cinema") {
+            onSelectPillar(ChaosPillar.CINEMA)
         }
 
         val tabsWrap = LinearLayout(context).apply {
@@ -252,7 +255,7 @@ class KidHubOverlay(
         expPanel.addView(expHeader)
         expPanel.addView(expScroll)
 
-        // 3. ENJOY Panel (Private VR Cinema + Companion LAN Folder + All 3D Formats)
+        // 3. CINEMA Panel (Private VR Cinema + Companion LAN/Internet + Local Files + Full-3D Immersion Toggle)
         enjoyPanel = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             visibility = GONE
@@ -310,10 +313,13 @@ class KidHubOverlay(
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
+        viewModeBtn = makePill("VIEW: CINEMA HALL", "#162033", "#4ADE32", "#FFFFFF", "cinema_view_mode_btn") { onToggleCinemaViewMode() }
         stereoBtn = makePill("3D: 2D->3D", "#162033", "#4ADE32", "#FFFFFF", "cinema_stereo_mode_btn") { onCycleStereoMode() }
         sgsrBtn = makePill("SUPER-RES: ON", "#3C8527", "#4ADE32", "#FFFFFF", "cinema_sgsr_btn") { onToggleSgsr() }
         interpBtn = makePill("SMOOTH FPS: ON", "#3C8527", "#4ADE32", "#FFFFFF", "cinema_interp_btn") { onToggleInterp() }
         surroundBtn = makePill("SURROUND: WARM", "#162033", "#64748B", "#FFFFFF", "cinema_surround_btn") { onCycleSurround() }
+        formatRow.addView(viewModeBtn)
+        formatRow.addView(gap(6))
         formatRow.addView(stereoBtn)
         formatRow.addView(gap(6))
         formatRow.addView(sgsrBtn)
@@ -372,15 +378,15 @@ class KidHubOverlay(
     fun setActivePillar(pillar: ChaosPillar) {
         styleTab(lookTab, pillar == ChaosPillar.LOOK)
         styleTab(expTab, pillar == ChaosPillar.EXPERIENCE)
-        styleTab(enjoyTab, pillar == ChaosPillar.ENJOY)
+        styleTab(enjoyTab, pillar == ChaosPillar.CINEMA)
         lookPanel.visibility = if (pillar == ChaosPillar.LOOK && hubVisibleUi) VISIBLE else GONE
         expPanel.visibility = if (pillar == ChaosPillar.EXPERIENCE) VISIBLE else GONE
-        enjoyPanel.visibility = if (pillar == ChaosPillar.ENJOY) VISIBLE else GONE
+        enjoyPanel.visibility = if (pillar == ChaosPillar.CINEMA) VISIBLE else GONE
         exploreButton.visibility = if (pillar == ChaosPillar.LOOK) VISIBLE else GONE
         playVrBtn.text = when (pillar) {
             ChaosPillar.LOOK -> "PLAY IN VR"
             ChaosPillar.EXPERIENCE -> "RIDE IN VR"
-            ChaosPillar.ENJOY -> "ENTER VR CINEMA"
+            ChaosPillar.CINEMA -> "ENTER VR CINEMA"
         }
     }
 
@@ -466,6 +472,7 @@ class KidHubOverlay(
         remoteMovies: List<CompanionMediaItem>,
         localMovies: List<LocalMovieItem>,
         stereoMode: CinemaStereoMode,
+        immersiveFullscreen: Boolean = false,
         sgsrOn: Boolean,
         interpOn: Boolean,
         surroundLabel: String,
@@ -513,13 +520,26 @@ class KidHubOverlay(
         localMoviesRow.removeAllViews()
         for (loc in localMovies) {
             localMoviesRow.addView(
-                makeSmallBtn("LOCAL: ${loc.title} [${loc.detectedStereoMode.label}]", "#0F172A", "local_movie_${loc.title}") {
+                makeSmallBtn("PLAY: ${loc.title} [${loc.detectedStereoMode.label}]", "#0F172A", "local_movie_${loc.title}") {
                     onSelectLocalMovie(loc)
                 },
             )
-            localMoviesRow.addView(gap(6))
+            localMoviesRow.addView(gap(4))
+            localMoviesRow.addView(
+                makeSmallBtn("PREPARE 3D+", "#3C8527", "local_prepare_${loc.title}") {
+                    onPrepareLocalMovie(loc)
+                },
+            )
+            localMoviesRow.addView(gap(8))
         }
 
+        viewModeBtn.text = if (immersiveFullscreen) "VIEW: FULL 3D" else "VIEW: CINEMA HALL"
+        viewModeBtn.background = roundCard(
+            Color.parseColor(if (immersiveFullscreen) "#3C8527" else "#162033"),
+            "#4ADE32",
+            18f,
+            2f,
+        )
         stereoBtn.text = "3D: ${stereoMode.label}"
         styleToggle(sgsrBtn, "SUPER-RES", sgsrOn)
         styleToggle(interpBtn, "SMOOTH FPS", interpOn)

@@ -4,7 +4,7 @@ package org.automatest.chaosvr.media
 enum class ChaosPillar(val title: String) {
     LOOK("LOOK"),
     EXPERIENCE("EXPERIENCE"),
-    ENJOY("ENJOY"),
+    CINEMA("CINEMA"),
 }
 
 data class VrExperienceItem(
