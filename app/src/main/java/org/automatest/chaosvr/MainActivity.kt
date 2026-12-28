@@ -2,29 +2,50 @@
 package org.automatest.chaosvr
 
 import android.app.Activity
+import android.content.Context
+import android.content.Intent
 import android.graphics.Color
+import android.net.Uri
 import android.opengl.GLSurfaceView
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.provider.OpenableColumns
 import android.view.Display
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.View
 import android.widget.FrameLayout
 import org.automatest.chaosvr.gl.ChaosVrGlRenderer
 import org.automatest.chaosvr.gl.ImuSensorDriver
+import org.automatest.chaosvr.media.ChaosPillar
+import org.automatest.chaosvr.media.CinemaLibraryManager
+import org.automatest.chaosvr.media.CinemaMoviePlayer
 import org.automatest.chaosvr.media.CinemaRuntimeBridge
+import org.automatest.chaosvr.media.CompanionCatalog
+import org.automatest.chaosvr.media.CompanionLanClient
+import org.automatest.chaosvr.media.CompanionMediaItem
+import org.automatest.chaosvr.media.CompanionPairingConfig
+import org.automatest.chaosvr.media.ExperienceCatalog
+import org.automatest.chaosvr.media.LocalMovieItem
+import org.automatest.chaosvr.media.PinnedHttpsMediaDataSource
+import org.automatest.chaosvr.media.VrExperienceItem
 import org.automatest.chaosvr.safety.RestMode
 import org.automatest.chaosvr.safety.ShieldState
-import org.automatest.chaosvr.ui.BastionHudView
+import org.automatest.chaosvr.ui.CompanionPairDialog
 import org.automatest.chaosvr.ui.KidHubOverlay
 import org.automatest.chaosvr.ui.ParentDrawerView
 import org.automatest.chaosvr.ui.RestSanctuaryOverlay
 import org.automatest.chaosvr.ui.SafeRetroAudioEngine
 import org.automatest.chaosvr.ui.TouchShieldRingView
+import org.automatest.chaosvr.worlds.BastionSlot
+import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
     private val session = ChaosVrSessionController()
@@ -32,32 +53,59 @@ class MainActivity : Activity() {
         CinemaRuntimeBridge(session.cinemaPlayer, session.hrtfProcessor, session.acousticBus)
     }
     private val handler = Handler(Looper.getMainLooper())
+    private val ioPool = Executors.newFixedThreadPool(2)
+
     private lateinit var glView: GLSurfaceView
     private lateinit var imuDriver: ImuSensorDriver
     private lateinit var renderer: ChaosVrGlRenderer
     private lateinit var audioEngine: SafeRetroAudioEngine
+    private lateinit var moviePlayer: CinemaMoviePlayer
 
     private lateinit var hubOverlay: KidHubOverlay
-    private lateinit var bastionHud: BastionHudView
     private lateinit var shieldRing: TouchShieldRingView
     private lateinit var restOverlay: RestSanctuaryOverlay
     private lateinit var parentDrawer: ParentDrawerView
 
+    private var cachedLocalMovies: List<LocalMovieItem> = emptyList()
+    private var cachedLocalExperiences: List<LocalMovieItem> = emptyList()
+    private var companionClient: CompanionLanClient? = null
+    private var companionStatusText: String = "Companion Movies Folder: Not connected"
+    private val downloadProgress = ConcurrentHashMap<String, Int>()
+
+    // CardoO VR Max mechanical Action Button & Touch-Shield state
     private var lastTouchX = 0f
     private var lastTouchY = 0f
     private var draggingOrbit = false
     private var parentHoldActive = false
+    private var vrButtonDownMs = 0L
+    private var lastVrTapUpMs = 0L
+    private var vrWalkTriggered = false
+
+    private val pendingSingleTapRunnable = Runnable {
+        if (session.isVrMode && !session.parentDrawerOpen) {
+            dispatchCardooSingleTap()
+        }
+    }
 
     private val holdTickRunnable = object : Runnable {
         override fun run() {
             if (!parentHoldActive) return
             val nowMs = System.currentTimeMillis()
+            val heldMs = nowMs - vrButtonDownMs
             val unlocked = session.touchShield.onHoldTick(nowMs)
-            shieldRing.update(
-                session.touchShield.state,
-                session.touchShield.holdProgress(nowMs),
-                session.touchShield.remainingHoldSeconds(nowMs),
-            )
+            // Keep VR 100% zero-HUD on brief taps/walks; show ring only on deliberate >= 650ms hold.
+            if (session.isVrMode && heldMs >= 450L && heldMs < 650L && session.activePillar == ChaosPillar.LOOK && !vrWalkTriggered) {
+                vrWalkTriggered = true
+                imuDriver.walkForwardPulse(0.65f)
+                renderer.triggerWalkVignettePulse()
+            }
+            if (!session.isVrMode || heldMs >= 650L) {
+                shieldRing.update(
+                    session.touchShield.state,
+                    session.touchShield.holdProgress(nowMs),
+                    session.touchShield.remainingHoldSeconds(nowMs),
+                )
+            }
             if (unlocked) {
                 parentHoldActive = false
                 audioEngine.playUnlockChime()
@@ -101,15 +149,22 @@ class MainActivity : Activity() {
         audioEngine = SafeRetroAudioEngine(session.acousticBus)
         imuDriver = ImuSensorDriver(this)
         updateDisplayRotation()
+        moviePlayer = CinemaMoviePlayer(this, imuDriver) { playing, title, channels ->
+            session.updateCinemaPlayback(playing, title, channels)
+            renderer.cinemaPlayingVideo = playing
+        }
         renderer = ChaosVrGlRenderer(
             imuDriver = imuDriver,
             initialWorldSlug = session.activeWorld,
             initialIpdMm = session.kidIpdMm,
         ).apply {
+            setVoxelSandbox(session.voxelGrid)
             onSpriteDissolved = { total ->
                 session.recordSpriteDissolved(total)
                 audioEngine.playSpritePop()
-                runOnUiThread { syncBastionHud() }
+            }
+            onCinemaSurfaceReady = { surface ->
+                moviePlayer.attachSurface(surface)
             }
         }
 
@@ -128,19 +183,68 @@ class MainActivity : Activity() {
         hubOverlay = KidHubOverlay(
             context = this,
             initialWorldSlug = session.activeWorld,
+            onSelectPillar = { pillar ->
+                session.selectPillar(pillar)
+                renderer.requestWorldSwitch(session.activeWorld)
+                syncCinemaParamsToRenderer()
+                syncOverlays()
+                audioEngine.playWorldSwitch()
+            },
             onWorldSelected = { theme ->
                 session.selectWorld(theme.slug)
                 renderer.requestWorldSwitch(theme.slug)
                 audioEngine.playWorldSwitch()
             },
-            onPlayVr = {
-                session.enterVrMode()
-                renderer.vrStereoMode = true
-                syncOverlays()
-            },
-            onToggleExplore = {
+            onSelectExperience = { item ->
+                session.selectExperience(item.id)
+                renderer.requestWorldSwitch(session.activeWorld)
+                syncCinemaParamsToRenderer()
+                syncHubData()
                 audioEngine.playWorldSwitch()
             },
+            onStreamExperience = { item, remote ->
+                session.selectExperience(item.id)
+                enterVrModeForActivePillar(streamOverride = remote)
+            },
+            onDownloadExperience = { _, remote ->
+                startCompanionDownload(remote, experiencesDir())
+            },
+            onConnectCompanion = { showCompanionPairingDialog() },
+            onStreamMovie = { remote ->
+                session.selectPillar(ChaosPillar.ENJOY)
+                enterVrModeForActivePillar(streamOverride = remote)
+            },
+            onDownloadMovie = { remote ->
+                startCompanionDownload(remote, moviesDir())
+            },
+            onSelectLocalMovie = { local ->
+                session.selectPillar(ChaosPillar.ENJOY)
+                playLocalMovie(local)
+                enterVrModeForActivePillar()
+            },
+            onPickLocalMovie = ::launchMoviePicker,
+            onCycleStereoMode = {
+                session.cycleCinemaStereoMode()
+                syncCinemaParamsToRenderer()
+                syncHubData()
+            },
+            onToggleSgsr = {
+                session.toggleCinemaSgsr()
+                syncCinemaParamsToRenderer()
+                syncHubData()
+            },
+            onToggleInterp = {
+                session.toggleCinemaInterp()
+                syncCinemaParamsToRenderer()
+                syncHubData()
+            },
+            onCycleSurround = {
+                val preset = session.cycleCinemaSurroundPreset()
+                moviePlayer.setRoomPreset(preset)
+                syncHubData()
+            },
+            onPlayVr = { enterVrModeForActivePillar() },
+            onToggleExplore = { audioEngine.playWorldSwitch() },
             onRecenter = {
                 imuDriver.recenter()
                 audioEngine.playWorldSwitch()
@@ -150,45 +254,15 @@ class MainActivity : Activity() {
         )
         root.addView(hubOverlay, matchParent())
 
-        bastionHud = BastionHudView(
-            context = this,
-            onSelectSlot = { slot -> session.selectHotbarSlot(slot) },
-            onActionTap = {
-                if (renderer.tryTapGazeSprite()) {
-                    audioEngine.playSpritePop()
-                } else {
-                    val act = session.onBastionTap(imuDriver.currentPitchDeg())
-                    when (act) {
-                        "PLACE_WALL" -> {
-                            renderer.placeBlockInFront(isBeacon = false)
-                            audioEngine.playBlockPlace()
-                        }
-                        "LIGHT_BEACON" -> {
-                            renderer.placeBlockInFront(isBeacon = true)
-                            audioEngine.playBeaconChime()
-                        }
-                        "HARVEST_CRYSTAL" -> audioEngine.playSpritePop()
-                    }
-                }
-                syncBastionHud()
-            },
-            onActionHoldWalk = {
-                session.onBastionHoldWalk(0.5f)
-                renderer.triggerWalkVignettePulse()
-                audioEngine.playBlockPlace()
-                syncBastionHud()
-            },
-            onParentHoldStart = ::startParentHold,
-            onParentHoldEnd = ::endParentHold,
-        )
-        root.addView(bastionHud, matchParent())
-
         restOverlay = RestSanctuaryOverlay(this)
         root.addView(restOverlay, matchParent())
 
         parentDrawer = ParentDrawerView(
             context = this,
             onExitVr = {
+                if (moviePlayer.isPlaying()) moviePlayer.togglePlayPause()
+                session.closeDiegeticMenu()
+                renderer.diegeticMenuOpen = false
                 session.exitVrMode()
                 renderer.vrStereoMode = false
                 syncOverlays()
@@ -199,7 +273,8 @@ class MainActivity : Activity() {
                 syncParentDrawer()
             },
             onParallaxDelta = { delta ->
-                session.setParallaxDeg(session.parallaxDeg + delta)
+                val p = session.setParallaxDeg(session.parallaxDeg + delta)
+                renderer.cinemaParallaxDeg = p
                 syncParentDrawer()
             },
             onSelectCap = { minVal ->
@@ -207,6 +282,7 @@ class MainActivity : Activity() {
                 syncParentDrawer()
             },
             onTriggerRest = {
+                if (moviePlayer.isPlaying()) moviePlayer.togglePlayPause()
                 session.triggerRestBreak()
                 renderer.requestWorldSwitch(session.activeWorld)
                 syncOverlays()
@@ -220,12 +296,12 @@ class MainActivity : Activity() {
 
         val ringPx = (140f * resources.displayMetrics.density).toInt()
         shieldRing = TouchShieldRingView(this)
-        root.addView(
-            shieldRing,
-            FrameLayout.LayoutParams(ringPx, ringPx, Gravity.CENTER),
-        )
+        root.addView(shieldRing, FrameLayout.LayoutParams(ringPx, ringPx, Gravity.CENTER))
 
         setContentView(root)
+        loadSavedCompanionConfig()
+        refreshLocalLibraries()
+        syncCinemaParamsToRenderer()
         syncOverlays()
     }
 
@@ -233,6 +309,7 @@ class MainActivity : Activity() {
         super.onResume()
         enableImmersiveSticky()
         updateDisplayRotation()
+        refreshLocalLibraries()
         imuDriver.start()
         glView.onResume()
         handler.postDelayed(sessionTickRunnable, 1000L)
@@ -242,25 +319,143 @@ class MainActivity : Activity() {
         handler.removeCallbacks(sessionTickRunnable)
         handler.removeCallbacks(holdTickRunnable)
         handler.removeCallbacks(clearAbortFlashRunnable)
+        handler.removeCallbacks(pendingSingleTapRunnable)
+        if (::moviePlayer.isInitialized && moviePlayer.isPlaying()) {
+            moviePlayer.togglePlayPause()
+        }
         glView.onPause()
         imuDriver.stop()
         super.onPause()
     }
 
+    override fun onDestroy() {
+        ioPool.shutdownNow()
+        if (::moviePlayer.isInitialized) {
+            moviePlayer.release()
+        }
+        super.onDestroy()
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_PICK_MOVIE && resultCode == RESULT_OK) {
+            val uri: Uri = data?.data ?: return
+            val name = resolveDisplayName(uri)
+            session.selectPillar(ChaosPillar.ENJOY)
+            session.setCinemaStereoMode(CinemaLibraryManager.detectStereoMode(name))
+            syncCinemaParamsToRenderer()
+            moviePlayer.setRoomPreset(session.cinemaSurroundPreset)
+            moviePlayer.openAndPlay(uri = uri, title = name)
+            syncHubData()
+        }
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (!session.isVrMode || session.parentDrawerOpen) {
+            return super.onKeyDown(keyCode, event)
+        }
+        return when (keyCode) {
+            KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_MEDIA_NEXT -> {
+                if (session.activePillar == ChaosPillar.LOOK) {
+                    val all = BastionSlot.values()
+                    session.selectHotbarSlot(all[(session.activeSlot.ordinal + 1) % all.size])
+                    audioEngine.playWorldSwitch()
+                } else {
+                    cycleNextExperienceOrMovie()
+                }
+                true
+            }
+            KeyEvent.KEYCODE_VOLUME_DOWN, KeyEvent.KEYCODE_MEDIA_PREVIOUS -> {
+                if (session.activePillar == ChaosPillar.LOOK) {
+                    val hit = renderer.gazedVoxelHit
+                    if (hit != null && session.buildVoxel(hit)) {
+                        audioEngine.playBlockPlace()
+                    } else {
+                        imuDriver.walkForwardPulse(0.75f)
+                        renderer.triggerWalkVignettePulse()
+                    }
+                } else {
+                    val preset = session.cycleCinemaSurroundPreset()
+                    moviePlayer.setRoomPreset(preset)
+                    audioEngine.playWorldSwitch()
+                }
+                true
+            }
+            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_HEADSETHOOK, KeyEvent.KEYCODE_DPAD_CENTER -> {
+                val open = session.toggleDiegeticMenu()
+                renderer.diegeticMenuOpen = open
+                audioEngine.playWorldSwitch()
+                true
+            }
+            else -> super.onKeyDown(keyCode, event)
+        }
+    }
+
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
         val nowMs = System.currentTimeMillis()
-        when (ev.actionMasked) {
-            MotionEvent.ACTION_POINTER_DOWN -> {
-                if (ev.pointerCount >= 3 && !session.parentDrawerOpen) {
-                    session.touchShield.onPointerDown(0.5f, 0.5f, ev.pointerCount, nowMs)
+        val w = window.decorView.width.coerceAtLeast(1).toFloat()
+        val h = window.decorView.height.coerceAtLeast(1).toFloat()
+
+        // Always allow 3-finger parent unlock chord anywhere outside the drawer.
+        if (ev.actionMasked == MotionEvent.ACTION_POINTER_DOWN && ev.pointerCount >= 3 && !session.parentDrawerOpen) {
+            session.touchShield.onPointerDown(0.5f, 0.5f, ev.pointerCount, nowMs)
+            if (session.touchShield.state == ShieldState.UNLOCKED) {
+                handler.removeCallbacks(pendingSingleTapRunnable)
+                parentHoldActive = false
+                audioEngine.playUnlockChime()
+                openParentDrawer()
+                return true
+            }
+        }
+
+        // In zero-HUD VR mode, route center-zone taps/holds through CardoO Action Button + Touch-Shield.
+        if (session.isVrMode && !session.parentDrawerOpen &&
+            session.restTimer.mode == RestMode.ACTIVE
+        ) {
+            val nx = ev.x / w
+            val ny = ev.y / h
+            val inEdgeDeadzone = nx < 0.04f || nx > 0.96f || ny < 0.04f || ny > 0.96f
+            if (inEdgeDeadzone) return true
+
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    vrButtonDownMs = nowMs
+                    vrWalkTriggered = false
+                    parentHoldActive = true
+                    session.touchShield.onPointerDown(nx, ny, 1, nowMs)
+                    handler.postDelayed(holdTickRunnable, 60L)
+                    return true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    val heldMs = nowMs - vrButtonDownMs
+                    parentHoldActive = false
+                    handler.removeCallbacks(holdTickRunnable)
+                    session.touchShield.onPointerUp(nowMs)
+                    shieldRing.update(ShieldState.SHIELDED, 0f, 5)
                     if (session.touchShield.state == ShieldState.UNLOCKED) {
-                        parentHoldActive = false
                         audioEngine.playUnlockChime()
                         openParentDrawer()
                         return true
                     }
+                    if (heldMs < 350L && ev.actionMasked == MotionEvent.ACTION_UP) {
+                        if (nowMs - lastVrTapUpMs <= 280L) {
+                            handler.removeCallbacks(pendingSingleTapRunnable)
+                            lastVrTapUpMs = 0L
+                            dispatchCardooDoubleTap()
+                        } else {
+                            lastVrTapUpMs = nowMs
+                            handler.postDelayed(pendingSingleTapRunnable, 280L)
+                        }
+                    }
+                    return true
                 }
             }
+            return true
+        }
+
+        // Magic Window orbit drag inside Hub
+        when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 lastTouchX = ev.x
                 lastTouchY = ev.y
@@ -268,23 +463,203 @@ class MainActivity : Activity() {
             }
             MotionEvent.ACTION_MOVE -> {
                 if (draggingOrbit && !parentHoldActive && ev.pointerCount == 1) {
-                    val w = window.decorView.width.coerceAtLeast(1).toFloat()
-                    val h = window.decorView.height.coerceAtLeast(1).toFloat()
                     imuDriver.applyTouchOrbit((ev.x - lastTouchX) / w, -(ev.y - lastTouchY) / h)
                     lastTouchX = ev.x
                     lastTouchY = ev.y
                 }
             }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                draggingOrbit = false
-            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> draggingOrbit = false
         }
         return super.dispatchTouchEvent(ev)
+    }
+
+    private fun dispatchCardooSingleTap() {
+        session.selectDiegeticSlot(renderer.gazedDiegeticSlot)
+        val spriteHit = (session.activePillar == ChaosPillar.LOOK && !session.diegeticMenuOpen) && renderer.tryTapGazeSprite()
+        val action = session.onCardooSingleTap(renderer.gazedVoxelHit, spriteHit)
+        renderer.diegeticMenuOpen = session.diegeticMenuOpen
+        when {
+            action == "DISSOLVE_SPRITE" || action == "MINE_VOXEL" -> audioEngine.playSpritePop()
+            action == "BUILD_VOXEL" || action == "PLACE_WALL" -> audioEngine.playBlockPlace()
+            action == "LIGHT_BEACON" -> audioEngine.playBeaconChime()
+            action == "TOGGLE_PLAY_PAUSE" -> moviePlayer.togglePlayPause()
+            action == "NEXT_ITEM" -> cycleNextExperienceOrMovie()
+            action == "EXIT_VR" -> {
+                if (moviePlayer.isPlaying()) moviePlayer.togglePlayPause()
+                renderer.vrStereoMode = false
+                syncOverlays()
+            }
+            action.startsWith("SWITCH_PILLAR:") -> {
+                renderer.requestWorldSwitch(session.activeWorld)
+                syncCinemaParamsToRenderer()
+                audioEngine.playWorldSwitch()
+            }
+            action.startsWith("CYCLE_STEREO:") -> {
+                syncCinemaParamsToRenderer()
+                audioEngine.playWorldSwitch()
+            }
+        }
+    }
+
+    private fun dispatchCardooDoubleTap() {
+        val action = session.onCardooDoubleTap(renderer.gazedVoxelHit)
+        when {
+            action == "BUILD_VOXEL" -> audioEngine.playBlockPlace()
+            action.startsWith("CYCLE_STEREO:") -> {
+                syncCinemaParamsToRenderer()
+                audioEngine.playWorldSwitch()
+            }
+            else -> audioEngine.playWorldSwitch()
+        }
+    }
+
+    private fun cycleNextExperienceOrMovie() {
+        if (session.activePillar == ChaosPillar.EXPERIENCE) {
+            val idx = ExperienceCatalog.ALL_EXPERIENCES.indexOfFirst { it.id == session.activeExperienceId }
+            val next = ExperienceCatalog.ALL_EXPERIENCES[(idx + 1) % ExperienceCatalog.ALL_EXPERIENCES.size]
+            session.selectExperience(next.id)
+            renderer.requestWorldSwitch(session.activeWorld)
+            syncCinemaParamsToRenderer()
+            playExperienceMediaIfAvailable(next)
+        } else if (cachedLocalMovies.isNotEmpty()) {
+            val idx = cachedLocalMovies.indexOfFirst { it.title == session.cinemaNowPlaying }
+            val next = cachedLocalMovies[(idx + 1) % cachedLocalMovies.size]
+            playLocalMovie(next)
+        }
+        audioEngine.playWorldSwitch()
+    }
+
+    private fun enterVrModeForActivePillar(streamOverride: CompanionMediaItem? = null) {
+        session.enterVrMode()
+        session.closeDiegeticMenu()
+        renderer.diegeticMenuOpen = false
+        renderer.vrStereoMode = true
+        renderer.requestWorldSwitch(session.activeWorld)
+        syncCinemaParamsToRenderer()
+        syncOverlays()
+
+        if (streamOverride != null) {
+            playCompanionStream(streamOverride)
+        } else if (session.activePillar == ChaosPillar.EXPERIENCE) {
+            playExperienceMediaIfAvailable(ExperienceCatalog.byId(session.activeExperienceId))
+        }
+    }
+
+    private fun playExperienceMediaIfAvailable(item: VrExperienceItem) {
+        if (item.isBuiltInProcedural) {
+            if (moviePlayer.isPlaying()) moviePlayer.togglePlayPause()
+            return
+        }
+        val local = ExperienceCatalog.matchLocalFile(item, cachedLocalExperiences)
+        if (local != null) {
+            session.setCinemaStereoMode(local.detectedStereoMode)
+            syncCinemaParamsToRenderer()
+            moviePlayer.setRoomPreset(session.cinemaSurroundPreset)
+            moviePlayer.openAndPlay(file = local.videoFile, title = item.title)
+            return
+        }
+        val remote = ExperienceCatalog.matchCompanionItem(item, session.companionCatalog.experiences)
+        if (remote != null) {
+            playCompanionStream(remote)
+        }
+    }
+
+    private fun playCompanionStream(item: CompanionMediaItem) {
+        val client = companionClient ?: return
+        session.setCinemaStereoMode(item.stereoMode)
+        syncCinemaParamsToRenderer()
+        moviePlayer.setRoomPreset(session.cinemaSurroundPreset)
+        moviePlayer.openAndPlayStream(
+            dataSourceFactory = { PinnedHttpsMediaDataSource(client, item.streamPath, item.sizeBytes) },
+            title = item.title,
+        )
+    }
+
+    private fun startCompanionDownload(item: CompanionMediaItem, destDir: File) {
+        val client = companionClient ?: return
+        downloadProgress[item.filename] = 0
+        syncHubData()
+        ioPool.execute {
+            try {
+                client.downloadFile(item, destDir) { pct ->
+                    downloadProgress[item.filename] = pct
+                    runOnUiThread { syncHubData() }
+                }
+                runOnUiThread {
+                    refreshLocalLibraries()
+                    audioEngine.playBeaconChime()
+                }
+            } catch (_: Throwable) {
+                downloadProgress.remove(item.filename)
+                runOnUiThread {
+                    hubOverlay.showHint("Download failed — check LAN connection")
+                    syncHubData()
+                }
+            }
+        }
+    }
+
+    private fun showCompanionPairingDialog() {
+        CompanionPairDialog.show(this, session.companionConfig) { cfg ->
+            saveCompanionConfig(cfg)
+            companionClient = CompanionLanClient(cfg)
+            fetchCompanionCatalogAsync()
+        }
+    }
+
+    private fun fetchCompanionCatalogAsync() {
+        val client = companionClient ?: return
+        companionStatusText = "Connecting to ${client.config.host}:${client.config.port}..."
+        syncHubData()
+        ioPool.execute {
+            try {
+                val cat = client.fetchCatalog()
+                runOnUiThread {
+                    session.setCompanionState(client.config, cat)
+                    companionStatusText = "Companion Connected (${cat.movies.size} movies, ${cat.experiences.size} rides)"
+                    hubOverlay.hideHint()
+                    syncHubData()
+                }
+            } catch (_: Throwable) {
+                runOnUiThread {
+                    session.setCompanionState(client.config, CompanionCatalog(emptyList(), emptyList()))
+                    companionStatusText = "Companion offline (${client.config.host}:${client.config.port})"
+                    syncHubData()
+                }
+            }
+        }
+    }
+
+    private fun loadSavedCompanionConfig() {
+        val prefs = getSharedPreferences("chaos_vr_companion", Context.MODE_PRIVATE)
+        val raw = prefs.getString("pairing_uri", null) ?: return
+        val cfg = CompanionPairingConfig.parsePairingUri(raw) ?: return
+        session.setCompanionState(cfg, session.companionCatalog)
+        companionClient = CompanionLanClient(cfg)
+        fetchCompanionCatalogAsync()
+    }
+
+    private fun saveCompanionConfig(cfg: CompanionPairingConfig) {
+        val prefs = getSharedPreferences("chaos_vr_companion", Context.MODE_PRIVATE)
+        prefs.edit().putString("pairing_uri", cfg.toPairingUri()).apply()
+    }
+
+    private fun moviesDir(): File = getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: File(filesDir, "Movies")
+
+    private fun experiencesDir(): File = File(getExternalFilesDir(null) ?: filesDir, "Experiences")
+
+    private fun refreshLocalLibraries() {
+        cachedLocalMovies = CinemaLibraryManager.scanMoviesDir(moviesDir())
+        cachedLocalExperiences = CinemaLibraryManager.scanExperiencesDir(experiencesDir())
+        if (::hubOverlay.isInitialized) {
+            syncHubData()
+        }
     }
 
     private fun startParentHold() {
         handler.removeCallbacks(clearAbortFlashRunnable)
         val nowMs = System.currentTimeMillis()
+        vrButtonDownMs = nowMs
         session.touchShield.onPointerDown(0.5f, 0.5f, 1, nowMs)
         parentHoldActive = true
         draggingOrbit = false
@@ -322,7 +697,6 @@ class MainActivity : Activity() {
         when {
             restMode == RestMode.REST_BREAK_20S || restMode == RestMode.SESSION_CAP_REACHED -> {
                 hubOverlay.visibility = View.GONE
-                bastionHud.visibility = View.GONE
                 parentDrawer.visibility = View.GONE
                 restOverlay.updateCountdown(
                     session.restTimer.remainingRestSeconds(),
@@ -332,36 +706,83 @@ class MainActivity : Activity() {
             session.parentDrawerOpen -> {
                 restOverlay.hide()
                 hubOverlay.visibility = View.GONE
-                bastionHud.visibility = View.GONE
                 parentDrawer.visibility = View.VISIBLE
                 syncParentDrawer()
             }
             session.isVrMode -> {
+                // Zero-HUD full-viewport VR mode: 100% screen real estate belongs to the stereo experience!
                 restOverlay.hide()
                 hubOverlay.visibility = View.GONE
                 parentDrawer.visibility = View.GONE
-                bastionHud.visibility = View.VISIBLE
-                syncBastionHud()
             }
             else -> {
                 restOverlay.hide()
-                bastionHud.visibility = View.GONE
                 parentDrawer.visibility = View.GONE
                 hubOverlay.visibility = View.VISIBLE
+                hubOverlay.setActivePillar(session.activePillar)
                 hubOverlay.selectWorld(session.activeWorld)
+                syncHubData()
             }
         }
     }
 
-    private fun syncBastionHud() {
-        bastionHud.updateState(
-            walls = session.wallsPlaced,
-            beacons = session.beaconsLit,
-            shards = session.crystalsHarvested,
-            sprites = session.spritesDissolved,
-            dawnFrac = session.bastionDawnFraction(),
-            activeSlot = session.activeSlot,
+    private fun syncHubData() {
+        hubOverlay.updateExperiences(
+            selectedId = session.activeExperienceId,
+            localFiles = cachedLocalExperiences,
+            remoteItems = session.companionCatalog.experiences,
+            connectedLabel = if (session.companionCatalog.experiences.isNotEmpty()) {
+                "10 Companion Rides (${session.companionCatalog.experiences.size} online) + #11 Built-In 3D"
+            } else {
+                "10 Curated Rides + #11 Built-In 3D Coaster (${cachedLocalExperiences.size} offline)"
+            },
         )
+        hubOverlay.updateCinemaPanel(
+            statusText = companionStatusText,
+            remoteMovies = session.companionCatalog.movies,
+            localMovies = cachedLocalMovies,
+            stereoMode = session.cinemaStereoMode,
+            sgsrOn = session.cinemaSgsrEnabled,
+            interpOn = session.cinemaInterpEnabled,
+            surroundLabel = session.cinemaSurroundLabel(),
+            downloadProgress = downloadProgress,
+        )
+    }
+
+    @Suppress("DEPRECATION")
+    private fun launchMoviePicker() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "video/*"
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        try {
+            startActivityForResult(intent, REQ_PICK_MOVIE)
+        } catch (_: Throwable) {
+            // Minimal image without picker stays cleanly on demo reel.
+        }
+    }
+
+    private fun playLocalMovie(item: LocalMovieItem) {
+        session.setCinemaStereoMode(item.detectedStereoMode)
+        syncCinemaParamsToRenderer()
+        moviePlayer.setRoomPreset(session.cinemaSurroundPreset)
+        moviePlayer.openAndPlay(file = item.videoFile, title = item.title)
+    }
+
+    private fun resolveDisplayName(uri: Uri): String = try {
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) c.getString(0) else null
+        } ?: (uri.lastPathSegment ?: "Local Movie")
+    } catch (_: Throwable) {
+        uri.lastPathSegment ?: "Local Movie"
+    }
+
+    private fun syncCinemaParamsToRenderer() {
+        renderer.cinemaStereoMode = session.cinemaStereoMode
+        renderer.cinemaSgsrEnabled = session.cinemaSgsrEnabled
+        renderer.cinemaInterpEnabled = session.cinemaInterpEnabled
+        renderer.cinemaParallaxDeg = session.parallaxDeg
     }
 
     private fun syncParentDrawer() {
@@ -411,4 +832,8 @@ class MainActivity : Activity() {
         FrameLayout.LayoutParams.MATCH_PARENT,
         FrameLayout.LayoutParams.MATCH_PARENT,
     )
+
+    companion object {
+        private const val REQ_PICK_MOVIE = 4102
+    }
 }

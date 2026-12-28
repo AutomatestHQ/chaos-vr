@@ -1,0 +1,71 @@
+// SPDX-License-Identifier: MIT
+package org.automatest.chaosvr.media
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+import java.nio.file.Files
+
+class CinemaLibraryManagerTest {
+    @Test
+    fun detectsAllElevenStereoModesAndSupportsFourteenExtensions() {
+        for (ext in listOf("mp4", "mkv", "webm", "m4v", "mov", "avi", "ts", "m2ts", "flv", "3gp", "wmv", "mpg", "mpeg", "ogv")) {
+            assertTrue("Missing extension $ext", ext in CinemaLibraryManager.SUPPORTED_EXTENSIONS)
+        }
+        assertEquals(CinemaStereoMode.VR360_SBS, CinemaLibraryManager.detectStereoMode("coaster.360-sbs.mp4"))
+        assertEquals(CinemaStereoMode.VR360_OU, CinemaLibraryManager.detectStereoMode("space_360_ou.mkv"))
+        assertEquals(CinemaStereoMode.VR360_MONO, CinemaLibraryManager.detectStereoMode("jungle.360.webm"))
+        assertEquals(CinemaStereoMode.VR180_SBS, CinemaLibraryManager.detectStereoMode("dragon.vr180-sbs.mp4"))
+        assertEquals(CinemaStereoMode.HALF_SBS, CinemaLibraryManager.detectStereoMode("movie.hsbs.mp4"))
+        assertEquals(CinemaStereoMode.FULL_SBS, CinemaLibraryManager.detectStereoMode("family_trip.sbs.mp4"))
+        assertEquals(CinemaStereoMode.HALF_OU, CinemaLibraryManager.detectStereoMode("movie.hou.mkv"))
+        assertEquals(CinemaStereoMode.FULL_OU, CinemaLibraryManager.detectStereoMode("movie.over-under.avi"))
+        assertEquals(CinemaStereoMode.ANAGLYPH_RC, CinemaLibraryManager.detectStereoMode("movie.anaglyph.mp4"))
+        assertEquals(CinemaStereoMode.FLAT_2D, CinemaLibraryManager.detectStereoMode("movie.flat-2d.mov"))
+        assertEquals(CinemaStereoMode.REALTIME_2D_TO_3D, CinemaLibraryManager.detectStereoMode("cartoon_ep1.mp4"))
+    }
+
+    @Test
+    fun handlesMissingOrNullDirectoryGracefully() {
+        assertTrue(CinemaLibraryManager.scanMoviesDir(null).isEmpty())
+        assertTrue(CinemaLibraryManager.scanExperiencesDir(null).isEmpty())
+        val nonexistent = File("/tmp/chaosvr-nonexistent-movies-dir-xyz")
+        assertTrue(CinemaLibraryManager.scanMoviesDir(nonexistent).isEmpty())
+    }
+
+    @Test
+    fun scansMoviesAndExperiencesPairsSidecarsAndIgnoresNonVideoFiles() {
+        val dir = Files.createTempDirectory("chaosvr-movies-test").toFile()
+        try {
+            val sbsVideo = File(dir, "space_odyssey.sbs.mp4").apply { writeBytes(ByteArray(128)) }
+            val sidecar = File(dir, "space_odyssey.sbs.cvr3d").apply { writeBytes(ByteArray(32)) }
+            val flatVideo = File(dir, "dino-adventure.avi").apply { writeBytes(ByteArray(64)) }
+            File(dir, "notes.txt").writeText("ignored")
+            File(dir, "cover.png").writeBytes(ByteArray(16))
+
+            val items = CinemaLibraryManager.scanMoviesDir(dir)
+            assertEquals(2, items.size)
+            assertEquals(2, CinemaLibraryManager.scanExperiencesDir(dir).size)
+
+            val first = items[0]
+            assertEquals("dino adventure", first.title)
+            assertEquals(flatVideo.name, first.videoFile.name)
+            assertNull(first.sidecarFile)
+            assertEquals(CinemaStereoMode.REALTIME_2D_TO_3D, first.detectedStereoMode)
+            assertEquals(64L, first.sizeBytes)
+
+            val second = items[1]
+            assertEquals("space odyssey", second.title)
+            assertEquals(sbsVideo.name, second.videoFile.name)
+            assertNotNull(second.sidecarFile)
+            assertEquals(sidecar.name, second.sidecarFile?.name)
+            assertEquals(CinemaStereoMode.FULL_SBS, second.detectedStereoMode)
+            assertEquals(128L, second.sizeBytes)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+}

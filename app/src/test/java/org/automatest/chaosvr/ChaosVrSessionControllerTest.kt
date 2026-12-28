@@ -3,8 +3,14 @@ package org.automatest.chaosvr
 
 import org.automatest.chaosvr.copilot.CommandReceipt
 import org.automatest.chaosvr.gl.StereoWorldScene
+import org.automatest.chaosvr.media.ChaosPillar
+import org.automatest.chaosvr.media.CinemaStereoMode
+import org.automatest.chaosvr.media.CompanionCatalog
+import org.automatest.chaosvr.media.CompanionPairingConfig
+import org.automatest.chaosvr.media.ExperienceCatalog
 import org.automatest.chaosvr.safety.RestMode
 import org.automatest.chaosvr.worlds.BastionSlot
+import org.automatest.chaosvr.worlds.VoxelHit
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -15,6 +21,7 @@ class ChaosVrSessionControllerTest {
     fun defaultsToVoxelBastionAndHandlesModeWorldAndParentSettings() {
         val session = ChaosVrSessionController()
         assertEquals(StereoWorldScene.VOXEL_BASTION_SLUG, session.activeWorld)
+        assertEquals(ChaosPillar.LOOK, session.activePillar)
         assertFalse(session.isVrMode)
         assertFalse(session.parentDrawerOpen)
 
@@ -83,5 +90,111 @@ class ChaosVrSessionControllerTest {
         assertTrue(session.handleParentCommand("safety.end_session", "") is CommandReceipt.Accepted)
         assertTrue(session.handleParentCommand("bad.command", "x") is CommandReceipt.Rejected)
         assertEquals(org.automatest.chaosvr.media.CinemaDrmTier.TIER_B_WIDEVINE_PROTECTED, session.evaluateWidevine(true, false).tier)
+    }
+
+    @Test
+    fun cinemaControlsCycleAllFormatsToggleSgsrInterpAndSurround() {
+        val session = ChaosVrSessionController()
+        assertFalse(session.isCinemaWorld())
+        session.selectWorld(ChaosVrSessionController.CINEMA_WORLD_SLUG)
+        assertTrue(session.isCinemaWorld())
+
+        assertEquals(CinemaStereoMode.REALTIME_2D_TO_3D, session.cinemaStereoMode)
+        assertEquals(CinemaStereoMode.FULL_SBS, session.cycleCinemaStereoMode())
+        assertEquals(CinemaStereoMode.HALF_SBS, session.cycleCinemaStereoMode())
+        assertEquals(CinemaStereoMode.FULL_OU, session.cycleCinemaStereoMode())
+        assertEquals(CinemaStereoMode.HALF_OU, session.cycleCinemaStereoMode())
+        assertEquals(CinemaStereoMode.ANAGLYPH_RC, session.cycleCinemaStereoMode())
+        assertEquals(CinemaStereoMode.VR180_SBS, session.cycleCinemaStereoMode())
+        assertEquals(CinemaStereoMode.VR360_MONO, session.cycleCinemaStereoMode())
+        assertEquals(CinemaStereoMode.VR360_OU, session.cycleCinemaStereoMode())
+        assertEquals(CinemaStereoMode.VR360_SBS, session.cycleCinemaStereoMode())
+        assertEquals(CinemaStereoMode.FLAT_2D, session.cycleCinemaStereoMode())
+        assertEquals(CinemaStereoMode.REALTIME_2D_TO_3D, session.cycleCinemaStereoMode())
+        session.setCinemaStereoMode(CinemaStereoMode.FULL_SBS)
+        assertEquals(CinemaStereoMode.FULL_SBS, session.cinemaStereoMode)
+
+        assertTrue(session.cinemaSgsrEnabled)
+        assertFalse(session.toggleCinemaSgsr())
+        assertTrue(session.toggleCinemaSgsr())
+
+        assertTrue(session.cinemaInterpEnabled)
+        assertFalse(session.toggleCinemaInterp())
+        assertTrue(session.toggleCinemaInterp())
+
+        assertEquals("WARM", session.cinemaSurroundLabel())
+        assertEquals(2, session.cycleCinemaSurroundPreset())
+        assertEquals("HALL", session.cinemaSurroundLabel())
+        assertEquals(0, session.cycleCinemaSurroundPreset())
+        assertEquals("DRY", session.cinemaSurroundLabel())
+        assertEquals(1, session.cycleCinemaSurroundPreset())
+
+        session.updateCinemaPlayback(playing = true, title = "Space Adventure", channels = 6)
+        assertTrue(session.cinemaPlaying)
+        assertEquals("Space Adventure", session.cinemaNowPlaying)
+        assertEquals(6, session.cinemaChannels)
+    }
+
+    @Test
+    fun threePillarsCardooButtonsDiegeticMenuAndVoxelInteractionsWork() {
+        val session = ChaosVrSessionController()
+        val pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        val cfg = CompanionPairingConfig("192.168.100.25", 8765, pin, "0123456789abcdef0123456789abcdef")
+        session.setCompanionState(cfg, CompanionCatalog(emptyList(), emptyList()))
+        assertEquals(cfg, session.companionConfig)
+
+        // LOOK pillar voxel mine & build via CardoO single/double taps
+        val hit = VoxelHit(0, 1, -1, 0, 1, 0)
+        session.selectHotbarSlot(BastionSlot.PICK)
+        assertEquals("MINE_VOXEL", session.onCardooSingleTap(hit, spriteDissolved = false))
+        assertEquals(1, session.blocksMined)
+        assertEquals("BUILD_VOXEL", session.onCardooDoubleTap(hit))
+        assertEquals(1, session.blocksBuilt)
+        assertEquals("DISSOLVE_SPRITE", session.onCardooSingleTap(null, spriteDissolved = true))
+        session.selectHotbarSlot(BastionSlot.EMERALD_BEACON)
+        assertEquals(org.automatest.chaosvr.worlds.VoxelKind.EMERALD_BEACON, session.currentVoxelKind())
+        val beaconHit = VoxelHit(1, 1, -1, 1, 1, 0)
+        assertEquals("BUILD_VOXEL", session.onCardooSingleTap(beaconHit, spriteDissolved = false))
+        assertEquals(1, session.beaconsLit)
+
+        // Diegetic 3D switcher menu slots 0..3
+        assertTrue(session.toggleDiegeticMenu())
+        session.selectDiegeticSlot(0)
+        assertTrue(session.onCardooSingleTap(null, false).startsWith("CYCLE_TOOL:"))
+        session.toggleDiegeticMenu()
+        session.selectDiegeticSlot(1)
+        assertEquals("NEXT_ITEM", session.onCardooSingleTap(null, false))
+        session.toggleDiegeticMenu()
+        session.selectDiegeticSlot(2)
+        assertEquals("SWITCH_PILLAR:EXPERIENCE", session.onCardooSingleTap(null, false))
+        assertEquals(ChaosPillar.EXPERIENCE, session.activePillar)
+        assertEquals(ExperienceCatalog.PROCEDURAL_COASTER_ID, session.activeWorld)
+
+        session.selectExperience("01-hyper-rollercoaster")
+        assertEquals(ExperienceCatalog.PLAYER_360_WORLD_SLUG, session.activeWorld)
+        assertEquals(CinemaStereoMode.VR360_SBS, session.cinemaStereoMode)
+        assertEquals("TOGGLE_PLAY_PAUSE", session.onCardooSingleTap(null, false))
+        assertTrue(session.onCardooDoubleTap(null).startsWith("CYCLE_STEREO:"))
+
+        session.toggleDiegeticMenu()
+        session.selectDiegeticSlot(0)
+        assertTrue(session.onCardooSingleTap(null, false).startsWith("CYCLE_STEREO:"))
+        session.enterVrMode()
+        session.toggleDiegeticMenu()
+        session.selectDiegeticSlot(3)
+        assertEquals("EXIT_VR", session.onCardooSingleTap(null, false))
+        assertFalse(session.isVrMode)
+        session.closeDiegeticMenu()
+        assertFalse(session.diegeticMenuOpen)
+
+        session.selectPillar(ChaosPillar.ENJOY)
+        assertTrue(session.isCinemaWorld())
+        assertEquals(CinemaStereoMode.REALTIME_2D_TO_3D, session.cinemaStereoMode)
+        session.selectExperience("01-hyper-rollercoaster")
+        assertEquals(CinemaStereoMode.VR360_SBS, session.cinemaStereoMode)
+        session.selectPillar(ChaosPillar.ENJOY)
+        assertEquals(CinemaStereoMode.REALTIME_2D_TO_3D, session.cinemaStereoMode)
+        session.selectPillar(ChaosPillar.LOOK)
+        assertEquals(StereoWorldScene.VOXEL_BASTION_SLUG, session.activeWorld)
     }
 }

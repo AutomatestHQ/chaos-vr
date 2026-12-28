@@ -5,7 +5,12 @@ import org.automatest.chaosvr.copilot.CommandReceipt
 import org.automatest.chaosvr.copilot.DadCopilotCommandRouter
 import org.automatest.chaosvr.depth.DepthRuntimeController
 import org.automatest.chaosvr.gl.StereoWorldScene
+import org.automatest.chaosvr.media.ChaosPillar
 import org.automatest.chaosvr.media.CinemaPlayerController
+import org.automatest.chaosvr.media.CinemaStereoMode
+import org.automatest.chaosvr.media.CompanionCatalog
+import org.automatest.chaosvr.media.CompanionPairingConfig
+import org.automatest.chaosvr.media.ExperienceCatalog
 import org.automatest.chaosvr.media.ResonanceHrtfAudioProcessor
 import org.automatest.chaosvr.media.WidevineTierController
 import org.automatest.chaosvr.optics.KidIpdController
@@ -16,6 +21,9 @@ import org.automatest.chaosvr.vr.AdpfThermalGovernor
 import org.automatest.chaosvr.vr.DisplayCadenceNegotiator
 import org.automatest.chaosvr.worlds.BastionSlot
 import org.automatest.chaosvr.worlds.VoxelBastionController
+import org.automatest.chaosvr.worlds.VoxelHit
+import org.automatest.chaosvr.worlds.VoxelKind
+import org.automatest.chaosvr.worlds.VoxelSandboxGrid
 
 class ChaosVrSessionController {
     val thermalGovernor = AdpfThermalGovernor()
@@ -25,8 +33,25 @@ class ChaosVrSessionController {
     val hrtfProcessor = ResonanceHrtfAudioProcessor(acousticBus)
     val cinemaPlayer = CinemaPlayerController()
     val bastionController = VoxelBastionController()
+    val voxelGrid = VoxelSandboxGrid()
 
+    var activePillar: ChaosPillar = ChaosPillar.LOOK
+        private set
+    var activeExperienceId: String = ExperienceCatalog.PROCEDURAL_COASTER_ID
+        private set
     var activeWorld: String = StereoWorldScene.VOXEL_BASTION_SLUG
+        private set
+    var blocksMined: Int = 0
+        private set
+    var blocksBuilt: Int = 0
+        private set
+    var diegeticMenuOpen: Boolean = false
+        private set
+    var diegeticSelectedSlot: Int = 0
+        private set
+    var companionConfig: CompanionPairingConfig? = null
+        private set
+    var companionCatalog: CompanionCatalog = CompanionCatalog(emptyList(), emptyList())
         private set
     var kidIpdMm: Float = KidIpdController.DEFAULT_KID_IPD_MM
         private set
@@ -54,6 +79,21 @@ class ChaosVrSessionController {
     var elapsedNightSeconds: Float = 0f
         private set
     var activeSlot: BastionSlot = BastionSlot.WALL
+        private set
+
+    var cinemaStereoMode: CinemaStereoMode = CinemaStereoMode.REALTIME_2D_TO_3D
+        private set
+    var cinemaSgsrEnabled: Boolean = true
+        private set
+    var cinemaInterpEnabled: Boolean = true
+        private set
+    var cinemaSurroundPreset: Int = 1 // 0=DRY, 1=WARM, 2=HALL
+        private set
+    var cinemaNowPlaying: String? = null
+        private set
+    var cinemaPlaying: Boolean = false
+        private set
+    var cinemaChannels: Int = 0
         private set
 
     fun selectWorld(slug: String) {
@@ -182,4 +222,180 @@ class ChaosVrSessionController {
 
     fun evaluateWidevine(protected: Boolean, hasEglExt: Boolean) =
         WidevineTierController.evaluatePolicy(protected, hasEglExt)
+
+    fun isCinemaWorld(): Boolean = activeWorld == CINEMA_WORLD_SLUG
+
+    fun selectPillar(pillar: ChaosPillar) {
+        activePillar = pillar
+        when (pillar) {
+            ChaosPillar.LOOK -> if (activeWorld == CINEMA_WORLD_SLUG ||
+                activeWorld == ExperienceCatalog.PLAYER_360_WORLD_SLUG ||
+                activeWorld == ExperienceCatalog.PROCEDURAL_COASTER_ID
+            ) {
+                activeWorld = StereoWorldScene.VOXEL_BASTION_SLUG
+            }
+            ChaosPillar.EXPERIENCE -> activeWorld = if (activeExperienceId == ExperienceCatalog.PROCEDURAL_COASTER_ID) {
+                ExperienceCatalog.PROCEDURAL_COASTER_ID
+            } else {
+                ExperienceCatalog.PLAYER_360_WORLD_SLUG
+            }
+            ChaosPillar.ENJOY -> {
+                activeWorld = CINEMA_WORLD_SLUG
+                if (cinemaStereoMode.isSpherical) {
+                    cinemaStereoMode = CinemaStereoMode.REALTIME_2D_TO_3D
+                }
+            }
+        }
+    }
+
+    fun selectExperience(id: String) {
+        val exp = ExperienceCatalog.byId(id)
+        activeExperienceId = exp.id
+        activePillar = ChaosPillar.EXPERIENCE
+        if (exp.isBuiltInProcedural) {
+            activeWorld = ExperienceCatalog.PROCEDURAL_COASTER_ID
+        } else {
+            activeWorld = ExperienceCatalog.PLAYER_360_WORLD_SLUG
+            cinemaStereoMode = exp.defaultStereoMode
+        }
+    }
+
+    fun setCompanionState(config: CompanionPairingConfig?, catalog: CompanionCatalog) {
+        companionConfig = config
+        companionCatalog = catalog
+    }
+
+    fun currentVoxelKind(): VoxelKind = when (activeSlot) {
+        BastionSlot.WALL -> VoxelKind.STONE
+        BastionSlot.EMERALD_BEACON -> VoxelKind.EMERALD_BEACON
+        BastionSlot.PICK -> VoxelKind.TIMBER
+    }
+
+    fun mineVoxel(hit: VoxelHit): Boolean {
+        val ok = voxelGrid.mineBlock(hit.blockX, hit.blockY, hit.blockZ)
+        if (ok) {
+            blocksMined += 1
+            crystalsHarvested += 1
+        }
+        return ok
+    }
+
+    fun buildVoxel(hit: VoxelHit): Boolean {
+        val kind = currentVoxelKind()
+        val ok = voxelGrid.placeBlock(hit.placeX, hit.placeY, hit.placeZ, kind)
+        if (ok) {
+            blocksBuilt += 1
+            if (kind == VoxelKind.EMERALD_BEACON) beaconsLit += 1 else wallsPlaced += 1
+        }
+        return ok
+    }
+
+    fun toggleDiegeticMenu(): Boolean {
+        diegeticMenuOpen = !diegeticMenuOpen
+        return diegeticMenuOpen
+    }
+
+    fun closeDiegeticMenu() {
+        diegeticMenuOpen = false
+    }
+
+    fun selectDiegeticSlot(slot: Int) {
+        diegeticSelectedSlot = slot.coerceIn(0, 3)
+    }
+
+    /**
+     * Maps a single CardoO Action Button tap in zero-HUD VR mode.
+     * Returns a typed action string for MainActivity to trigger audio/video/GL feedback.
+     */
+    fun onCardooSingleTap(gazedVoxel: VoxelHit?, spriteDissolved: Boolean): String {
+        if (diegeticMenuOpen) {
+            diegeticMenuOpen = false
+            return when (diegeticSelectedSlot) {
+                0 -> {
+                    if (activePillar == ChaosPillar.LOOK) {
+                        val all = BastionSlot.values()
+                        activeSlot = all[(activeSlot.ordinal + 1) % all.size]
+                        "CYCLE_TOOL:${activeSlot.name}"
+                    } else {
+                        "CYCLE_STEREO:${cycleCinemaStereoMode().label}"
+                    }
+                }
+                1 -> "NEXT_ITEM"
+                2 -> {
+                    val all = ChaosPillar.values()
+                    selectPillar(all[(activePillar.ordinal + 1) % all.size])
+                    "SWITCH_PILLAR:${activePillar.title}"
+                }
+                else -> {
+                    exitVrMode()
+                    "EXIT_VR"
+                }
+            }
+        }
+        if (activePillar == ChaosPillar.LOOK) {
+            if (spriteDissolved) return "DISSOLVE_SPRITE"
+            if (gazedVoxel != null) {
+                return if (activeSlot == BastionSlot.PICK) {
+                    if (mineVoxel(gazedVoxel)) "MINE_VOXEL" else "NO_OP"
+                } else {
+                    if (buildVoxel(gazedVoxel)) "BUILD_VOXEL" else "NO_OP"
+                }
+            }
+            return onBastionTap(0f)
+        }
+        return "TOGGLE_PLAY_PAUSE"
+    }
+
+    fun onCardooDoubleTap(gazedVoxel: VoxelHit?): String {
+        if (activePillar == ChaosPillar.LOOK) {
+            if (gazedVoxel != null && buildVoxel(gazedVoxel)) {
+                return "BUILD_VOXEL"
+            }
+            val all = BastionSlot.values()
+            activeSlot = all[(activeSlot.ordinal + 1) % all.size]
+            return "CYCLE_TOOL:${activeSlot.name}"
+        }
+        return "CYCLE_STEREO:${cycleCinemaStereoMode().label}"
+    }
+
+    fun setCinemaStereoMode(mode: CinemaStereoMode) {
+        cinemaStereoMode = mode
+    }
+
+    fun cycleCinemaStereoMode(): CinemaStereoMode {
+        val all = CinemaStereoMode.values()
+        cinemaStereoMode = all[(cinemaStereoMode.ordinal + 1) % all.size]
+        return cinemaStereoMode
+    }
+
+    fun toggleCinemaSgsr(): Boolean {
+        cinemaSgsrEnabled = !cinemaSgsrEnabled
+        return cinemaSgsrEnabled
+    }
+
+    fun toggleCinemaInterp(): Boolean {
+        cinemaInterpEnabled = !cinemaInterpEnabled
+        return cinemaInterpEnabled
+    }
+
+    fun cycleCinemaSurroundPreset(): Int {
+        cinemaSurroundPreset = (cinemaSurroundPreset + 1) % 3
+        return cinemaSurroundPreset
+    }
+
+    fun cinemaSurroundLabel(): String = when (cinemaSurroundPreset) {
+        0 -> "DRY"
+        2 -> "HALL"
+        else -> "WARM"
+    }
+
+    fun updateCinemaPlayback(playing: Boolean, title: String?, channels: Int) {
+        cinemaPlaying = playing
+        cinemaNowPlaying = title
+        cinemaChannels = channels
+    }
+
+    companion object {
+        const val CINEMA_WORLD_SLUG = "01-caliber-obsidian-cinema"
+    }
 }

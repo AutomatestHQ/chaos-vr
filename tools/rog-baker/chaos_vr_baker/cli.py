@@ -11,7 +11,10 @@ import subprocess
 import sys
 from pathlib import Path
 
+from .companion_server import CompanionServer, DEFAULT_CERT_DIR
 from .cvr3d_format import DEFAULT_MODEL_ID, MAX_PARALLAX_DEG, verify_cvr3d_sidecar, write_cvr3d_sidecar
+from .desktop_installer import install_desktop_launcher
+from .experiences import sync_experiences
 from .pipeline import bake_video_gpu, transfer_to_drive, transfer_to_phone_adb
 from .thermal_guard import check_rog_guards
 
@@ -133,7 +136,58 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--fps", type=float, default=30.0)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--allow-cpu-test", action="store_true")
+    parser.add_argument("--serve", action="store_true", help="Run pinned TLSv1.3 LAN companion media server")
+    parser.add_argument("--movies-dir", type=Path, default=Path.home() / "ChaosVR" / "Movies")
+    parser.add_argument("--experiences-dir", type=Path, default=Path.home() / "ChaosVR" / "Experiences")
+    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--cert-dir", type=Path, default=DEFAULT_CERT_DIR)
+    parser.add_argument("--sync-experiences", action="store_true", help="Download and enhance Top-10 VR rides")
+    parser.add_argument("--experience-limit", type=int, default=10)
+    parser.add_argument("--gui", action="store_true", help="Launch Chaos VR Companion desktop GUI")
+    parser.add_argument("--install-desktop-icon", action="store_true", help="Install desktop launcher icon")
     args = parser.parse_args(argv)
+
+    if args.install_desktop_icon:
+        print(json.dumps(install_desktop_launcher(), indent=2))
+        return 0
+
+    if args.gui:
+        from .desktop_gui import main as gui_main
+        return gui_main()
+
+    if args.sync_experiences:
+        report = sync_experiences(
+            out_dir=args.experiences_dir,
+            limit=args.experience_limit,
+            dry_run=args.dry_run,
+        )
+        print(json.dumps(report, indent=2))
+        return 0
+
+    if args.serve:
+        server = CompanionServer(
+            movies_dir=args.movies_dir,
+            experiences_dir=args.experiences_dir,
+            host=args.host,
+            port=args.port,
+            cert_dir=args.cert_dir,
+        )
+        print(json.dumps({
+            "status": "listening",
+            "version": "1.1.0",
+            "host": args.host,
+            "port": server.port,
+            "movies_dir": str(args.movies_dir.expanduser().resolve()),
+            "experiences_dir": str(args.experiences_dir.expanduser().resolve()),
+            "spki_sha256": server.spki_sha256,
+            "pairing_uri": server.pairing_uri(),
+        }, indent=2), flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            server.shutdown()
+        return 0
 
     if args.check_guards:
         ok, report = check_rog_guards(allow_cpu_test=args.allow_cpu_test)

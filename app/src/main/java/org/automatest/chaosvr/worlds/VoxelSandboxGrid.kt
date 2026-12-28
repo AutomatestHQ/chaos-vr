@@ -1,0 +1,282 @@
+// SPDX-License-Identifier: MIT
+package org.automatest.chaosvr.worlds
+
+import org.automatest.chaosvr.gl.Rgb
+import org.automatest.chaosvr.gl.StereoWorldScene
+import kotlin.math.abs
+import kotlin.math.floor
+
+enum class VoxelKind(val color: Rgb, val emissive: Float) {
+    AIR(Rgb(0f, 0f, 0f), 0f),
+    GRASS(Rgb(0.24f, 0.56f, 0.22f), 0f),
+    STONE(Rgb(0.55f, 0.60f, 0.68f), 0f),
+    TIMBER(Rgb(0.46f, 0.30f, 0.16f), 0f),
+    EMERALD_BEACON(Rgb(0.29f, 0.87f, 0.20f), 0.92f),
+    CRYSTAL_LAMP(Rgb(0.98f, 0.86f, 0.42f), 0.88f),
+}
+
+data class VoxelHit(
+    val blockX: Int,
+    val blockY: Int,
+    val blockZ: Int,
+    val placeX: Int,
+    val placeY: Int,
+    val placeZ: Int,
+)
+
+/**
+ * Pure JVM interactive 3D voxel sandbox grid with 3D DDA gaze raycasting, mining, building,
+ * and face-culled mesh generation (10 floats/vertex matching StereoWorldScene).
+ */
+class VoxelSandboxGrid {
+    val minX = -8
+    val maxX = 8
+    val minY = 0
+    val maxY = 8
+    val minZ = -10
+    val maxZ = 4
+
+    private val sizeX = maxX - minX + 1
+    private val sizeY = maxY - minY + 1
+    private val sizeZ = maxZ - minZ + 1
+    private val cells = Array(sizeX * sizeY * sizeZ) { VoxelKind.AIR }
+
+    var dirty: Boolean = true
+        private set
+
+    init {
+        resetFort()
+    }
+
+    fun inBounds(x: Int, y: Int, z: Int): Boolean =
+        x in minX..maxX && y in minY..maxY && z in minZ..maxZ
+
+    private fun idx(x: Int, y: Int, z: Int): Int =
+        ((x - minX) * sizeY + (y - minY)) * sizeZ + (z - minZ)
+
+    fun getBlock(x: Int, y: Int, z: Int): VoxelKind =
+        if (inBounds(x, y, z)) cells[idx(x, y, z)] else VoxelKind.AIR
+
+    fun setBlockRaw(x: Int, y: Int, z: Int, kind: VoxelKind) {
+        if (!inBounds(x, y, z)) return
+        cells[idx(x, y, z)] = kind
+        dirty = true
+    }
+
+    fun mineBlock(x: Int, y: Int, z: Int): Boolean {
+        if (!inBounds(x, y, z) || y <= 0) return false
+        val i = idx(x, y, z)
+        if (cells[i] == VoxelKind.AIR) return false
+        cells[i] = VoxelKind.AIR
+        dirty = true
+        return true
+    }
+
+    fun placeBlock(x: Int, y: Int, z: Int, kind: VoxelKind): Boolean {
+        if (kind == VoxelKind.AIR || !inBounds(x, y, z) || y <= 0) return false
+        val i = idx(x, y, z)
+        if (cells[i] != VoxelKind.AIR) return false
+        cells[i] = kind
+        dirty = true
+        return true
+    }
+
+    fun resetFort() {
+        cells.fill(VoxelKind.AIR)
+        // Lush floor
+        for (x in minX..maxX) {
+            for (z in minZ..maxZ) {
+                setBlockRaw(x, 0, z, VoxelKind.GRASS)
+            }
+        }
+        // Central stone wall archway directly ahead of cameraHome (0, 2.5, 7.6)
+        for (x in -4..4) {
+            setBlockRaw(x, 1, -4, VoxelKind.STONE)
+            if (abs(x) >= 2) {
+                setBlockRaw(x, 2, -4, VoxelKind.STONE)
+                setBlockRaw(x, 3, -4, VoxelKind.STONE)
+            }
+        }
+        // Arch lintel & glowing emerald beacons
+        for (x in -2..2) {
+            setBlockRaw(x, 4, -4, VoxelKind.TIMBER)
+        }
+        setBlockRaw(0, 5, -4, VoxelKind.EMERALD_BEACON)
+        setBlockRaw(-4, 4, -4, VoxelKind.EMERALD_BEACON)
+        setBlockRaw(4, 4, -4, VoxelKind.EMERALD_BEACON)
+
+        // Side timber watch pillars + crystal lamps
+        for (sx in listOf(-6, 6)) {
+            for (y in 1..4) setBlockRaw(sx, y, -2, VoxelKind.TIMBER)
+            setBlockRaw(sx, 5, -2, VoxelKind.CRYSTAL_LAMP)
+            for (y in 1..3) setBlockRaw(sx, y, -7, VoxelKind.STONE)
+            setBlockRaw(sx, 4, -7, VoxelKind.EMERALD_BEACON)
+        }
+
+        // Starter terrace blocks right in easy reach for mining/building
+        setBlockRaw(-1, 1, -1, VoxelKind.STONE)
+        setBlockRaw(0, 1, -1, VoxelKind.TIMBER)
+        setBlockRaw(1, 1, -1, VoxelKind.EMERALD_BEACON)
+        dirty = true
+    }
+
+    /**
+     * 3D DDA voxel raycast returning hit block and adjacent empty face coordinates.
+     */
+    fun raycast(
+        ox: Float,
+        oy: Float,
+        oz: Float,
+        dx: Float,
+        dy: Float,
+        dz: Float,
+        maxDist: Float = 16f,
+    ): VoxelHit? {
+        var x = floor(ox).toInt()
+        var y = floor(oy).toInt()
+        var z = floor(oz).toInt()
+
+        val stepX = if (dx > 0f) 1 else if (dx < 0f) -1 else 0
+        val stepY = if (dy > 0f) 1 else if (dy < 0f) -1 else 0
+        val stepZ = if (dz > 0f) 1 else if (dz < 0f) -1 else 0
+
+        val tDeltaX = if (stepX != 0) abs(1f / dx) else Float.MAX_VALUE
+        val tDeltaY = if (stepY != 0) abs(1f / dy) else Float.MAX_VALUE
+        val tDeltaZ = if (stepZ != 0) abs(1f / dz) else Float.MAX_VALUE
+
+        var tMaxX = when {
+            stepX > 0 -> (x + 1f - ox) * tDeltaX
+            stepX < 0 -> (ox - x) * tDeltaX
+            else -> Float.MAX_VALUE
+        }
+        var tMaxY = when {
+            stepY > 0 -> (y + 1f - oy) * tDeltaY
+            stepY < 0 -> (oy - y) * tDeltaY
+            else -> Float.MAX_VALUE
+        }
+        var tMaxZ = when {
+            stepZ > 0 -> (z + 1f - oz) * tDeltaZ
+            stepZ < 0 -> (oz - z) * tDeltaZ
+            else -> Float.MAX_VALUE
+        }
+
+        var prevX = x
+        var prevY = y
+        var prevZ = z
+        var t = 0f
+
+        while (t <= maxDist) {
+            if (inBounds(x, y, z) && getBlock(x, y, z) != VoxelKind.AIR) {
+                return VoxelHit(x, y, z, prevX, prevY, prevZ)
+            }
+            prevX = x
+            prevY = y
+            prevZ = z
+            if (tMaxX < tMaxY) {
+                if (tMaxX < tMaxZ) {
+                    x += stepX
+                    t = tMaxX
+                    tMaxX += tDeltaX
+                } else {
+                    z += stepZ
+                    t = tMaxZ
+                    tMaxZ += tDeltaZ
+                }
+            } else {
+                if (tMaxY < tMaxZ) {
+                    y += stepY
+                    t = tMaxY
+                    tMaxY += tDeltaY
+                } else {
+                    z += stepZ
+                    t = tMaxZ
+                    tMaxZ += tDeltaZ
+                }
+            }
+        }
+        return null
+    }
+
+    /**
+     * Emits exposed faces only (10 floats/vertex: px, py, pz, nx, ny, nz, r, g, b, emissive).
+     */
+    fun buildCulledMesh(): FloatArray {
+        val out = FloatArrayList(4096)
+        for (x in minX..maxX) {
+            for (y in minY..maxY) {
+                for (z in minZ..maxZ) {
+                    val kind = getBlock(x, y, z)
+                    if (kind == VoxelKind.AIR) continue
+                    val x0 = x.toFloat()
+                    val x1 = x0 + 1f
+                    val y0 = y.toFloat()
+                    val y1 = y0 + 1f
+                    val z0 = z.toFloat()
+                    val z1 = z0 + 1f
+                    val c = kind.color
+                    val e = kind.emissive
+
+                    // +Y top
+                    if (getBlock(x, y + 1, z) == VoxelKind.AIR) {
+                        out.addQuad(x0, y1, z1, x1, y1, z1, x1, y1, z0, x0, y1, z0, 0f, 1f, 0f, c, e)
+                    }
+                    // -Y bottom
+                    if (y > 0 && getBlock(x, y - 1, z) == VoxelKind.AIR) {
+                        out.addQuad(x0, y0, z0, x1, y0, z0, x1, y0, z1, x0, y0, z1, 0f, -1f, 0f, c, e)
+                    }
+                    // +Z front
+                    if (getBlock(x, y, z + 1) == VoxelKind.AIR) {
+                        out.addQuad(x0, y0, z1, x1, y0, z1, x1, y1, z1, x0, y1, z1, 0f, 0f, 1f, c, e)
+                    }
+                    // -Z back
+                    if (getBlock(x, y, z - 1) == VoxelKind.AIR) {
+                        out.addQuad(x1, y0, z0, x0, y0, z0, x0, y1, z0, x1, y1, z0, 0f, 0f, -1f, c, e)
+                    }
+                    // +X right
+                    if (getBlock(x + 1, y, z) == VoxelKind.AIR) {
+                        out.addQuad(x1, y0, z1, x1, y0, z0, x1, y1, z0, x1, y1, z1, 1f, 0f, 0f, c, e)
+                    }
+                    // -X left
+                    if (getBlock(x - 1, y, z) == VoxelKind.AIR) {
+                        out.addQuad(x0, y0, z0, x0, y0, z1, x0, y1, z1, x0, y1, z0, -1f, 0f, 0f, c, e)
+                    }
+                }
+            }
+        }
+        dirty = false
+        return out.toArray()
+    }
+
+    private class FloatArrayList(cap: Int) {
+        private var buf = FloatArray(cap)
+        private var size = 0
+
+        fun addQuad(
+            ax: Float, ay: Float, az: Float,
+            bx: Float, by: Float, bz: Float,
+            cx: Float, cy: Float, cz: Float,
+            dx: Float, dy: Float, dz: Float,
+            nx: Float, ny: Float, nz: Float,
+            c: Rgb, e: Float,
+        ) {
+            push(ax, ay, az, nx, ny, nz, c, e)
+            push(bx, by, bz, nx, ny, nz, c, e)
+            push(cx, cy, cz, nx, ny, nz, c, e)
+            push(ax, ay, az, nx, ny, nz, c, e)
+            push(cx, cy, cz, nx, ny, nz, c, e)
+            push(dx, dy, dz, nx, ny, nz, c, e)
+        }
+
+        private fun push(x: Float, y: Float, z: Float, nx: Float, ny: Float, nz: Float, c: Rgb, e: Float) {
+            if (size + StereoWorldScene.FLOATS_PER_VERTEX > buf.size) {
+                buf = buf.copyOf(buf.size * 2)
+            }
+            buf[size++] = x; buf[size++] = y; buf[size++] = z
+            buf[size++] = nx; buf[size++] = ny; buf[size++] = nz
+            buf[size++] = c.r; buf[size++] = c.g; buf[size++] = c.b
+            buf[size++] = e
+        }
+
+        fun toArray(): FloatArray = buf.copyOf(size)
+    }
+}

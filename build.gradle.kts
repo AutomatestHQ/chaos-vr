@@ -27,6 +27,11 @@ val jacocoExcludes = listOf(
     "org/automatest/chaosvr/ui/TouchShieldRingView*.class",
     "org/automatest/chaosvr/ui/RestSanctuaryOverlay*.class",
     "org/automatest/chaosvr/ui/ParentDrawerView*.class",
+    "org/automatest/chaosvr/ui/CinemaHudView*.class",
+    "org/automatest/chaosvr/media/SurroundAudioDecoder*.class",
+    "org/automatest/chaosvr/media/CinemaMoviePlayer*.class",
+    "org/automatest/chaosvr/media/PinnedHttpsMediaDataSource*.class",
+    "org/automatest/chaosvr/ui/CompanionPairDialog*.class",
 )
 
 subprojects {

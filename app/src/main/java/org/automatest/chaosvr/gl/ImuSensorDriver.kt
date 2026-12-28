@@ -11,18 +11,22 @@ import android.view.Display
 import android.view.Surface
 import org.automatest.chaosvr.optics.GameRotationImuPolicy
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.asin
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.sin
 
 /**
- * Magnetometer-free 200 Hz head tracker backed exclusively by TYPE_GAME_ROTATION_VECTOR,
- * paired with Magic Window touch-drag orbit and seated yaw recentering.
+ * Magnetometer-free 200 Hz head tracker backed by TYPE_GAME_ROTATION_VECTOR,
+ * plus Walk-in-Place locomotion via TYPE_STEP_DETECTOR & TYPE_LINEAR_ACCELERATION,
+ * crouch/bob height modulation, coaster ride frame composition, and Magic Window touch orbit.
  */
 class ImuSensorDriver(context: Context) : SensorEventListener {
     private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
     private val gameRotationSensor: Sensor? = sensorManager?.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
+    private val stepSensor: Sensor? = sensorManager?.getDefaultSensor(Sensor.TYPE_STEP_DETECTOR)
+    private val linearAccelSensor: Sensor? = sensorManager?.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)
 
     private val lock = Any()
     private val rawMatrix = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
@@ -39,8 +43,78 @@ class ImuSensorDriver(context: Context) : SensorEventListener {
     private var touchYawDeg = 0f
     private var touchPitchDeg = -4f
     private var useSensorInWindow = false
+    private var coasterRideMode = false
+
+    // Walk-in-Place (WIP) & micro-crouch locomotion state
+    private var playerOffsetX = 0f
+    private var playerOffsetY = 0f
+    private var playerOffsetZ = 0f
+    private var walkVelocityMps = 0f
+    private var lastLocomotionNs = System.nanoTime()
+    private var lastStepPulseNs = 0L
 
     fun hasSensor(): Boolean = gameRotationSensor != null
+
+    fun setCoasterRideMode(enabled: Boolean) {
+        synchronized(lock) {
+            coasterRideMode = enabled
+            if (enabled) {
+                walkVelocityMps = 0f
+            }
+        }
+    }
+
+    fun getPlayerOffset(out: FloatArray) {
+        synchronized(lock) {
+            out[0] = playerOffsetX
+            out[1] = playerOffsetY
+            out[2] = playerOffsetZ
+        }
+    }
+
+    fun resetLocomotion() {
+        synchronized(lock) {
+            playerOffsetX = 0f
+            playerOffsetY = 0f
+            playerOffsetZ = 0f
+            walkVelocityMps = 0f
+            lastLocomotionNs = System.nanoTime()
+        }
+    }
+
+    fun walkForwardPulse(meters: Float = 0.55f) {
+        synchronized(lock) {
+            if (coasterRideMode) return
+            val yawDeg = if (hasSensorSample && useSensorInWindow) {
+                wrapDeg(currentSensorYawDeg - sensorYawOffsetDeg + touchYawDeg)
+            } else {
+                wrapDeg(touchYawDeg)
+            }
+            val rad = (yawDeg * PI / 180.0).toFloat()
+            playerOffsetX = (playerOffsetX + sin(rad) * meters).coerceIn(-6.8f, 6.8f)
+            playerOffsetZ = (playerOffsetZ - cos(rad) * meters).coerceIn(-12.5f, 4.5f)
+        }
+    }
+
+    private fun advanceLocomotion() {
+        val nowNs = System.nanoTime()
+        val dt = ((nowNs - lastLocomotionNs) / 1_000_000_000f).coerceIn(0f, 0.08f)
+        lastLocomotionNs = nowNs
+        if (coasterRideMode || walkVelocityMps <= 0.01f) {
+            walkVelocityMps = 0f
+            return
+        }
+        val yawDeg = if (hasSensorSample && useSensorInWindow) {
+            wrapDeg(currentSensorYawDeg - sensorYawOffsetDeg + touchYawDeg)
+        } else {
+            wrapDeg(touchYawDeg)
+        }
+        val rad = (yawDeg * PI / 180.0).toFloat()
+        val step = walkVelocityMps * dt
+        playerOffsetX = (playerOffsetX + sin(rad) * step).coerceIn(-6.8f, 6.8f)
+        playerOffsetZ = (playerOffsetZ - cos(rad) * step).coerceIn(-12.5f, 4.5f)
+        walkVelocityMps *= (1f - (dt * 3.8f)).coerceIn(0f, 1f)
+    }
 
     fun setDisplayRotation(display: Display?) {
         displayRotation = display?.rotation ?: Surface.ROTATION_90
@@ -56,9 +130,16 @@ class ImuSensorDriver(context: Context) : SensorEventListener {
     }
 
     fun start() {
-        val sensor = gameRotationSensor ?: return
-        val periodUs = GameRotationImuPolicy.negotiatePeriodUs(sensor.minDelay.toLong()).toInt()
-        sensorManager?.registerListener(this, sensor, periodUs)
+        gameRotationSensor?.let { sensor ->
+            val periodUs = GameRotationImuPolicy.negotiatePeriodUs(sensor.minDelay.toLong()).toInt()
+            sensorManager?.registerListener(this, sensor, periodUs)
+        }
+        stepSensor?.let { sensor ->
+            sensorManager?.registerListener(this, sensor, SensorManager.SENSOR_DELAY_GAME)
+        }
+        linearAccelSensor?.let { sensor ->
+            sensorManager?.registerListener(this, sensor, SensorManager.SENSOR_DELAY_GAME)
+        }
     }
 
     fun stop() {
@@ -70,6 +151,10 @@ class ImuSensorDriver(context: Context) : SensorEventListener {
             needsRecenter = true
             touchYawDeg = 0f
             touchPitchDeg = -4f
+            playerOffsetX = 0f
+            playerOffsetY = 0f
+            playerOffsetZ = 0f
+            walkVelocityMps = 0f
         }
     }
 
@@ -89,6 +174,36 @@ class ImuSensorDriver(context: Context) : SensorEventListener {
     }
 
     /**
+     * Writes the current head orientation quaternion [x, y, z, w] for real-time HRTF surround mixing.
+     */
+    fun getHeadQuaternion(out: FloatArray) {
+        val yawDeg: Float
+        val pitchDeg: Float
+        val rollDeg: Float
+        synchronized(lock) {
+            if (hasSensorSample && useSensorInWindow) {
+                yawDeg = wrapDeg(currentSensorYawDeg - sensorYawOffsetDeg + touchYawDeg)
+                pitchDeg = (currentSensorPitchDeg - sensorPitchOffsetDeg + touchPitchDeg).coerceIn(-80f, 80f)
+                rollDeg = currentSensorRollDeg.coerceIn(-35f, 35f)
+            } else {
+                yawDeg = wrapDeg(touchYawDeg)
+                pitchDeg = touchPitchDeg.coerceIn(-68f, 62f)
+                rollDeg = 0f
+            }
+        }
+        val hy = (yawDeg * PI / 360.0)
+        val hp = (pitchDeg * PI / 360.0)
+        val hr = (rollDeg * PI / 360.0)
+        val cy = cos(hy); val sy = sin(hy)
+        val cp = cos(hp); val sp = sin(hp)
+        val cr = cos(hr); val sr = sin(hr)
+        out[0] = (sr * cp * cy - cr * sp * sy).toFloat()
+        out[1] = (cr * sp * cy + sr * cp * sy).toFloat()
+        out[2] = (cr * cp * sy - sr * sp * cy).toFloat()
+        out[3] = (cr * cp * cy + sr * sp * sy).toFloat()
+    }
+
+    /**
      * Writes camera-forward unit vector and populates [outView] with a column-major look matrix
      * for an eye shifted horizontally by [eyeOffsetMeters] relative to the head origin.
      */
@@ -105,7 +220,14 @@ class ImuSensorDriver(context: Context) : SensorEventListener {
         val yawDeg: Float
         val pitchDeg: Float
         val rollDeg: Float
+        val ox: Float
+        val oy: Float
+        val oz: Float
         synchronized(lock) {
+            advanceLocomotion()
+            ox = playerOffsetX
+            oy = playerOffsetY
+            oz = playerOffsetZ
             if (hasSensorSample && useSensorInWindow) {
                 yawDeg = wrapDeg(currentSensorYawDeg - sensorYawOffsetDeg + touchYawDeg)
                 pitchDeg = (currentSensorPitchDeg - sensorPitchOffsetDeg + touchPitchDeg).coerceIn(-80f, 80f)
@@ -137,9 +259,9 @@ class ImuSensorDriver(context: Context) : SensorEventListener {
         val rx = cy
         val rz = sy
 
-        val cx = baseX + rx * eyeOffsetMeters
-        val cyPos = baseY
-        val cz = baseZ + rz * eyeOffsetMeters
+        val cx = baseX + ox + rx * eyeOffsetMeters
+        val cyPos = baseY + oy
+        val cz = baseZ + oz + rz * eyeOffsetMeters
         outCamPos[0] = cx
         outCamPos[1] = cyPos
         outCamPos[2] = cz
@@ -158,8 +280,86 @@ class ImuSensorDriver(context: Context) : SensorEventListener {
         )
     }
 
+    /**
+     * Composes the viewer's head orientation onto the moving rollercoaster cart coordinate frame.
+     */
+    fun computeCoasterViewMatrix(
+        outView: FloatArray,
+        outCamPos: FloatArray,
+        outForward: FloatArray,
+        pose: CoasterPose,
+        eyeOffsetMeters: Float,
+    ) {
+        val yawRad: Float
+        val pitchRad: Float
+        synchronized(lock) {
+            val yDeg = if (hasSensorSample && useSensorInWindow) {
+                wrapDeg(currentSensorYawDeg - sensorYawOffsetDeg + touchYawDeg)
+            } else {
+                wrapDeg(touchYawDeg)
+            }
+            val pDeg = if (hasSensorSample && useSensorInWindow) {
+                (currentSensorPitchDeg - sensorPitchOffsetDeg + touchPitchDeg).coerceIn(-75f, 75f)
+            } else {
+                touchPitchDeg.coerceIn(-68f, 62f)
+            }
+            yawRad = (yDeg * PI / 180.0).toFloat()
+            pitchRad = (pDeg * PI / 180.0).toFloat()
+        }
+        val sy = sin(yawRad); val cy = cos(yawRad)
+        val sp = sin(pitchRad); val cp = cos(pitchRad)
+        // Local forward in cart frame (z-forward = pose.f, x-right = pose.r, y-up = pose.u)
+        val fx = pose.fx * (cy * cp) + pose.rx * (sy * cp) + pose.ux * sp
+        val fy = pose.fy * (cy * cp) + pose.ry * (sy * cp) + pose.uy * sp
+        val fz = pose.fz * (cy * cp) + pose.rz * (sy * cp) + pose.uz * sp
+        outForward[0] = fx
+        outForward[1] = fy
+        outForward[2] = fz
+
+        val cx = pose.px + pose.ux * 1.15f + pose.rx * eyeOffsetMeters
+        val cyPos = pose.py + pose.uy * 1.15f + pose.ry * eyeOffsetMeters
+        val cz = pose.pz + pose.uz * 1.15f + pose.rz * eyeOffsetMeters
+        outCamPos[0] = cx
+        outCamPos[1] = cyPos
+        outCamPos[2] = cz
+
+        Matrix.setLookAtM(
+            outView,
+            0,
+            cx, cyPos, cz,
+            cx + fx * 12f, cyPos + fy * 12f, cz + fz * 12f,
+            pose.ux, pose.uy, pose.uz,
+        )
+    }
+
     override fun onSensorChanged(event: SensorEvent?) {
-        if (event?.sensor?.type != Sensor.TYPE_GAME_ROTATION_VECTOR) return
+        if (event == null) return
+        when (event.sensor.type) {
+            Sensor.TYPE_STEP_DETECTOR -> {
+                synchronized(lock) {
+                    if (!coasterRideMode) {
+                        walkVelocityMps = (walkVelocityMps + 1.9f).coerceAtMost(3.4f)
+                    }
+                }
+                return
+            }
+            Sensor.TYPE_LINEAR_ACCELERATION -> {
+                val ay = event.values.getOrNull(1) ?: 0f
+                val nowNs = System.nanoTime()
+                synchronized(lock) {
+                    if (!coasterRideMode && abs(ay) > 2.2f && nowNs - lastStepPulseNs > 280_000_000L) {
+                        lastStepPulseNs = nowNs
+                        walkVelocityMps = (walkVelocityMps + 1.35f).coerceAtMost(2.8f)
+                    }
+                    // Gentle crouch / bob vertical micro-6DoF response
+                    val bob = (ay * 0.045f).coerceIn(-0.35f, 0.20f)
+                    playerOffsetY = playerOffsetY * 0.86f + bob * 0.14f
+                }
+                return
+            }
+            Sensor.TYPE_GAME_ROTATION_VECTOR -> Unit
+            else -> return
+        }
         SensorManager.getRotationMatrixFromVector(rawMatrix, event.values)
         val (axisX, axisY) = when (displayRotation) {
             Surface.ROTATION_90 -> SensorManager.AXIS_Y to SensorManager.AXIS_MINUS_X

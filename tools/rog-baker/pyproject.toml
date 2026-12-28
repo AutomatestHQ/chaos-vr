@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "chaos-vr-rog-baker"
-version = "1.0.2"
+version = "1.1.0"
 description = "Offline ROG workstation companion baker producing 3D Full-SBS movies and signed .cvr3d sidecars for Chaos VR"
 requires-python = ">=3.11"
 license = { text = "MIT" }
@@ -17,3 +17,4 @@ all = ["torch", "transformers", "onnxruntime-gpu", "Pillow", "numpy", "PyYAML"]
 
 [project.scripts]
 chaos-vr-baker = "chaos_vr_baker.cli:main"
+chaos-vr-companion-gui = "chaos_vr_baker.desktop_gui:main"
