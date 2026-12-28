@@ -12,23 +12,23 @@ import java.io.File
 class OverlayZeroTrapPolicyTest {
     @Test
     fun cinemaAndExperienceScrollHeightsStayBelowTopChromeAt360dpLandscape() {
-        // 360dp viewport at 3x density = 1080px; compact topBar(45dp) + both banners(42+42=84dp) = 129dp
+        // 360dp viewport at 3x density = 1080px; actual topBar(46dp) + both banners(42+42=84dp) = 130dp
         val viewportPx = 360 * 3
-        val topChromePx = 129 * 3
+        val topChromePx = 130 * 3
         val fixedCinemaBottomPx = 176 * 3
         val maxCinemaPx = OverlayLayoutPolicy.computeCinemaScrollMaxHeightPx(viewportPx, topChromePx, fixedCinemaBottomPx)
-        // >= 1 full 48dp-thumb movie row (52dp with 2dp+2dp padding) stays visible with both banners open
-        assertEquals(55 * 3, maxCinemaPx)
-        assertTrue(maxCinemaPx >= 52 * 3)
+        // 1 full 48dp-thumb movie row (52dp row + 1dp+1dp list vpad = 54dp) fits cleanly with both banners open
+        assertEquals(54 * 3, maxCinemaPx)
+        assertTrue(maxCinemaPx >= 54 * 3)
         assertTrue(topChromePx + maxCinemaPx + fixedCinemaBottomPx <= viewportPx)
 
-        // When banners are hidden (topChrome=45dp), cap enforces 0.28 * viewportHeight = 100dp (302px)
-        val cappedNoBanners = OverlayLayoutPolicy.computeCinemaScrollMaxHeightPx(viewportPx, 45 * 3, fixedCinemaBottomPx)
+        // When banners are hidden (topChrome=46dp), cap enforces 0.28 * viewportHeight = 100dp (302px)
+        val cappedNoBanners = OverlayLayoutPolicy.computeCinemaScrollMaxHeightPx(viewportPx, 46 * 3, fixedCinemaBottomPx)
         assertEquals((viewportPx * 0.28f).toInt(), cappedNoBanners)
 
         // EXPERIENCE panel: expHeader(40) + expPanelPad(2) + ctaRow(48) + bottomColPad(2) = 92dp fixed
         val expScrollPx = OverlayLayoutPolicy.computePanelScrollMaxHeightPx(viewportPx, topChromePx, 92 * 3)
-        assertEquals(139 * 3, expScrollPx)
+        assertEquals(138 * 3, expScrollPx)
         assertTrue(topChromePx + expScrollPx + 92 * 3 <= viewportPx)
 
         // Extreme / invalid inputs fail closed to 0
@@ -71,6 +71,11 @@ class OverlayZeroTrapPolicyTest {
         assertFalse(DownloadProgressFormatter.isExistingFileReady(false, 1024L, 1024L))
         assertFalse(DownloadProgressFormatter.isExistingFileReady(true, 0L, 0L))
         assertFalse(DownloadProgressFormatter.isExistingFileReady(true, 512L, 1024L))
+
+        // Stale percent=100 snapshot must never force SAVED / OFFLINE READY when isLocalReady == false
+        assertFalse(DownloadProgressFormatter.isSlotSaved(isLocalReady = false, hasError = false))
+        assertFalse(DownloadProgressFormatter.isSlotSaved(isLocalReady = true, hasError = true))
+        assertTrue(DownloadProgressFormatter.isSlotSaved(isLocalReady = true, hasError = false))
     }
 
     @Test
@@ -87,8 +92,17 @@ class OverlayZeroTrapPolicyTest {
         assertTrue(hub.contains("LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f)"))
         assertFalse(hub.contains("112f * density"))
         assertTrue(hub.contains("class MaxHeightScrollView"))
+        assertTrue(hub.contains("override fun onInterceptTouchEvent"))
+        assertTrue(hub.contains("if (maxHeightPx == Int.MAX_VALUE)"))
+        assertTrue(hub.contains("local != null && localReady"))
+        assertTrue(hub.contains("append(loc.videoFile.name).append(':').append(loc.sizeBytes)"))
         assertTrue(hub.contains("expContentScroll"))
         assertTrue(hub.contains("pruneDismissedKeys"))
+        assertFalse(hub.contains("snap?.percent == 100 || slot.isLocalReady"))
+        assertTrue(hub.contains("DownloadProgressFormatter.isSlotSaved(slot.isLocalReady"))
+        assertTrue(main.contains("downloadProgress.entries.removeIf { (_, snap) -> snap.percent >= 100 }"))
+        assertTrue(main.contains("matchLocalFileVerified("))
+        assertTrue(main.contains("localFileOverride"))
 
         // Required unique X close/dismiss buttons
         for (id in listOf(

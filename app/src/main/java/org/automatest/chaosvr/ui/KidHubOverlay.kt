@@ -10,7 +10,9 @@ import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewOutlineProvider
+import kotlin.math.abs
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
@@ -109,8 +111,30 @@ class KidHubOverlay(
 
     private class MaxHeightScrollView(context: Context) : ScrollView(context) {
         var maxHeightPx: Int = Int.MAX_VALUE
+        private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+        private var touchDownX = 0f
+        private var touchDownY = 0f
+
+        override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    touchDownX = ev.x
+                    touchDownY = ev.y
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = abs(ev.x - touchDownX)
+                    val dy = abs(ev.y - touchDownY)
+                    if (dx > touchSlop && dx > dy) return false
+                }
+            }
+            return super.onInterceptTouchEvent(ev)
+        }
 
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            if (maxHeightPx == Int.MAX_VALUE) {
+                super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+                return
+            }
             val cap = maxHeightPx.coerceAtLeast(0)
             val hMode = MeasureSpec.getMode(heightMeasureSpec)
             val hSize = MeasureSpec.getSize(heightMeasureSpec)
@@ -492,7 +516,7 @@ class KidHubOverlay(
 
         companionMoviesList = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, (4f * density).toInt(), 0, (4f * density).toInt())
+            setPadding(0, (1f * density).toInt(), 0, (1f * density).toInt())
         }
 
         val localScroll = HorizontalScrollView(context).apply {
@@ -836,7 +860,7 @@ class KidHubOverlay(
                 val thumbView = makeRoundedPoster(thumbW, thumbH, 10f)
                 when {
                     item.isBuiltInProcedural -> thumbnailLoader?.loadProceduralCoasterPoster(thumbView)
-                    local != null -> thumbnailLoader?.loadLocal(thumbView, local.videoFile, local.detectedStereoMode, item.title)
+                    local != null && localReady -> thumbnailLoader?.loadLocal(thumbView, local.videoFile, local.detectedStereoMode, item.title)
                     remote != null -> thumbnailLoader?.loadRemote(thumbView, companionClient, remote, item.title)
                     else -> thumbnailLoader?.loadPlaceholderPoster(thumbView, item.title, item.defaultStereoMode)
                 }
@@ -1120,7 +1144,7 @@ class KidHubOverlay(
             localMovies.forEach { loc ->
                 val isReady = preparedLocalMovies.contains(loc.videoFile.name)
                 val resumeMs = resumePositionsMs[CinemaPreferencesState.normalizeKey(loc.videoFile.name)] ?: 0L
-                append(loc.videoFile.name).append(':').append(loc.detectedStereoMode.name)
+                append(loc.videoFile.name).append(':').append(loc.sizeBytes).append(':').append(loc.detectedStereoMode.name)
                     .append(':').append(isReady).append(':').append(resumeMs).append(';')
             }
         }
@@ -1288,7 +1312,7 @@ class KidHubOverlay(
                         slot.progressBar.progress = 0
                         slot.actionBtn.isEnabled = true
                         slot.actionBtn.alpha = 1.0f
-                        if (snap?.percent == 100 || slot.isLocalReady) {
+                        if (DownloadProgressFormatter.isSlotSaved(slot.isLocalReady, hasError = false)) {
                             slot.isSavedReady = true
                             slot.actionBtn.text = "SAVED"
                             slot.statusBadge?.text = if (slot.isExtra) {

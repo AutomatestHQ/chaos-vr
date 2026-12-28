@@ -33,6 +33,9 @@ object DownloadProgressFormatter {
     fun isExistingFileReady(isFile: Boolean, existingLengthBytes: Long, expectedSizeBytes: Long): Boolean =
         isFile && existingLengthBytes > 0L && (expectedSizeBytes <= 0L || existingLengthBytes == expectedSizeBytes)
 
+    fun isSlotSaved(isLocalReady: Boolean, hasError: Boolean): Boolean =
+        isLocalReady && !hasError
+
     fun resolveSaveAction(isDownloading: Boolean, isSavedReady: Boolean, hasError: Boolean): SaveActionKind =
         when {
             isDownloading -> SaveActionKind.DISABLED
