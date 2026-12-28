@@ -3,16 +3,19 @@ package org.automatest.chaosvr.media
 
 import android.media.MediaDataSource
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import kotlin.math.min
 
 /**
  * HTTP Range-backed MediaDataSource running strictly over CompanionLanClient's pinned TLSv1.3
- * socket factory with an 8-chunk LRU cache (~2 MB) for smooth seekable VR streaming.
+ * socket factory with an 8-chunk LRU cache (~2 MB) and bounded retry/backoff for smooth VR streaming.
  */
 class PinnedHttpsMediaDataSource(
     private val client: CompanionLanClient,
     private val streamPath: String,
     private val knownSizeBytes: Long,
+    private val maxRetries: Int = 2,
+    private val sleepFn: (Long) -> Unit = { ms -> Thread.sleep(ms) },
 ) : MediaDataSource() {
     private val chunkSize = 256 * 1024
     private val maxCachedChunks = 8
@@ -58,34 +61,53 @@ class PinnedHttpsMediaDataSource(
         return if (copied > 0) copied else -1
     }
 
+    internal fun fetchChunkWithRetry(
+        chunkIdx: Long,
+        fileLen: Long,
+        fetcher: (start: Long, end: Long) -> ByteArray?,
+    ): ByteArray? {
+        val start = chunkIdx * chunkSize
+        val end = if (fileLen > 0L) min(start + chunkSize - 1, fileLen - 1) else (start + chunkSize - 1)
+        return try {
+            CompanionLanClient.withTransientRetry(maxRetries = maxRetries, sleepFn = sleepFn) {
+                fetcher(start, end)
+            }
+        } catch (sec: SecurityException) {
+            throw sec
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     @Synchronized
     private fun getOrFetchChunk(chunkIdx: Long, fileLen: Long): ByteArray? {
         cache[chunkIdx]?.let { return it }
-        val start = chunkIdx * chunkSize
-        val end = if (fileLen > 0L) min(start + chunkSize - 1, fileLen - 1) else (start + chunkSize - 1)
-        val (conn, _) = client.openAuthenticatedConnection(streamPath, rangeHeader = "bytes=$start-$end")
-        return try {
-            val code = conn.responseCode
-            if (code != 206 && code != 200) return null
-            val out = ByteArrayOutputStream(chunkSize)
-            conn.inputStream.use { input ->
-                val tmp = ByteArray(32 * 1024)
-                while (true) {
-                    val n = input.read(tmp)
-                    if (n <= 0) break
-                    out.write(tmp, 0, n)
+        val bytes = fetchChunkWithRetry(chunkIdx, fileLen) { start, end ->
+            val (conn, _) = client.openAuthenticatedConnection(streamPath, rangeHeader = "bytes=$start-$end")
+            try {
+                val code = conn.responseCode
+                if (code in 500..599) {
+                    throw IOException("Transient stream HTTP $code")
                 }
+                if (code != 206 && code != 200) return@fetchChunkWithRetry null
+                val out = ByteArrayOutputStream(chunkSize)
+                conn.inputStream.use { input ->
+                    val tmp = ByteArray(32 * 1024)
+                    while (true) {
+                        val n = input.read(tmp)
+                        if (n <= 0) break
+                        out.write(tmp, 0, n)
+                    }
+                }
+                out.toByteArray()
+            } finally {
+                conn.disconnect()
             }
-            val bytes = out.toByteArray()
-            if (bytes.isNotEmpty()) {
-                cache[chunkIdx] = bytes
-            }
-            bytes
-        } catch (_: Throwable) {
-            null
-        } finally {
-            conn.disconnect()
         }
+        if (bytes != null && bytes.isNotEmpty()) {
+            cache[chunkIdx] = bytes
+        }
+        return bytes
     }
 
     @Synchronized

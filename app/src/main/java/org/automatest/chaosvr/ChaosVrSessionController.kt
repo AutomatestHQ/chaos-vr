@@ -7,6 +7,7 @@ import org.automatest.chaosvr.depth.DepthRuntimeController
 import org.automatest.chaosvr.gl.StereoWorldScene
 import org.automatest.chaosvr.media.ChaosPillar
 import org.automatest.chaosvr.media.CinemaPlayerController
+import org.automatest.chaosvr.media.CinemaPreferencesState
 import org.automatest.chaosvr.media.CinemaStereoMode
 import org.automatest.chaosvr.media.CompanionCatalog
 import org.automatest.chaosvr.media.CompanionPairingConfig
@@ -90,6 +91,8 @@ class ChaosVrSessionController {
     var cinemaSurroundPreset: Int = 1 // 0=DRY, 1=WARM, 2=HALL
         private set
     var cinemaImmersiveFullscreen: Boolean = false
+        private set
+    var preparedLocalMovies: Set<String> = emptySet()
         private set
     var cinemaNowPlaying: String? = null
         private set
@@ -374,12 +377,40 @@ class ChaosVrSessionController {
         return cinemaImmersiveFullscreen
     }
 
-    fun prepareLocalMovieProfile(detectedMode: CinemaStereoMode) {
+    fun prepareLocalMovieProfile(detectedMode: CinemaStereoMode, localFileKey: String? = null) {
         selectPillar(ChaosPillar.CINEMA)
         cinemaStereoMode = detectedMode
         cinemaSgsrEnabled = true
         cinemaInterpEnabled = true
         if (cinemaSurroundPreset == 0) cinemaSurroundPreset = 1
+        markLocalMoviePrepared(localFileKey)
+    }
+
+    fun markLocalMoviePrepared(fileKey: String?) {
+        val norm = CinemaPreferencesState.normalizeKey(fileKey) ?: return
+        preparedLocalMovies = (preparedLocalMovies + norm).toSortedSet()
+    }
+
+    fun isLocalMoviePrepared(fileKey: String?): Boolean {
+        val norm = CinemaPreferencesState.normalizeKey(fileKey) ?: return false
+        return preparedLocalMovies.contains(norm)
+    }
+
+    fun snapshotCinemaPreferences(): CinemaPreferencesState = CinemaPreferencesState(
+        immersiveFullscreen = cinemaImmersiveFullscreen,
+        sgsrEnabled = cinemaSgsrEnabled,
+        interpEnabled = cinemaInterpEnabled,
+        surroundPreset = cinemaSurroundPreset,
+        preparedLocalFiles = preparedLocalMovies,
+    ).normalized()
+
+    fun applyCinemaPreferences(prefs: CinemaPreferencesState) {
+        val norm = prefs.normalized()
+        cinemaImmersiveFullscreen = norm.immersiveFullscreen
+        cinemaSgsrEnabled = norm.sgsrEnabled
+        cinemaInterpEnabled = norm.interpEnabled
+        cinemaSurroundPreset = norm.surroundPreset
+        preparedLocalMovies = norm.preparedLocalFiles
     }
 
     fun setCinemaStereoMode(mode: CinemaStereoMode) {

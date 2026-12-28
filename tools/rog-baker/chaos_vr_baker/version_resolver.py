@@ -172,6 +172,14 @@ def _read_regular_json_nofollow(path: Path, max_bytes: int = 65_536) -> dict[str
         return None
 
 
+def default_release_meta_candidates(pkg_file: Path | None = None) -> list[Path]:
+    anchor = (pkg_file or Path(__file__)).resolve()
+    return [
+        anchor.parent / "RELEASE_META.json",
+        anchor.parents[1] / "RELEASE_META.json",
+    ]
+
+
 def resolve_runtime_version(
     *,
     env: Mapping[str, str] | None = None,
@@ -180,7 +188,7 @@ def resolve_runtime_version(
     fallback_version: str = FALLBACK_VERSION,
     now_utc: datetime | None = None,
 ) -> dict[str, str]:
-    """5-tier runtime version resolver (env -> git -> explicit RELEASE_META -> env meta -> fallback)."""
+    """5-tier runtime version resolver (env -> git -> explicit/bundled RELEASE_META -> env meta -> fallback)."""
     eff_env = dict(env) if env is not None else dict(os.environ)
     env_ver = eff_env.get(ENV_DERIVED_VERSION, "")
     if isinstance(env_ver, str) and is_valid_version(env_ver):
@@ -196,6 +204,7 @@ def resolve_runtime_version(
     meta_candidates: list[Path] = []
     if release_meta_path is not None:
         meta_candidates.append(release_meta_path)
+    meta_candidates.extend(default_release_meta_candidates())
     env_meta = eff_env.get(ENV_RELEASE_META_PATH, "").strip()
     if env_meta:
         meta_candidates.append(Path(env_meta))

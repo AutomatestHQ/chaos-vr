@@ -31,6 +31,20 @@ class ReleaseScriptTest(unittest.TestCase):
             with zipfile.ZipFile(z1, "r") as zf:
                 self.assertEqual(zf.namelist(), ["pkg/a.py", "pkg/b.py"])
 
+            z_meta = rel.build_deterministic_baker_zip(
+                src,
+                root / "with_meta.zip",
+                release_meta={"schema_version": 1, "version": "1.20261228.7", "android_version_code": 100361007},
+            )
+            with zipfile.ZipFile(z_meta, "r") as zf:
+                names = zf.namelist()
+                self.assertIn("RELEASE_META.json", names)
+                self.assertIn("chaos_vr_baker/RELEASE_META.json", names)
+                self.assertEqual(
+                    zf.read("RELEASE_META.json"),
+                    zf.read("chaos_vr_baker/RELEASE_META.json"),
+                )
+
     def test_idsig_strip_and_sha256sums_verification(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             dist = Path(td)

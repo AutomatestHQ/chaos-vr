@@ -26,6 +26,7 @@ import org.automatest.chaosvr.media.CardooInputRouter
 import org.automatest.chaosvr.media.ChaosPillar
 import org.automatest.chaosvr.media.CinemaLibraryManager
 import org.automatest.chaosvr.media.CinemaMoviePlayer
+import org.automatest.chaosvr.media.CinemaPreferencesState
 import org.automatest.chaosvr.media.CinemaRuntimeBridge
 import org.automatest.chaosvr.media.CompanionCatalog
 import org.automatest.chaosvr.media.CompanionLanClient
@@ -228,7 +229,8 @@ class MainActivity : Activity() {
                 enterVrModeForActivePillar()
             },
             onPrepareLocalMovie = { local ->
-                session.prepareLocalMovieProfile(local.detectedStereoMode)
+                session.prepareLocalMovieProfile(local.detectedStereoMode, local.videoFile.name)
+                saveCinemaPreferences()
                 playLocalMovie(local)
                 hubOverlay.showHint("Prepared 3D+ real-time profile for ${local.title}")
                 enterVrModeForActivePillar()
@@ -258,6 +260,7 @@ class MainActivity : Activity() {
             onCycleSurround = {
                 val preset = session.cycleCinemaSurroundPreset()
                 moviePlayer.setRoomPreset(preset)
+                saveCinemaPreferences()
                 syncHubData()
             },
             onPlayVr = { enterVrModeForActivePillar() },
@@ -316,6 +319,7 @@ class MainActivity : Activity() {
         root.addView(shieldRing, FrameLayout.LayoutParams(ringPx, ringPx, Gravity.CENTER))
 
         setContentView(root)
+        loadCinemaPreferences()
         loadSavedCompanionConfig()
         refreshLocalLibraries()
         syncCinemaParamsToRenderer()
@@ -412,6 +416,7 @@ class MainActivity : Activity() {
             CardooInputRouter.CardooCommand.PrevItemOrSurround -> {
                 val preset = session.cycleCinemaSurroundPreset()
                 moviePlayer.setRoomPreset(preset)
+                saveCinemaPreferences()
                 renderer.triggerFeedbackCue(CardooInputRouter.FeedbackCueKind.STEREO_CYCLE)
                 audioEngine.playWorldSwitch()
                 true
@@ -747,6 +752,20 @@ class MainActivity : Activity() {
         prefs.edit().putString("pairing_uri", cfg.toPairingUri()).apply()
     }
 
+    private fun loadCinemaPreferences() {
+        val prefs = getSharedPreferences(CinemaPreferencesState.PREFS_NAME, Context.MODE_PRIVATE)
+        val raw = prefs.getString(CinemaPreferencesState.PREF_KEY_CINEMA_STATE, null) ?: return
+        session.applyCinemaPreferences(CinemaPreferencesState.deserialize(raw))
+        moviePlayer.setRoomPreset(session.cinemaSurroundPreset)
+    }
+
+    private fun saveCinemaPreferences() {
+        val prefs = getSharedPreferences(CinemaPreferencesState.PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit()
+            .putString(CinemaPreferencesState.PREF_KEY_CINEMA_STATE, session.snapshotCinemaPreferences().serialize())
+            .apply()
+    }
+
     private fun moviesDir(): File = getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: File(filesDir, "Movies")
 
     private fun experiencesDir(): File = File(getExternalFilesDir(null) ?: filesDir, "Experiences")
@@ -850,6 +869,7 @@ class MainActivity : Activity() {
             interpOn = session.cinemaInterpEnabled,
             surroundLabel = session.cinemaSurroundLabel(),
             downloadProgress = downloadProgress,
+            preparedLocalMovies = session.preparedLocalMovies,
         )
     }
 
@@ -888,6 +908,7 @@ class MainActivity : Activity() {
         renderer.cinemaInterpEnabled = session.cinemaInterpEnabled
         renderer.cinemaParallaxDeg = session.parallaxDeg
         renderer.cinemaImmersiveFullscreen = session.cinemaImmersiveFullscreen
+        saveCinemaPreferences()
     }
 
     private fun syncParentDrawer() {

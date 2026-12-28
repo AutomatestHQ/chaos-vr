@@ -126,6 +126,7 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
             hostname == "127.0.0.1"
     }
     @Volatile private var preferTunnel: Boolean = false
+    internal var sleepFn: (Long) -> Unit = { ms -> Thread.sleep(ms) }
 
     fun activeTransportLabel(): String = if (preferTunnel && tunnelSslContext != null) "Internet" else "LAN"
 
@@ -233,18 +234,23 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
         return tConn to true
     }
 
-    fun fetchCatalog(): CompanionCatalog {
+    fun fetchCatalog(maxRetries: Int = 2): CompanionCatalog {
         preferTunnel = false
-        val (conn, _) = openAuthenticatedConnection("/api/v1/catalog")
-        try {
-            val code = conn.responseCode
-            if (code != 200) {
-                throw IllegalStateException("Companion catalog HTTP $code")
+        return withTransientRetry(maxRetries = maxRetries, sleepFn = sleepFn) { _ ->
+            val (conn, _) = openAuthenticatedConnection("/api/v1/catalog")
+            try {
+                val code = conn.responseCode
+                if (code in 500..599) {
+                    throw java.io.IOException("Transient companion catalog HTTP $code")
+                }
+                if (code != 200) {
+                    throw IllegalStateException("Companion catalog HTTP $code")
+                }
+                val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                parseCatalogJson(body)
+            } finally {
+                conn.disconnect()
             }
-            val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            return parseCatalogJson(body)
-        } finally {
-            conn.disconnect()
         }
     }
 
@@ -315,6 +321,33 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
     }
 
     companion object {
+        internal val DEFAULT_RETRY_BACKOFF_MS = longArrayOf(150L, 350L)
+
+        /**
+         * Retries transient I/O / 5xx failures up to maxRetries with bounded backoff while
+         * failing closed immediately on SecurityException (SPKI / HMAC proof mismatch).
+         */
+        internal fun <T> withTransientRetry(
+            maxRetries: Int = 2,
+            sleepFn: (Long) -> Unit = { ms -> Thread.sleep(ms) },
+            block: (attempt: Int) -> T,
+        ): T {
+            val safeRetries = maxRetries.coerceIn(0, 4)
+            var attempt = 0
+            while (true) {
+                try {
+                    return block(attempt)
+                } catch (sec: SecurityException) {
+                    throw sec
+                } catch (err: Throwable) {
+                    if (attempt >= safeRetries) throw err
+                    val delayMs = DEFAULT_RETRY_BACKOFF_MS.getOrElse(attempt) { DEFAULT_RETRY_BACKOFF_MS.last() }
+                    sleepFn(delayMs)
+                    attempt++
+                }
+            }
+        }
+
         fun computeServerProof(token: String, spkiPinHex: String, nonce: String, requestPath: String): String {
             val mac = Mac.getInstance("HmacSHA256")
             mac.init(SecretKeySpec(token.toByteArray(Charsets.UTF_8), "HmacSHA256"))
