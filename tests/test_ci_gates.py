@@ -37,14 +37,19 @@ class CiGatesTest(unittest.TestCase):
             '<path android:fillColor="#FFFFFF" android:pathData="M0,0H108V108H0Z"/></vector>\n',
             encoding="utf-8",
         )
-        for name in ("ic_launcher_foreground.xml", "ic_launcher_monochrome.xml"):
-            (root / "app/src/main/res/drawable" / name).write_text(
-                '<vector xmlns:android="http://schemas.android.com/apk/res/android" '
-                'android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">'
-                '<path android:fillColor="#3C8527" android:pathData="M44 44 H64 V64 H44 Z"/>'
-                '<path android:fillColor="#4ADE32" android:pathData="M54 48 L60 54 L54 60 L48 54 Z"/></vector>\n',
-                encoding="utf-8",
-            )
+        (root / "app/src/main/res/drawable/ic_launcher_foreground.xml").write_text(
+            '<vector xmlns:android="http://schemas.android.com/apk/res/android" '
+            'android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">'
+            '<path android:fillColor="#3C8527" android:pathData="M44 44 H64 V64 H44 Z"/>'
+            '<path android:fillColor="#4ADE32" android:pathData="M54 48 L60 54 L54 60 L48 54 Z"/></vector>\n',
+            encoding="utf-8",
+        )
+        (root / "app/src/main/res/drawable/ic_launcher_monochrome.xml").write_text(
+            '<vector xmlns:android="http://schemas.android.com/apk/res/android" '
+            'android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">'
+            '<path android:fillColor="#0F172A" android:pathData="M44 44 H64 V64 H44 Z M48 58 H58 V48 H48 Z"/></vector>\n',
+            encoding="utf-8",
+        )
         (root / "docs/brand/mark.svg").write_text(
             '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108" data-geometry="caliber-v1">'
             '<path fill="#3C8527" d="M 44 44 H 64 V 64 H 44 Z"/></svg>\n',
@@ -143,6 +148,21 @@ class CiGatesTest(unittest.TestCase):
             }), encoding="utf-8")
             findings = verify_cas_manifest.verify_manifest(manifest)
             self.assertTrue(any("path traversal" in f for f in findings))
+
+
+    def test_brand_rejects_multicolor_opaque_overpaint_in_monochrome(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._seed_valid_brand_tree(root)
+            (root / "app/src/main/res/drawable/ic_launcher_monochrome.xml").write_text(
+                '<vector xmlns:android="http://schemas.android.com/apk/res/android" '
+                'android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">'
+                '<path android:fillColor="#0F172A" android:pathData="M44 44 H64 V64 H44 Z"/>'
+                '<path android:fillColor="#FFFFFF" android:pathData="M48 48 H58 V58 H48 Z"/></vector>\n',
+                encoding="utf-8",
+            )
+            findings = check_brand_palette.audit_repo(root)
+            self.assertTrue(any("monochrome layer must use a single alpha-mask fill color" in f for f in findings))
 
 
 if __name__ == "__main__":

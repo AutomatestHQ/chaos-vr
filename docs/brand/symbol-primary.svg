@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: MIT -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" data-geometry="caliber-v1" data-product="chaos-vr" role="img" aria-label="Chaos VR">
+  <rect width="1024" height="1024" rx="220" fill="#FFFFFF"/>
+  <path fill="#526378" d="M 340 246 H 484 V 322 H 264 Z"/>
+  <path fill="#526378" d="M 540 246 H 684 L 760 322 H 540 Z"/>
+  <path fill="#00335C" d="M 264 368 H 760 L 840 448 V 644 L 736 748 H 592 L 532 688 H 492 L 432 748 H 288 L 184 644 V 448 Z M 280 436 L 252 464 V 616 L 316 680 H 442 L 490 632 H 534 L 582 680 H 708 L 772 616 V 464 L 744 436 Z"/>
+  <path fill="#3C8527" d="M 314 482 H 454 V 622 H 314 Z"/>
+  <path fill="#3C8527" d="M 570 482 H 710 V 622 H 570 Z"/>
+  <path fill="#4ADE32" d="M 334 502 H 390 V 558 H 334 Z"/>
+  <path fill="#4ADE32" d="M 590 502 H 646 V 558 H 590 Z"/>
+</svg>

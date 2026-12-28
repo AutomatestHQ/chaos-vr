@@ -5,26 +5,26 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Chaos VR Caliber Design System v2.0 (caliber-v1) monochrome: max radius 20.62dp <= 25.0dp -->
-    <path
-        android:fillColor="#0F172A"
-        android:pathData="M 41 38 H 67 L 70 41 H 38 Z" />
-    <path
-        android:fillColor="#0F172A"
-        android:pathData="M 40 42 H 68 L 72 46 V 62 L 68 66 H 59 L 56 61 H 52 L 49 66 H 40 L 36 62 V 46 Z" />
-    <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M 42 47 H 50 V 57 H 42 Z" />
-    <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M 58 47 H 66 V 57 H 58 Z" />
-    <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M 54 47 L 58 52 L 54 57 L 50 52 Z" />
-    <path
-        android:fillColor="#0F172A"
-        android:pathData="M 41 68 H 49 L 47 70 H 43 Z" />
-    <path
-        android:fillColor="#0F172A"
-        android:pathData="M 59 68 H 67 L 65 70 H 61 Z" />
+    <!-- Android 13-16 Material You true alpha-mask monochrome (CCW negative-space visor bay & voxel glints) -->
+    <group
+        android:translateX="18"
+        android:translateY="18"
+        android:scaleX="0.0703125"
+        android:scaleY="0.0703125">
+        <path
+            android:fillColor="#0F172A"
+            android:pathData="M 340 246 H 484 V 322 H 264 Z" />
+        <path
+            android:fillColor="#0F172A"
+            android:pathData="M 540 246 H 684 L 760 322 H 540 Z" />
+        <path
+            android:fillColor="#0F172A"
+            android:pathData="M 264 368 H 760 L 840 448 V 644 L 736 748 H 592 L 532 688 H 492 L 432 748 H 288 L 184 644 V 448 Z M 280 436 L 252 464 V 616 L 316 680 H 442 L 490 632 H 534 L 582 680 H 708 L 772 616 V 464 L 744 436 Z" />
+        <path
+            android:fillColor="#0F172A"
+            android:pathData="M 314 482 H 454 V 622 H 314 Z M 334 558 H 390 V 502 H 334 Z" />
+        <path
+            android:fillColor="#0F172A"
+            android:pathData="M 570 482 H 710 V 622 H 570 Z M 590 558 H 646 V 502 H 590 Z" />
+    </group>
 </vector>
