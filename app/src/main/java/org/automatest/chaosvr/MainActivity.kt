@@ -5,6 +5,10 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.hardware.display.DisplayManager
 import android.net.Uri
 import android.opengl.GLSurfaceView
@@ -20,6 +24,7 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.View
+import android.view.WindowManager
 import android.widget.FrameLayout
 import org.automatest.chaosvr.gl.ChaosVrGlRenderer
 import org.automatest.chaosvr.gl.ImuSensorDriver
@@ -33,6 +38,7 @@ import org.automatest.chaosvr.media.CompanionCatalog
 import org.automatest.chaosvr.media.CompanionLanClient
 import org.automatest.chaosvr.media.CompanionMediaItem
 import org.automatest.chaosvr.media.CompanionPairingConfig
+import org.automatest.chaosvr.media.DownloadProgressSnapshot
 import org.automatest.chaosvr.media.ExperienceCatalog
 import org.automatest.chaosvr.media.LocalMovieItem
 import org.automatest.chaosvr.media.PinnedHttpsMediaDataSource
@@ -40,6 +46,7 @@ import org.automatest.chaosvr.media.VrExperienceItem
 import org.automatest.chaosvr.safety.RestMode
 import org.automatest.chaosvr.safety.ShieldState
 import org.automatest.chaosvr.ui.CompanionPairDialog
+import org.automatest.chaosvr.ui.KeepScreenOnPolicy
 import org.automatest.chaosvr.ui.KidHubOverlay
 import org.automatest.chaosvr.ui.MediaThumbnailLoader
 import org.automatest.chaosvr.ui.ParentDrawerView
@@ -90,8 +97,26 @@ class MainActivity : Activity() {
     private var companionStatusText: String = "Companion: Not paired — tap PAIR"
     @Volatile private var catalogFetchInFlight = false
     private val catalogFetchEpoch = AtomicLong(0L)
-    private val downloadProgress = ConcurrentHashMap<String, Int>()
+    private val downloadProgress = ConcurrentHashMap<String, DownloadProgressSnapshot>()
+    private val downloadErrors = ConcurrentHashMap<String, String>()
     private val activeDownloads = ConcurrentHashMap.newKeySet<String>()
+    private var isActivityResumed = false
+    private var headsetProximityNear = false
+    private var lastKeepScreenOn: Boolean? = null
+    private val sensorManager by lazy { getSystemService(Context.SENSOR_SERVICE) as? SensorManager }
+    private val proximitySensor by lazy { sensorManager?.getDefaultSensor(Sensor.TYPE_PROXIMITY) }
+    private val proximityListener = object : SensorEventListener {
+        override fun onSensorChanged(event: SensorEvent) {
+            val dist = event.values.firstOrNull() ?: return
+            val near = KeepScreenOnPolicy.isProximityNear(dist, event.sensor.maximumRange)
+            if (near != headsetProximityNear) {
+                headsetProximityNear = near
+                syncKeepScreenOn()
+            }
+        }
+
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+    }
     private val playbackEpoch = AtomicLong(0L)
     private var lastPlaybackTitle: String? = null
     private var lastPlaybackRetry: (() -> Unit)? = null
@@ -204,6 +229,7 @@ class MainActivity : Activity() {
                 if (isFinishing || isDestroyed || playbackEpoch.get() != stateEpoch) return@runOnUiThread
                 session.updateCinemaPlayback(playing, title, channels)
                 renderer.cinemaPlayingVideo = playing
+                syncKeepScreenOn()
                 if (playing && ::hubOverlay.isInitialized) {
                     hubOverlay.hideHint()
                 }
@@ -429,6 +455,7 @@ class MainActivity : Activity() {
                 renderer.diegeticMenuOpen = false
                 session.exitVrMode()
                 renderer.vrStereoMode = false
+                syncKeepScreenOn()
                 syncOverlays()
             },
             onIpdDelta = { delta ->
@@ -481,9 +508,13 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        isActivityResumed = true
         enableImmersiveSticky()
         updateDisplayRotation()
         displayManager?.registerDisplayListener(displayListener, handler)
+        proximitySensor?.let { sensor ->
+            sensorManager?.registerListener(proximityListener, sensor, SensorManager.SENSOR_DELAY_NORMAL)
+        }
         refreshLocalLibraries()
         if (companionClient != null &&
             session.companionCatalog.movies.isEmpty() &&
@@ -493,10 +524,15 @@ class MainActivity : Activity() {
         }
         imuDriver.start()
         glView.onResume()
+        syncKeepScreenOn()
         handler.postDelayed(sessionTickRunnable, 1000L)
     }
 
     override fun onPause() {
+        isActivityResumed = false
+        headsetProximityNear = false
+        sensorManager?.unregisterListener(proximityListener)
+        syncKeepScreenOn(forceClear = true)
         displayManager?.unregisterDisplayListener(displayListener)
         handler.removeCallbacks(sessionTickRunnable)
         handler.removeCallbacks(holdTickRunnable)
@@ -835,6 +871,7 @@ class MainActivity : Activity() {
                 persistCurrentMovieResume()
                 if (moviePlayer.isPlaying()) moviePlayer.togglePlayPause()
                 renderer.vrStereoMode = false
+                syncKeepScreenOn()
                 syncOverlays()
             }
             action.startsWith("SWITCH_PILLAR:") -> {
@@ -916,6 +953,7 @@ class MainActivity : Activity() {
         syncCinemaParamsToRenderer()
         imuDriver.setReclineMode(session.cinemaReclineMode && session.activePillar == ChaosPillar.CINEMA)
         imuDriver.recenter()
+        syncKeepScreenOn()
         syncOverlays()
 
         if (streamOverride != null) {
@@ -1040,6 +1078,7 @@ class MainActivity : Activity() {
         renderer.cinemaPlayingVideo = false
         renderer.diegeticMenuOpen = false
         renderer.vrStereoMode = false
+        syncKeepScreenOn()
         syncOverlays()
         val hint = ChaosVrSessionController.formatPlaybackErrorHint(displayTitle, reasonTag)
         hubOverlay.showHint(hint, lastPlaybackRetry)
@@ -1049,27 +1088,55 @@ class MainActivity : Activity() {
         val client = companionClient ?: return
         val safeKey = File(item.filename).name
         if (safeKey.isEmpty() || !activeDownloads.add(safeKey)) return
-        downloadProgress[item.filename] = 0
-        syncHubData()
+        downloadErrors.remove(item.filename)
+        downloadProgress[item.filename] = DownloadProgressSnapshot(
+            bytesDownloaded = 0L,
+            totalBytes = item.sizeBytes,
+            percent = 0,
+            title = item.title,
+            kind = item.kind,
+        )
+        syncKeepScreenOn()
+        hubOverlay.showHint("Downloading ${item.title}...")
+        hubOverlay.updateDownloadProgressOnly(downloadProgress.toMap(), downloadErrors.toMap())
         ioPool.execute {
             try {
-                client.downloadFile(item, destDir) { pct ->
-                    downloadProgress[item.filename] = pct
-                    runOnUiThread { syncHubData() }
+                client.downloadFileWithProgress(item, destDir) { snap ->
+                    downloadProgress[item.filename] = snap
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed && ::hubOverlay.isInitialized) {
+                            hubOverlay.updateDownloadProgressOnly(downloadProgress.toMap(), downloadErrors.toMap())
+                        }
+                    }
                 }
                 runOnUiThread {
-                    refreshLocalLibraries()
-                    audioEngine.playBeaconChime()
+                    if (!isFinishing && !isDestroyed) {
+                        refreshLocalLibraries()
+                        if (::hubOverlay.isInitialized) {
+                            hubOverlay.showHint("Saved ${item.title}")
+                        }
+                        audioEngine.playBeaconChime()
+                    }
                 }
             } catch (err: Throwable) {
                 downloadProgress.remove(item.filename)
                 val tag = CompanionLanClient.redactedErrorTag(err)
+                downloadErrors[item.filename] = tag
                 runOnUiThread {
-                    hubOverlay.showHint("Download failed $tag — check LAN / Internet connection")
-                    syncHubData()
+                    if (!isFinishing && !isDestroyed && ::hubOverlay.isInitialized) {
+                        hubOverlay.showHint("Download failed $tag — ${item.title}") {
+                            startCompanionDownload(item, destDir)
+                        }
+                        hubOverlay.updateDownloadProgressOnly(downloadProgress.toMap(), downloadErrors.toMap())
+                    }
                 }
             } finally {
                 activeDownloads.remove(safeKey)
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        syncKeepScreenOn()
+                    }
+                }
             }
         }
     }
@@ -1302,6 +1369,7 @@ class MainActivity : Activity() {
     }
 
     private fun syncOverlays() {
+        syncKeepScreenOn()
         val restMode = session.restTimer.mode
         if (::renderer.isInitialized) {
             val suppressGaze = session.parentDrawerOpen || restMode != RestMode.ACTIVE
@@ -1340,13 +1408,43 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun syncKeepScreenOn(forceClear: Boolean = false) {
+        val keep = if (forceClear) {
+            false
+        } else {
+            val playing = ::moviePlayer.isInitialized && moviePlayer.isPlaying()
+            KeepScreenOnPolicy.shouldKeepScreenOn(
+                isResumed = isActivityResumed,
+                isVrMode = session.isVrMode,
+                isPlayingVideo = playing || session.cinemaPlaying,
+                activeDownloadCount = activeDownloads.size,
+                headsetProximityNear = headsetProximityNear,
+            )
+        }
+        if (forceClear || lastKeepScreenOn != keep) {
+            lastKeepScreenOn = keep
+            if (keep) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+            if (::glView.isInitialized) {
+                glView.keepScreenOn = keep
+            }
+        }
+    }
+
     private fun syncHubData() {
+        val progressSnapshot = downloadProgress.toMap()
+        val errorsSnapshot = downloadErrors.toMap()
         hubOverlay.updateExperiences(
             selectedId = session.activeExperienceId,
             localFiles = cachedLocalExperiences,
             remoteItems = session.companionCatalog.experiences,
             connectedLabel = companionStatusText,
             companionClient = companionClient,
+            downloadProgress = progressSnapshot,
+            failedDownloads = errorsSnapshot,
         )
         hubOverlay.updateCinemaPanel(
             statusText = companionStatusText,
@@ -1358,10 +1456,11 @@ class MainActivity : Activity() {
             sgsrOn = session.cinemaSgsrEnabled,
             interpOn = session.cinemaInterpEnabled,
             surroundLabel = session.cinemaSurroundLabel(),
-            downloadProgress = downloadProgress,
+            downloadProgress = progressSnapshot,
             preparedLocalMovies = session.preparedLocalMovies,
             resumePositionsMs = session.cinemaResumePositionsMs,
             companionClient = companionClient,
+            failedDownloads = errorsSnapshot,
         )
         if (::moviePlayer.isInitialized) {
             val nowNs = System.nanoTime()
