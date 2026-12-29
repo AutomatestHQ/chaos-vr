@@ -264,7 +264,7 @@ class RendezvousBeaconTest(unittest.TestCase):
         try:
             pub.notify_tunnel_url("https://one-vr.trycloudflare.com")
             self.assertTrue(ev1.wait(timeout=3.0))
-            # Duplicate notification while thread is alive is ignored.
+            # Duplicate notification while thread is alive is ignored unless force=True.
             pub.notify_tunnel_url("https://one-vr.trycloudflare.com")
             # Failure retry triggers second publish quickly.
             self.assertTrue(ev2.wait(timeout=3.0))
@@ -279,10 +279,21 @@ class RendezvousBeaconTest(unittest.TestCase):
             pub.notify_tunnel_url("https://two-vr.trycloudflare.com")
             self.assertTrue(ev3.wait(timeout=3.0))
             self.assertEqual(calls[-1], "https://two-vr.trycloudflare.com")
-            # Equivalent uppercase/:443 URL is deduplicated.
+            # Equivalent uppercase/:443 URL is deduplicated when force=False.
             prev_len = len(calls)
             pub.notify_tunnel_url("https://TWO-VR.trycloudflare.com:443/")
             self.assertEqual(len(calls), prev_len)
+            # Reconnect/restart with force=True publishes immediately even for same URL.
+            ev4 = threading.Event()
+            def fake_pub_force(tok: str, pin: str, url: str, **kwargs: object) -> tuple[bool, str]:
+                calls.append(url)
+                ev4.set()
+                return True, "beacon published (HTTP 200)"
+            pub._publish_fn = fake_pub_force
+            pub.notify_tunnel_url("https://TWO-VR.trycloudflare.com:443/", force=True)
+            self.assertTrue(ev4.wait(timeout=3.0))
+            self.assertEqual(len(calls), prev_len + 1)
+            self.assertEqual(calls[-1], "https://two-vr.trycloudflare.com")
         finally:
             pub.stop()
 
@@ -326,7 +337,8 @@ class RendezvousBeaconTest(unittest.TestCase):
             self.assertFalse(mock_mgr.call_args.kwargs["beacon_enabled"])
 
     def test_beacon_refresh_interval_validation_and_cli_flag(self) -> None:
-        self.assertEqual(validate_beacon_interval_s(BEACON_PUBLISH_INTERVAL_S), 43200.0)
+        self.assertEqual(BEACON_PUBLISH_INTERVAL_S, 5400)
+        self.assertEqual(validate_beacon_interval_s(BEACON_PUBLISH_INTERVAL_S), 5400.0)
         self.assertEqual(validate_beacon_interval_s(MIN_BEACON_REFRESH_INTERVAL_S), 60.0)
         self.assertEqual(validate_beacon_interval_s(MAX_BEACON_REFRESH_INTERVAL_S), 259200.0)
         for bad in (True, False, 0, -5, 59, MAX_BEACON_REFRESH_INTERVAL_S + 1, float("nan"), float("inf")):
@@ -341,6 +353,8 @@ class RendezvousBeaconTest(unittest.TestCase):
             RendezvousBeaconPublisher(VEC_TOKEN, VEC_PIN, failure_retry_s=0)
         with self.assertRaises(ValueError):
             RendezvousBeaconPublisher(VEC_TOKEN, VEC_PIN, failure_retry_s=True)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            RendezvousBeaconPublisher(VEC_TOKEN, VEC_PIN, max_failure_backoff_s=0)
 
         with self.assertRaises(ValueError):
             cli.main(["--serve", "--beacon-refresh-interval-s", "10"])
@@ -358,6 +372,166 @@ class RendezvousBeaconTest(unittest.TestCase):
             rc = cli.main(["--serve", "--beacon-refresh-interval-s", "1800"])
             self.assertEqual(rc, 0)
             self.assertEqual(mock_mgr.call_args.kwargs["beacon_interval_s"], 1800.0)
+
+    def test_exponential_backoff_bounds_and_reset_on_success(self) -> None:
+        pub = RendezvousBeaconPublisher(
+            VEC_TOKEN,
+            VEC_PIN,
+            interval_s=5400.0,
+            failure_retry_s=300.0,
+            max_failure_backoff_s=1800.0,
+            publish_fn=lambda *_a, **_k: (True, "ok"),
+        )
+        self.assertEqual(pub.next_retry_delay_s(), 5400.0)
+        pub._consecutive_failures = 1
+        self.assertEqual(pub.next_retry_delay_s(), 300.0)
+        pub._consecutive_failures = 2
+        self.assertEqual(pub.next_retry_delay_s(), 600.0)
+        pub._consecutive_failures = 3
+        self.assertEqual(pub.next_retry_delay_s(), 1200.0)
+        pub._consecutive_failures = 4
+        self.assertEqual(pub.next_retry_delay_s(), 1800.0)
+        pub._consecutive_failures = 10
+        self.assertEqual(pub.next_retry_delay_s(), 1800.0)
+
+        # Cap by interval_s when interval_s < max_failure_backoff_s.
+        short_pub = RendezvousBeaconPublisher(
+            VEC_TOKEN,
+            VEC_PIN,
+            interval_s=500.0,
+            failure_retry_s=300.0,
+            max_failure_backoff_s=1800.0,
+            publish_fn=lambda *_a, **_k: (True, "ok"),
+        )
+        short_pub._consecutive_failures = 3
+        self.assertEqual(short_pub.next_retry_delay_s(), 500.0)
+
+        # Failure sequence resets counter to 0 upon success.
+        outcomes = iter([
+            (False, "beacon publish failed (URLError)"),
+            (False, "beacon publish failed (URLError)"),
+            (True, "beacon published (HTTP 200)"),
+        ])
+        done = threading.Event()
+        seen_counts: list[int] = []
+
+        def _seq_pub(*_a: object, **_k: object) -> tuple[bool, str]:
+            res = next(outcomes)
+            if res[0]:
+                done.set()
+            return res
+
+        def _on_ev(msg: str) -> None:
+            seen_counts.append(live_pub._consecutive_failures)
+            self.assertNotIn(VEC_TOKEN, msg)
+            self.assertNotIn("secret-static.example", msg)
+
+        live_pub = RendezvousBeaconPublisher(
+            VEC_TOKEN,
+            VEC_PIN,
+            interval_s=5400.0,
+            failure_retry_s=0.03,
+            max_failure_backoff_s=0.12,
+            publish_fn=_seq_pub,
+            on_event=_on_ev,
+        )
+        try:
+            live_pub.notify_tunnel_url("https://secret-static.example", force=True)
+            self.assertTrue(done.wait(timeout=3.0))
+            # Wait briefly for final on_event callback.
+            for _ in range(50):
+                if len(seen_counts) >= 3:
+                    break
+                threading.Event().wait(0.01)
+            self.assertEqual(seen_counts[:3], [1, 2, 0])
+        finally:
+            live_pub.stop()
+
+    def test_cli_public_url_validation_static_mode_and_alias(self) -> None:
+        for bad_url in (
+            "http://insecure.example",
+            "https://user:supersecret@host.example",
+            "https://host.example/subpath",
+            "https://host.example?q=secret",
+            "https://host.example\nX-Inject: 1",
+        ):
+            stderr_buf = io.StringIO()
+            with mock.patch.object(sys, "stderr", stderr_buf), \
+                 mock.patch.object(cli, "CompanionServer") as mock_srv:
+                rc = cli.main(["--serve", "--public-url", bad_url])
+            self.assertNotEqual(rc, 0)
+            mock_srv.assert_not_called()
+            self.assertNotIn("supersecret", stderr_buf.getvalue())
+            self.assertNotIn("secret", stderr_buf.getvalue())
+
+        # Valid --public-url disables Quick Tunnel churn and enters static mode with immediate beacon publish.
+        with tempfile.TemporaryDirectory() as td:
+            cdir = Path(td)
+            pub_ev = threading.Event()
+            published_urls: list[str] = []
+            with mock.patch.object(cli, "CompanionServer") as mock_srv, \
+                 mock.patch("chaos_vr_baker.rendezvous_beacon.publish_beacon") as mock_pub:
+                mock_pub.side_effect = lambda _t, _p, u, **_k: (published_urls.append(u) or pub_ev.set() or True, "beacon published (HTTP 200)")
+                inst_srv = mock_srv.return_value
+                inst_srv.port = 8765
+                inst_srv.spki_sha256 = VEC_PIN
+                inst_srv.primary_host = "127.0.0.1"
+                inst_srv.serve_forever.side_effect = KeyboardInterrupt
+                mgr_holder: list[CloudflaredTunnelManager] = []
+                real_attach = lambda mgr: mgr_holder.append(mgr)
+                inst_srv.attach_tunnel_manager.side_effect = real_attach
+
+                rc = cli.main([
+                    "--serve",
+                    "--cert-dir", str(cdir),
+                    "--internet-tunnel",
+                    "--public-url", "https://VR.EXAMPLE.COM:443/",
+                ])
+                self.assertEqual(rc, 0)
+                self.assertEqual(len(mgr_holder), 1)
+                mgr = mgr_holder[0]
+                self.assertFalse(mgr.quick_tunnel)
+                self.assertEqual(mgr.named_tunnel_url, "https://vr.example.com")
+                self.assertEqual(mgr.mode, "stopped")  # stopped cleanly in finally block
+
+            # Directly verify CloudflaredTunnelManager static mode publishes immediately.
+            mgr_pub = RendezvousBeaconPublisher(
+                VEC_TOKEN,
+                VEC_PIN,
+                host=VEC_HOST,
+                port=8765,
+                publish_fn=lambda _t, _p, u, **_k: (published_urls.append(u) or pub_ev.set() or True, "beacon published (HTTP 200)"),
+            )
+            static_mgr = CloudflaredTunnelManager(
+                8765,
+                cert_dir=cdir,
+                named_tunnel_url="https://static-vr.example.org",
+                beacon_publisher=mgr_pub,
+            )
+            self.assertEqual(static_mgr.start(timeout_s=1.0), "https://static-vr.example.org")
+            self.assertEqual(static_mgr.mode, "static")
+            self.assertTrue(pub_ev.wait(timeout=3.0))
+            self.assertEqual(published_urls[-1], "https://static-vr.example.org")
+            static_mgr.stop()
+
+        # Legacy --tunnel-url alias still works when --public-url is omitted.
+        with mock.patch.object(cli, "CompanionServer") as mock_srv, \
+             mock.patch.object(cli, "CloudflaredTunnelManager") as mock_mgr:
+            inst_srv = mock_srv.return_value
+            inst_srv.port = 8765
+            inst_srv.spki_sha256 = VEC_PIN
+            inst_srv.primary_host = "127.0.0.1"
+            inst_srv.serve_forever.side_effect = KeyboardInterrupt
+            inst_mgr = mock_mgr.return_value
+            inst_mgr.mode = "static"
+            inst_mgr.start.return_value = "https://legacy-alias.example.org"
+            rc = cli.main(["--serve", "--tunnel-url", "https://legacy-alias.example.org/"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(mock_mgr.call_args.kwargs["named_tunnel_url"], "https://legacy-alias.example.org")
+
+        # Whitespace-only --public-url fails closed with exit 2 instead of silently falling back.
+        rc_ws = cli.main(["--serve", "--public-url", "   ", "--tunnel-url", "https://legacy-alias.example.org/"])
+        self.assertEqual(rc_ws, 2)
 
 
 if __name__ == "__main__":

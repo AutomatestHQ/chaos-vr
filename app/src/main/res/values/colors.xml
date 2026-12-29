@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- SPDX-License-Identifier: MIT -->
 <resources xmlns:tools="http://schemas.android.com/tools">
-    <!-- Caliber Design System v2.0 + Voxel Emerald (0% Krypton Sapphire) -->
+    <!-- Caliber Design System v2.1 + Voxel Emerald (0% Krypton Sapphire) -->
     <color name="caliber_obsidian">#0F172A</color>
     <color name="caliber_surface">#162033</color>
     <color name="caliber_surface_raised">#1E293B</color>

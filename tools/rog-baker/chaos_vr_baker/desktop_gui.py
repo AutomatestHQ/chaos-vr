@@ -40,6 +40,11 @@ from .companion_server import (
     validate_tunnel_url,
 )
 from .library_manager import ChaosVrLibraryManager
+from .remote_play_relay import (
+    SPDX_FIREWALL_POLICY,
+    RemotePlayBridgeSession,
+    detect_capture_sources,
+)
 from .version_resolver import resolve_baker_version
 
 # Caliber v2.1 + Voxel Emerald 60/30/10 palette (zero legacy sapphire hexes).
@@ -575,6 +580,51 @@ def verify_tunnel_health(
     }
 
 
+def console_capture_options() -> tuple[tuple[str, str], ...]:
+    """Return labeled clean-room capture mode options for the Console / PlayStation tab."""
+    return (
+        ("auto", "Auto Detect (HDMI UVC / Window)"),
+        ("hdmi_uvc", "HDMI UVC Capture Card (/dev/video*)"),
+        ("window", "External Window Capture (OS Layer)"),
+        ("synthetic_test", "Test Stream (Synthetic Annex-B + PCM)"),
+    )
+
+
+def build_console_start_payload(
+    capture_mode: str,
+    codec: str,
+    source_label: str = "",
+    *,
+    depth_enabled: bool = False,
+) -> dict[str, object]:
+    """Build a validated RemotePlayBridgeSession start configuration dict."""
+    eff_mode = (capture_mode or "auto").strip().lower()
+    if eff_mode not in {m for m, _ in console_capture_options()}:
+        raise ValueError(f"Unsupported console capture mode: {capture_mode!r}")
+    eff_codec = (codec or "hevc_nvenc").strip().lower()
+    if eff_codec not in ("hevc_nvenc", "h264_nvenc"):
+        raise ValueError(f"Unsupported console video codec: {codec!r}")
+    return {
+        "capture_mode": eff_mode,
+        "codec": eff_codec,
+        "source_label": str(source_label or "").strip()[:128],
+        "depth_enabled": bool(depth_enabled),
+        "depth_model_id": "depth-anything-v2-small-fp16",
+        "depth_spdx_license": "Apache-2.0",
+    }
+
+
+def console_bridge_status_summary(status: dict[str, object]) -> str:
+    """Format a compact single-line status readout for the Console / PlayStation tab."""
+    state = "ACTIVE" if status.get("active") else "STOPPED"
+    mode = str(status.get("capture_mode", "auto"))
+    codec = str(status.get("codec", "hevc_nvenc"))
+    frames = _safe_int(status.get("frames_sent"))
+    clients = _safe_int(status.get("clients_connected"))
+    depth_tag = "2D->3D ON (Apache-2.0)" if status.get("depth_enabled") else "2D->3D OFF"
+    return f"Bridge: {state}  |  {mode}  |  {codec}  |  {depth_tag}  |  Frames: {frames}  |  Clients: {clients}"
+
+
 class ChaosVrCompanionApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
@@ -584,6 +634,7 @@ class ChaosVrCompanionApp:
         self.root.minsize(820, 540)
         self.root.configure(bg=BG_DARK)
         self.manager = ChaosVrLibraryManager()
+        self.remote_play_bridge = RemotePlayBridgeSession()
         self._busy = False
         self._verifying_tunnel = False
         self._preview_photos: dict[str, tk.PhotoImage] = {}
@@ -598,12 +649,31 @@ class ChaosVrCompanionApp:
         self.url_var = tk.StringVar(value="")
         self.stereo_var = tk.StringVar(value="AUTO")
         self.title_var = tk.StringVar(value="")
+        self.console_source_var = tk.StringVar(value="auto")
+        self.console_device_var = tk.StringVar(value="")
+        self.console_codec_var = tk.StringVar(value="hevc_nvenc")
+        self.console_depth_var = tk.BooleanVar(value=False)
+        self.console_status_var = tk.StringVar(value=console_bridge_status_summary(self.remote_play_bridge.status()))
+        self.console_sources_var = tk.StringVar(value="Sources: not scanned")
 
         self._configure_styles()
         self._build_header()
         self._build_tabs()
         self._build_footer()
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.refresh_all()
+
+    def _on_close(self) -> None:
+        bridge = getattr(self, "remote_play_bridge", None)
+        if bridge is not None:
+            try:
+                bridge.stop()
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            self.root.destroy()
+        except (tk.TclError, RuntimeError):
+            pass
 
     def _configure_styles(self) -> None:
         style = ttk.Style(self.root)
@@ -676,8 +746,10 @@ class ChaosVrCompanionApp:
 
         movies_tab = tk.Frame(nb, bg=BG_DARK)
         exp_tab = tk.Frame(nb, bg=BG_DARK)
+        console_tab = tk.Frame(nb, bg=BG_DARK)
         nb.add(movies_tab, text="Movies Library")
         nb.add(exp_tab, text="VR Experiences")
+        nb.add(console_tab, text="Console / PlayStation")
 
         # Movies Tree + live preview poster panel
         m_body = tk.Frame(movies_tab, bg=BG_DARK)
@@ -721,6 +793,167 @@ class ChaosVrCompanionApp:
         self._btn(e_btns, "Sync Top 10 Curated Rides", self._sync_top_10).pack(side="left", padx=PAD_GAP)
         self._btn(e_btns, "Move to Archive", lambda: self._archive_selected("experiences")).pack(side="right", padx=PAD_GAP)
         self._btn(e_btns, "Delete from Disk", lambda: self._delete_selected("experiences"), role="destructive").pack(side="right", padx=PAD_GAP)
+
+        # Console / PlayStation live HDMI & external window capture bridge tab
+        self._build_console_tab(console_tab)
+
+    def _build_console_tab(self, console_tab: tk.Frame) -> None:
+        cfg_card = tk.Frame(
+            console_tab,
+            bg=CARD_BG,
+            highlightthickness=1,
+            highlightbackground=HAIRLINE_SUBTLE,
+            padx=14,
+            pady=12,
+        )
+        cfg_card.pack(fill="x", padx=PAD_SECTION, pady=(PAD_SECTION, PAD_GAP))
+        tk.Label(
+            cfg_card,
+            text="Live Console / HDMI Bridge (Clean-Room External Capture)",
+            bg=CARD_BG,
+            fg=TEXT_WHITE,
+            font=ui_font(12, "bold"),
+        ).grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, PAD_SECTION))
+
+        tk.Label(cfg_card, text="Capture Source:", bg=CARD_BG, fg=TEXT_MUTED, font=ui_font(9, "bold")).grid(
+            row=1, column=0, sticky="w", padx=(0, 6), pady=4,
+        )
+        mode_combo = ttk.Combobox(
+            cfg_card,
+            textvariable=self.console_source_var,
+            values=tuple(mode for mode, _ in console_capture_options()),
+            font=ui_font(10),
+            width=20,
+            state="readonly",
+        )
+        mode_combo.grid(row=1, column=1, sticky="w", padx=(0, 14), pady=4)
+
+        tk.Label(cfg_card, text="Video Codec:", bg=CARD_BG, fg=TEXT_MUTED, font=ui_font(9, "bold")).grid(
+            row=1, column=2, sticky="w", padx=(0, 6), pady=4,
+        )
+        codec_combo = ttk.Combobox(
+            cfg_card,
+            textvariable=self.console_codec_var,
+            values=("hevc_nvenc", "h264_nvenc"),
+            font=ui_font(10),
+            width=16,
+            state="readonly",
+        )
+        codec_combo.grid(row=1, column=3, sticky="w", pady=4)
+
+        tk.Label(cfg_card, text="HDMI Device / Label:", bg=CARD_BG, fg=TEXT_MUTED, font=ui_font(9, "bold")).grid(
+            row=2, column=0, sticky="w", padx=(0, 6), pady=4,
+        )
+        tk.Entry(
+            cfg_card,
+            textvariable=self.console_device_var,
+            bg=BG_DARK,
+            fg=TEXT_WHITE,
+            insertbackground=TEXT_WHITE,
+            font=ui_font(10),
+            width=24,
+        ).grid(row=2, column=1, sticky="w", padx=(0, 14), pady=4)
+
+        tk.Checkbutton(
+            cfg_card,
+            text="Enable 2D->3D Depth (Depth-Anything-V2-Small, Apache-2.0)",
+            variable=self.console_depth_var,
+            bg=CARD_BG,
+            fg=TEXT_WHITE,
+            activebackground=CARD_BG,
+            activeforeground=TEXT_WHITE,
+            selectcolor=BG_DARK,
+            font=ui_font(10),
+            highlightthickness=0,
+        ).grid(row=2, column=2, columnspan=2, sticky="w", pady=4)
+
+        c_btns = tk.Frame(console_tab, bg=BG_DARK)
+        c_btns.pack(fill="x", padx=PAD_SECTION, pady=PAD_GAP)
+        self._btn(c_btns, "Start / Stop Console Bridge", self._toggle_console_bridge, role="primary").pack(side="left", padx=PAD_GAP)
+        self._btn(c_btns, "Detect Sources", self._refresh_console_sources).pack(side="left", padx=PAD_GAP)
+
+        stat_card = tk.Frame(
+            console_tab,
+            bg=CARD_BG,
+            highlightthickness=1,
+            highlightbackground=HAIRLINE_SUBTLE,
+            padx=14,
+            pady=12,
+        )
+        stat_card.pack(fill="x", padx=PAD_SECTION, pady=PAD_GAP)
+        self.console_status_lbl = tk.Label(
+            stat_card,
+            textvariable=self.console_status_var,
+            bg=CARD_BG,
+            fg=TEXT_WHITE,
+            font=ui_font(10, "bold"),
+            anchor="w",
+        )
+        self.console_status_lbl.pack(fill="x", pady=(0, 4))
+        tk.Label(
+            stat_card,
+            textvariable=self.console_sources_var,
+            bg=CARD_BG,
+            fg=TEXT_MUTED,
+            font=ui_font(9),
+            anchor="w",
+        ).pack(fill="x", pady=(0, 6))
+        tk.Label(
+            stat_card,
+            text=(
+                f"SPDX Firewall ({SPDX_FIREWALL_POLICY}): Captures USB-C HDMI UVC (/dev/video*) or "
+                "user-installed external Remote Play windows at the OS layer only. Zero non-permissive client code bundled or linked. "
+                "(Local preview controller; paired phones stream via chaos-vr-companion.service /api/v1/remoteplay/*.)"
+            ),
+            bg=CARD_BG,
+            fg=TEXT_MUTED,
+            font=ui_font(9),
+            wraplength=880,
+            justify="left",
+            anchor="w",
+        ).pack(fill="x")
+
+    def _update_console_status(self, status: dict[str, object]) -> None:
+        self.console_status_var.set(console_bridge_status_summary(status))
+        lbl = getattr(self, "console_status_lbl", None)
+        if lbl is not None:
+            lbl.configure(fg=EMERALD_HI if status.get("active") else TEXT_MUTED)
+
+    def _refresh_console_sources(self) -> None:
+        sources = detect_capture_sources()
+        devs = sources.get("v4l2_devices") or []
+        dev_str = ", ".join(str(d) for d in devs) if devs else "none"
+        backend = str(sources.get("display_backend", "headless"))
+        ff_str = "ready" if sources.get("ffmpeg_available") else "missing"
+        self.console_sources_var.set(
+            f"Sources: HDMI UVC [{dev_str}]  |  Display: {backend}  |  FFmpeg: {ff_str}"
+        )
+        if devs and not self.console_device_var.get().strip():
+            self.console_device_var.set(str(devs[0]))
+        self._update_console_status(self.remote_play_bridge.status())
+
+    def _toggle_console_bridge(self) -> None:
+        cur = self.remote_play_bridge.status()
+        if cur.get("active"):
+            stopped = self.remote_play_bridge.stop()
+            self._update_console_status(stopped)
+            self.status_var.set("Console bridge stopped.")
+            return
+        try:
+            cfg = build_console_start_payload(
+                self.console_source_var.get(),
+                self.console_codec_var.get(),
+                self.console_device_var.get(),
+                depth_enabled=bool(self.console_depth_var.get()),
+            )
+            started = self.remote_play_bridge.start(**cfg)  # type: ignore[arg-type]
+        except (ValueError, RuntimeError) as exc:
+            err = format_action_error("start console bridge", exc)
+            self.status_var.set(err["display"])
+            messagebox.showerror("Chaos VR Companion", err["display"])
+            return
+        self._update_console_status(started)
+        self.status_var.set(f"Console bridge active ({started['capture_mode']} / {started['codec']}).")
 
     def _build_preview_panel(self, parent: tk.Widget, kind: str) -> tk.Frame:
         panel = tk.Frame(

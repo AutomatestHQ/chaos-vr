@@ -18,7 +18,11 @@ sys.path.insert(0, str(ROOT / "scripts/ci"))
 sys.path.insert(0, str(ROOT / "tools/rog-baker"))
 
 import check_brand_palette  # noqa: E402
-from chaos_vr_baker import caliber_baker_theme, cvr_green_lantern_icon_rasterizer  # noqa: E402
+from chaos_vr_baker import (  # noqa: E402
+    caliber_baker_theme,
+    cvr_green_lantern_icon_rasterizer,
+    desktop_installer,
+)
 
 ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
 HEX_RE = re.compile(r"#[0-9A-Fa-f]{6}\b")
@@ -105,6 +109,24 @@ def _max_path_radius_dp(xml_path: Path) -> float:
     return max_r
 
 
+def _path_bounds_dp(xml_path: Path) -> tuple[float, float, float, float]:
+    tree = ET.fromstring(xml_path.read_text(encoding="utf-8"))
+    vw = float(tree.attrib[f"{ANDROID_NS}viewportWidth"])
+    scale = 108.0 / vw
+    xs: list[float] = []
+    ys: list[float] = []
+    for elem in tree.iter():
+        if elem.tag.rsplit("}", 1)[-1] != "path":
+            continue
+        pts, bad = check_brand_palette._parse_path_vertices(elem.attrib[f"{ANDROID_NS}pathData"])
+        if bad:
+            raise AssertionError(f"{xml_path.name}: unexpected path cmds {sorted(bad)}")
+        for px, py in pts:
+            xs.append(px * scale)
+            ys.append(py * scale)
+    return min(xs), min(ys), max(xs), max(ys)
+
+
 def _read_png_chunks(raw: bytes) -> dict[bytes, list[bytes]]:
     if raw[:8] != b"\x89PNG\r\n\x1a\n":
         raise AssertionError("invalid PNG signature")
@@ -146,13 +168,21 @@ class GreenLanternIconAndCaliberV21Test(unittest.TestCase):
         fg_text = fg_path.read_text(encoding="utf-8")
         fg_colors = {m.group(0).upper() for m in HEX_RE.finditer(fg_text)}
         self.assertEqual(fg_colors, {"#526378", "#00335C", "#3C8527", "#4ADE32"})
-        self.assertLessEqual(_max_path_radius_dp(fg_path), 25.0)
-        self.assertGreater(_max_path_radius_dp(fg_path), 24.0)
+        fg_max_r = _max_path_radius_dp(fg_path)
+        self.assertLessEqual(fg_max_r, 31.0)
+        self.assertGreaterEqual(fg_max_r, 28.5)
+        self.assertAlmostEqual(fg_max_r, 29.03, places=2)
+        min_x, min_y, max_x, max_y = _path_bounds_dp(fg_path)
+        self.assertAlmostEqual(max_x - min_x, 47.25, places=3)
+        self.assertAlmostEqual(max_y - min_y, 42.75, places=3)
+        self.assertAlmostEqual(min_x - 18.0, 12.375, places=3)
+        self.assertAlmostEqual(min_y - 18.0, 14.625, places=3)
 
         mono_text = mono_path.read_text(encoding="utf-8")
         mono_colors = {m.group(0).upper() for m in HEX_RE.finditer(mono_text)}
         self.assertEqual(mono_colors, {"#000000"})
-        self.assertLessEqual(_max_path_radius_dp(mono_path), 25.0)
+        self.assertLessEqual(_max_path_radius_dp(mono_path), 31.0)
+        self.assertAlmostEqual(_max_path_radius_dp(mono_path), 29.03, places=2)
 
         stat_text = stat_path.read_text(encoding="utf-8")
         stat_colors = {m.group(0).upper() for m in HEX_RE.finditer(stat_text)}
@@ -287,7 +317,10 @@ class GreenLanternIconAndCaliberV21Test(unittest.TestCase):
             caliber_baker_theme.validate_primary_ctas(2)
 
     def test_rasterizer_produces_exact_palette_and_valid_png_ico(self) -> None:
-        self.assertLessEqual(cvr_green_lantern_icon_rasterizer.max_vertex_radius_dp(), 25.0)
+        max_r = cvr_green_lantern_icon_rasterizer.max_vertex_radius_dp()
+        self.assertLessEqual(max_r, 31.0)
+        self.assertGreaterEqual(max_r, 28.5)
+        self.assertAlmostEqual(max_r, 29.03, places=2)
         self.assertEqual(cvr_green_lantern_icon_rasterizer.MAX_SIZE, 2048)
         with self.assertRaises(ValueError):
             cvr_green_lantern_icon_rasterizer.rasterize_rgba(2049)
@@ -304,11 +337,12 @@ class GreenLanternIconAndCaliberV21Test(unittest.TestCase):
         sapphire = "#" + "005596"
         self.assertEqual(dist.get(sapphire, 0.0), 0.0)
         self.assertEqual(set(dist.keys()), {"#FFFFFF", "#526378", "#00335C", "#3C8527", "#4ADE32"})
-        self.assertAlmostEqual(dist["#FFFFFF"], 86.15, delta=0.5)
-        self.assertAlmostEqual(dist["#526378"], 3.63, delta=0.25)
-        self.assertAlmostEqual(dist["#00335C"], 3.63, delta=0.25)
-        self.assertAlmostEqual(dist["#3C8527"], 6.20, delta=0.35)
-        self.assertAlmostEqual(dist["#4ADE32"], 0.39, delta=0.15)
+        self.assertAlmostEqual(dist["#FFFFFF"], 78.54, delta=0.1)
+        self.assertAlmostEqual(dist["#3C8527"], 9.50, delta=0.1)
+        self.assertAlmostEqual(dist["#526378"], 5.52, delta=0.1)
+        self.assertAlmostEqual(dist["#00335C"], 5.52, delta=0.1)
+        self.assertAlmostEqual(dist["#4ADE32"], 0.93, delta=0.05)
+        self.assertAlmostEqual(100.0 - dist["#FFFFFF"], 21.46, delta=0.1)
         self.assertAlmostEqual(sum(dist.values()), 100.0, places=4)
 
         with tempfile.TemporaryDirectory() as td:
@@ -320,6 +354,14 @@ class GreenLanternIconAndCaliberV21Test(unittest.TestCase):
             self.assertEqual((w, h, bit_depth, color_type), (256, 256, 8, 6))
             reserved, ico_type, count = struct.unpack("<HHH", ico[:6])
             self.assertEqual((reserved, ico_type, count), (0, 1, 4))
+
+            info = desktop_installer.install_desktop_launcher(
+                bin_gui_path=Path(td) / "chaos-vr-companion-gui",
+                applications_dir=Path(td) / "apps",
+                desktop_dir=Path(td) / "desk",
+                icon_dir=Path(td) / "icons",
+            )
+            self.assertEqual(Path(info["icon_path"]).read_bytes(), png)
 
     def test_zero_banned_tokens_em_dashes_scale_zero_and_brand_gate(self) -> None:
         for rel in AUTHORED_FILES:

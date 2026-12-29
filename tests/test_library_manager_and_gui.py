@@ -553,7 +553,7 @@ class LibraryManagerAndGuiTest(unittest.TestCase):
         self.assertIn("lbl.configure(bg=GARNET_DEL, fg=TEXT_WHITE)", src)
 
         tree = ast.parse(src)
-        primary_counts: dict[str, int] = {"right": 0, "m_btns": 0, "imp": 0, "e_btns": 0}
+        primary_counts: dict[str, int] = {"right": 0, "m_btns": 0, "imp": 0, "e_btns": 0, "c_btns": 0}
         allowed_roles = {"primary", "secondary", "destructive"}
         for node in ast.walk(tree):
             if (
@@ -573,6 +573,7 @@ class LibraryManagerAndGuiTest(unittest.TestCase):
         self.assertEqual(primary_counts["right"], 1)
         self.assertEqual(primary_counts["m_btns"], 1)
         self.assertEqual(primary_counts["imp"] + primary_counts["e_btns"], 1)
+        self.assertEqual(primary_counts["c_btns"], 1)
 
     def test_desktop_gui_caliber_v21_theme_hover_font_and_icon_wiring(self) -> None:
         import ast
@@ -672,6 +673,61 @@ class LibraryManagerAndGuiTest(unittest.TestCase):
         self.assertIn('style.configure("TNotebook.Tab", background=CARD_BG, foreground=TEXT_MUTED, font=ui_font(10, "bold")', src)
         self.assertIn('style.configure("Treeview", background=CARD_BG, foreground=TEXT_WHITE, fieldbackground=CARD_BG, font=ui_font(10), rowheight=row_h)', src)
         self.assertIn('style.configure("Treeview.Heading", background=BG_DARK, foreground=TEXT_MUTED, font=ui_font(9, "bold")', src)
+
+    def test_desktop_gui_console_tab_helpers_and_toggle(self) -> None:
+        from chaos_vr_baker import desktop_gui
+        from chaos_vr_baker.remote_play_relay import RemotePlayBridgeSession
+
+        opts = desktop_gui.console_capture_options()
+        mode_keys = [m for m, _ in opts]
+        self.assertEqual(mode_keys, ["auto", "hdmi_uvc", "window", "synthetic_test"])
+
+        payload = desktop_gui.build_console_start_payload("synthetic_test", "hevc_nvenc", "/dev/video0", depth_enabled=True)
+        self.assertEqual(payload["capture_mode"], "synthetic_test")
+        self.assertEqual(payload["codec"], "hevc_nvenc")
+        self.assertEqual(payload["depth_model_id"], "depth-anything-v2-small-fp16")
+        self.assertEqual(payload["depth_spdx_license"], "Apache-2.0")
+        self.assertTrue(payload["depth_enabled"])
+
+        with self.assertRaises(ValueError):
+            desktop_gui.build_console_start_payload("invalid_mode", "hevc_nvenc")
+        with self.assertRaises(ValueError):
+            desktop_gui.build_console_start_payload("auto", "bad_codec")
+
+        src = Path(desktop_gui.__file__).read_text(encoding="utf-8")
+        self.assertIn("Console / PlayStation", src)
+        self.assertIn("SPDX Firewall", src)
+        self.assertNotIn("#" + "005596", src)
+
+        app = desktop_gui.ChaosVrCompanionApp.__new__(desktop_gui.ChaosVrCompanionApp)
+        app.remote_play_bridge = RemotePlayBridgeSession()
+        app.console_source_var = mock.Mock(get=lambda: "synthetic_test")
+        app.console_codec_var = mock.Mock(get=lambda: "h264_nvenc")
+        app.console_device_var = mock.Mock(get=lambda: "")
+        app.console_depth_var = mock.Mock(get=lambda: True)
+        app.console_status_var = mock.Mock()
+        app.console_sources_var = mock.Mock()
+        app.status_var = mock.Mock()
+        app.console_status_lbl = None
+
+        app._refresh_console_sources()
+        self.assertIn("Sources:", app.console_sources_var.set.call_args.args[0])
+
+        app._toggle_console_bridge()
+        self.assertTrue(app.remote_play_bridge.status()["active"])
+        self.assertIn("ACTIVE", app.console_status_var.set.call_args.args[0])
+
+        app._toggle_console_bridge()
+        self.assertFalse(app.remote_play_bridge.status()["active"])
+        self.assertIn("STOPPED", app.console_status_var.set.call_args.args[0])
+
+        # WM_DELETE_WINDOW close handler stops active bridge and destroys root cleanly.
+        app._toggle_console_bridge()
+        self.assertTrue(app.remote_play_bridge.status()["active"])
+        app.root = mock.Mock()
+        app._on_close()
+        self.assertFalse(app.remote_play_bridge.status()["active"])
+        app.root.destroy.assert_called_once()
 
 
 if __name__ == "__main__":

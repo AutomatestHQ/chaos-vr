@@ -53,7 +53,7 @@ public class ChaosVrEmulatorE2ETest {
     public void hubShowsThreePillarsAndSwitchesWorldsInLook() {
         driver.assertThat().element(AppiumBy.accessibilityId("pillar_tab_look")).exists().perform();
         driver.assertThat().element(AppiumBy.accessibilityId("pillar_tab_experience")).exists().perform();
-        driver.assertThat().element(AppiumBy.accessibilityId("pillar_tab_enjoy")).exists().perform();
+        driver.assertThat().element(AppiumBy.accessibilityId("pillar_tab_cinema")).exists().perform();
         driver.assertThat().element(AppiumBy.accessibilityId("active_world_title"))
                 .text().isEqualTo("Voxel Bastion").perform();
 
@@ -111,7 +111,7 @@ public class ChaosVrEmulatorE2ETest {
 
     @Test(priority = 4)
     public void enjoyTabBrowsesCompanionCyclesAll3dFormatsAndEntersCinema() {
-        driver.element().click(AppiumBy.accessibilityId("pillar_tab_enjoy"));
+        driver.element().click(AppiumBy.accessibilityId("pillar_tab_cinema"));
         driver.assertThat().element(AppiumBy.accessibilityId("cinema_companion_btn")).exists().perform();
 
         driver.assertThat().element(AppiumBy.accessibilityId("cinema_stereo_mode_btn"))
@@ -152,6 +152,41 @@ public class ChaosVrEmulatorE2ETest {
     }
 
     @Test(priority = 5)
+    public void consoleTabPersistsParentWhitelistCyclesModesAndGuardsVrEntry() {
+        // Navigate to Console / PlayStation VR pillar tab.
+        driver.element().click(AppiumBy.accessibilityId("pillar_tab_console"));
+        driver.assertThat().element(AppiumBy.accessibilityId("console_preflight_status"))
+                .text().contains("LOCKED").perform();
+
+        // Cycle projection mode (VR 180 Panini Dome -> VR 360 Sphere).
+        driver.assertThat().element(AppiumBy.accessibilityId("console_mode_btn")).exists().perform();
+        driver.element().click(AppiumBy.accessibilityId("console_mode_btn"));
+        driver.assertThat().element(AppiumBy.accessibilityId("console_mode_btn"))
+                .text().contains("VR 360").perform();
+
+        // Unlock Console / PS5 VR behind 5s Parent Gate hold.
+        holdElement(AppiumBy.accessibilityId("parent_lock_btn"), 5300L);
+        driver.element().click(AppiumBy.accessibilityId("parent_remote_play_whitelist_btn"));
+        driver.assertThat().element(AppiumBy.accessibilityId("parent_remote_play_whitelist_btn"))
+                .text().contains("ALLOWED").perform();
+        driver.element().click(AppiumBy.accessibilityId("parent_close_btn"));
+
+        // Preflight reflects APPROVED gate and primary CTA is visible.
+        driver.assertThat().element(AppiumBy.accessibilityId("console_preflight_status"))
+                .text().contains("APPROVED").perform();
+        driver.assertThat().element(AppiumBy.accessibilityId("console_play_vr_btn")).exists().perform();
+
+        // Prove cold-restart persistence of the Parent-Gate whitelist.
+        AndroidDriver android = (AndroidDriver) driver.getDriver();
+        android.terminateApp("org.automatest.chaosvr");
+        android.activateApp("org.automatest.chaosvr");
+        driver.element().click(AppiumBy.accessibilityId("pillar_tab_console"));
+        driver.assertThat().element(AppiumBy.accessibilityId("console_preflight_status"))
+                .text().contains("APPROVED").perform();
+        driver.assertThat().element(AppiumBy.accessibilityId("console_play_vr_btn")).exists().perform();
+    }
+
+    @Test(priority = 6)
     public void parentTriggeredRestBreakShowsNonSkippableSanctuary() {
         holdElement(AppiumBy.accessibilityId("parent_lock_btn"), 5300L);
         driver.element().click(AppiumBy.accessibilityId("parent_rest_btn"));

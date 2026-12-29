@@ -46,4 +46,16 @@
     <string name="hub_toggle_state_fmt">%1$s: %2$s</string>
     <string name="hub_state_on">ON</string>
     <string name="hub_state_off">OFF</string>
+
+    <!-- Console / PlayStation VR Gaming -->
+    <string name="console_pillar_label">CONSOLE</string>
+    <string name="console_enter_vr_gaming">ENTER VR GAMING</string>
+    <string name="console_parent_label">Console / PS5 VR</string>
+    <string name="console_parent_locked">LOCKED</string>
+    <string name="console_parent_allowed">ALLOWED</string>
+    <string name="console_blackout_recovery">Black screen detected (FLAG_SECURE). Switch to PXPlay or ROG Companion Bridge.</string>
+    <string name="console_switch_bridge">Switch to PXPlay / ROG Bridge</string>
+    <string name="console_notif_channel">Console VR Projection</string>
+    <string name="console_notif_title">Chaos VR Console Capture</string>
+    <string name="console_notif_text">Single-app screen projection active (zero microphone, COPPA safe).</string>
 </resources>

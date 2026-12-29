@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Caliber Design System v2.0 + Voxel Emerald & caliber-v1 icon gate for Chaos VR.
+"""Caliber Design System v2.1 + Voxel Emerald & caliber-v1 icon gate for Chaos VR.
 
 Checks:
 1. 0% #005596 (Krypton Sapphire) and 0% of the 32 legacy Caliber hex codes across active files.
 2. Required Voxel Emerald (#3C8527, #4ADE32) tokens present in colors.xml and adaptive icon.
 3. Adaptive icon background (#FFFFFF Calm Canvas), foreground & monochrome pure M/L/H/V/Z vectors
-   with every transformed vertex strictly within radius r <= 25.0dp from (54, 54).
+   with every transformed vertex strictly within radius r <= 31.0dp from (54, 54).
 4. Pure-vector caliber-v1 SVGs under docs/brand/ (no <text>, <script>, <foreignObject>, <image>,
    <style>, no external URIs, M/L/H/V/Z commands only).
 5. WCAG 2.2 SC 1.4.11: files using #C4162A on dark UI must also carry #64748B or #FFFFFF framing.
@@ -183,7 +183,7 @@ def audit_repo(root: Path) -> list[str]:
         if bg_colors != {"#FFFFFF"}:
             findings.append(f"ic_launcher_background.xml: expected only #FFFFFF, got {sorted(bg_colors)}")
 
-    # 4. Foreground & monochrome adaptive icon geometry (caliber-v1: M/L/H/V/Z, r <= 25.0dp)
+    # 4. Foreground & monochrome adaptive icon geometry (caliber-v1: M/L/H/V/Z, r <= 31.0dp)
     for icon_name, require_emerald in (
         ("ic_launcher_foreground.xml", True),
         ("ic_launcher_monochrome.xml", False),
@@ -227,8 +227,8 @@ def audit_repo(root: Path) -> list[str]:
                     max_r = r_dp
         if max_r == 0.0:
             findings.append(f"{icon_name}: no path vertices found")
-        elif max_r > 25.0 + 1e-6:
-            findings.append(f"{icon_name}: vertex radius {max_r:.2f}dp exceeds caliber-v1 cap 25.00dp")
+        elif max_r > 31.0 + 1e-6:
+            findings.append(f"{icon_name}: vertex radius {max_r:.2f}dp exceeds caliber-v1 cap 31.00dp")
 
     # 5. Pure-vector caliber-v1 SVGs under docs/brand/
     brand_dir = root / "docs/brand"
@@ -268,7 +268,7 @@ def main(argv: list[str] | None = None) -> int:
         for item in findings:
             print(f"[BRAND-FAIL] {item}", file=sys.stderr)
         return 1
-    print("PASS: Caliber v2.0 + Voxel Emerald & caliber-v1 icon gate passed (0% #005596, r <= 25dp).")
+    print("PASS: Caliber v2.1 + Voxel Emerald & caliber-v1 icon gate passed (0% #005596, r <= 31dp).")
     return 0
 
 

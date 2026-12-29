@@ -822,4 +822,111 @@ class CompanionLanClientTest {
             assertNull("expected null for $badUrl", CompanionPairingConfig.validateTunnelUrl(badUrl))
         }
     }
+
+    @Test
+    fun tunnelCatalogProbeUsesBoundedTimeoutsAndFailsOverOnHttp530And502() {
+        assertTrue(CompanionLanClient.DEFAULT_TUNNEL_CONNECT_TIMEOUT_MS <= 4_000)
+        assertTrue(CompanionLanClient.DEFAULT_TUNNEL_PROBE_READ_TIMEOUT_MS <= 5_000)
+
+        for (deadStatus in listOf(530, 502)) {
+            var deadConnectTimeout = -1
+            var deadReadTimeout = -1
+            var deadTunnelCalls = 0
+            val newTunnelUrl = "https://fresh-beacon.trycloudflare.com"
+            val oldCfg = CompanionPairingConfig(
+                host = "192.168.100.25",
+                port = 8765,
+                spkiPinHex = pin,
+                token = token,
+                tunnelUrl = "https://expired-old.trycloudflare.com",
+            )
+            val catalogJson = """{"movies":[{"id":"m1","filename":"m1.mp4","title":"M1","kind":"movies","extension":"mp4","size_bytes":10,"stereo_mode":"HALF_SBS","enhanced":false,"audio_channels":2,"stream_path":"/api/v1/stream/movies/m1.mp4","download_path":"/api/v1/media/movies/m1.mp4"}],"experiences":[]}"""
+            val oldClient = CompanionLanClient(oldCfg).apply {
+                sleepFn = { throw AssertionError("Dead tunnel HTTP $deadStatus must NOT sleep/retry before beacon poll") }
+                connectionFactory = { url ->
+                    if (url.host == "192.168.100.25") {
+                        FakeHttpsURLConnection(url, connectError = SocketTimeoutException("off LAN"))
+                    } else {
+                        deadTunnelCalls++
+                        object : FakeHttpsURLConnection(url, statusCode = deadStatus) {
+                            override fun getResponseCode(): Int {
+                                deadConnectTimeout = connectTimeout
+                                deadReadTimeout = readTimeout
+                                return super.getResponseCode()
+                            }
+                        }
+                    }
+                }
+            }
+            val result = oldClient.fetchCatalogWithBeaconRecovery(
+                maxRetries = 2,
+                beaconLookup = { EncryptedRendezvousBeacon.BeaconPayload(newTunnelUrl, 1_700_000_000_000L, "192.168.100.25", 8765) },
+                clientBuilder = { updatedCfg ->
+                    CompanionLanClient(updatedCfg).apply {
+                        connectionFactory = { url ->
+                            if (url.host == "192.168.100.25") {
+                                FakeHttpsURLConnection(url, connectError = SocketTimeoutException("off LAN"))
+                            } else {
+                                assertEquals("fresh-beacon.trycloudflare.com", url.host)
+                                FakeHttpsURLConnection(
+                                    url,
+                                    statusCode = 200,
+                                    bodyBytes = catalogJson.toByteArray(Charsets.UTF_8),
+                                    autoProof = token to pin,
+                                )
+                            }
+                        }
+                    }
+                },
+            )
+            assertEquals("Dead tunnel HTTP $deadStatus must fail fast on attempt 1", 1, deadTunnelCalls)
+            assertEquals(CompanionLanClient.DEFAULT_TUNNEL_CONNECT_TIMEOUT_MS, deadConnectTimeout)
+            assertEquals(CompanionLanClient.DEFAULT_TUNNEL_PROBE_READ_TIMEOUT_MS, deadReadTimeout)
+            assertEquals(newTunnelUrl, result.updatedConfig?.normalizedTunnelUrl())
+            assertNotNull(result.updatedClient)
+            assertEquals(1, result.catalog.movies.size)
+            assertEquals("M1", result.catalog.movies[0].title)
+        }
+    }
+
+    @Test
+    fun deadTunnelUnknownHostFailsOverImmediatelyWithoutRetry() {
+        var tunnelAttempts = 0
+        val newTunnelUrl = "https://recovered-dns.trycloudflare.com"
+        val oldCfg = dualConfig()
+        val catalogJson = """{"movies":[],"experiences":[]}"""
+        val client = CompanionLanClient(oldCfg).apply {
+            sleepFn = { throw AssertionError("UnknownHostException must NOT sleep/retry before beacon poll") }
+            connectionFactory = { url ->
+                if (url.host == "192.168.100.25") {
+                    FakeHttpsURLConnection(url, connectError = SocketTimeoutException("off LAN"))
+                } else {
+                    tunnelAttempts++
+                    FakeHttpsURLConnection(url, connectError = java.net.UnknownHostException("expired quick tunnel"))
+                }
+            }
+        }
+        val result = client.fetchCatalogWithBeaconRecovery(
+            maxRetries = 2,
+            beaconLookup = { EncryptedRendezvousBeacon.BeaconPayload(newTunnelUrl, 1_700_000_000_000L, "192.168.100.25", 8765) },
+            clientBuilder = { updatedCfg ->
+                CompanionLanClient(updatedCfg).apply {
+                    connectionFactory = { url ->
+                        if (url.host == "192.168.100.25") {
+                            FakeHttpsURLConnection(url, connectError = SocketTimeoutException("off LAN"))
+                        } else {
+                            FakeHttpsURLConnection(
+                                url,
+                                statusCode = 200,
+                                bodyBytes = catalogJson.toByteArray(Charsets.UTF_8),
+                                autoProof = token to pin,
+                            )
+                        }
+                    }
+                }
+            },
+        )
+        assertEquals(1, tunnelAttempts)
+        assertEquals(newTunnelUrl, result.updatedConfig?.normalizedTunnelUrl())
+    }
 }
