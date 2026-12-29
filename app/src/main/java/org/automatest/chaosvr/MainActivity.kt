@@ -69,6 +69,7 @@ class MainActivity : Activity() {
     }
     private val handler = Handler(Looper.getMainLooper())
     private val ioPool = Executors.newFixedThreadPool(2)
+    private val statPool = Executors.newSingleThreadExecutor()
 
     private lateinit var glView: GLSurfaceView
     private lateinit var imuDriver: ImuSensorDriver
@@ -604,6 +605,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        statPool.shutdownNow()
         ioPool.shutdownNow()
         if (::thumbnailLoader.isInitialized) {
             thumbnailLoader.shutdown()
@@ -807,16 +809,6 @@ class MainActivity : Activity() {
                     audioEngine.playDeckDismiss()
                     renderer.showToast("RESUMED")
                 }
-                true
-            }
-            CardooInputRouter.CardooCommand.ToggleCinemaViewMode -> {
-                val full = session.toggleCinemaImmersiveFullscreen()
-                syncCinemaParamsToRenderer()
-                renderer.triggerFeedbackCue(
-                    if (full) CardooInputRouter.FeedbackCueKind.CINEMA_FULL_3D
-                    else CardooInputRouter.FeedbackCueKind.CINEMA_HALL,
-                )
-                audioEngine.playWorldSwitch()
                 true
             }
             CardooInputRouter.CardooCommand.Recenter -> {
@@ -1257,12 +1249,14 @@ class MainActivity : Activity() {
         onResult: (Boolean) -> Unit,
     ) {
         val launchEpoch = deckLaunchEpoch.incrementAndGet()
-        if (ioPool.isShutdown) return
+        if (statPool.isShutdown) return
         try {
-            ioPool.execute {
+            statPool.execute {
                 val ready = DownloadProgressFormatter.isExistingFileReady(file.isFile, file.length(), expectedSizeBytes)
                 runOnUiThread {
                     if (!isFinishing && !isDestroyed &&
+                        session.isVrMode && !session.parentDrawerOpen &&
+                        session.diegeticMenuOpen &&
                         session.restTimer.mode == RestMode.ACTIVE &&
                         deckLaunchEpoch.get() == launchEpoch
                     ) {
@@ -2118,6 +2112,7 @@ class MainActivity : Activity() {
     }
 
     private fun openParentDrawer() {
+        deckLaunchEpoch.incrementAndGet()
         session.openParentDrawer()
         hubOverlay.hideHint()
         shieldRing.update(ShieldState.SHIELDED, 0f, 5)
@@ -2298,6 +2293,9 @@ class MainActivity : Activity() {
 
     private fun syncDeckStateToRenderer() {
         val deckOpen = session.diegeticMenuOpen
+        if (!deckOpen) {
+            deckLaunchEpoch.incrementAndGet()
+        }
         if (::renderer.isInitialized) {
             val snap = session.snapshotDeckRenderState()
             if (deckOpen) {

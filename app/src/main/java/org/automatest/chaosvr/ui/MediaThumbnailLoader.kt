@@ -459,7 +459,8 @@ class MediaThumbnailLoader(context: Context) {
         c.drawText(stereoMode.label, POSTER_W * 0.5f, POSTER_H * 0.78f, paint)
         paint.color = Color.parseColor("#FFFFFF")
         paint.textSize = 12.5f
-        val trimmed = if (label.length > 26) label.take(25) + "…" else label
+        val fitLen = paint.breakText(label, true, POSTER_W - 28f, null)
+        val trimmed = if (fitLen < label.length) label.take((fitLen - 1).coerceAtLeast(0)) + "…" else label
         c.drawText(trimmed, POSTER_W * 0.5f, POSTER_H * 0.90f, paint)
         return bmp
     }

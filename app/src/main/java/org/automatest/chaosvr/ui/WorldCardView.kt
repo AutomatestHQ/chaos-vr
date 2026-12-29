@@ -91,9 +91,15 @@ class WorldCardView(
 
         drawBadgeIcon(canvas, width - 28f * density, 26f * density, 12f * density, accentCol)
 
-        // Title and short tagline
+        // Title and short tagline (zero-alloc truncation inside 20dp corner clearance)
         canvas.drawText(theme.title, 14f * density, height - 28f * density, titlePaint)
-        val shortTag = if (theme.tagline.length > 22) theme.tagline.take(21) + "…" else theme.tagline
+        val maxTagWidth = (width - 32f * density).coerceAtLeast(0f)
+        val fitLen = tagPaint.breakText(theme.tagline, true, maxTagWidth, null)
+        val shortTag = if (fitLen < theme.tagline.length) {
+            theme.tagline.take((fitLen - 1).coerceAtLeast(0)) + "…"
+        } else {
+            theme.tagline
+        }
         canvas.drawText(shortTag, 14f * density, height - 13f * density, tagPaint)
 
         // Active Voxel Emerald focus border (#4ADE32) vs calm hairline

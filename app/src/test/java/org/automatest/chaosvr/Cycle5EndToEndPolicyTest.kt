@@ -275,7 +275,7 @@ class Cycle5EndToEndPolicyTest {
         val onActivated = sliceBetween(main, "onDeckTileActivated = {", "val root = FrameLayout")
         assertTrue(onActivated.contains("activateDeckTile(tileId, viaDwell = true, expectedTargetKey = expectedTargetKey)"))
 
-        val btSelect = sliceBetween(main, "CardooInputRouter.CardooCommand.DeckSelectGazed -> {", "CardooInputRouter.CardooCommand.ToggleCinemaViewMode")
+        val btSelect = sliceBetween(main, "CardooInputRouter.CardooCommand.DeckSelectGazed -> {", "CardooInputRouter.CardooCommand.Recenter -> {")
         assertTrue(btSelect.contains("renderer.gazedDeckTarget"))
         assertTrue(btSelect.contains("expectedTargetKey = target.second"))
 

@@ -298,8 +298,17 @@ class CaliberV2RestraintPolicyTest {
         assertFalse(launchFn.contains(".isFile"))
         assertFalse(launchFn.contains(".length()"))
         val helperFn = sliceBetween(main, "private fun checkLocalReadyAsync(", "private fun launchDeckLibraryEntry(", "checkLocalReadyAsync")
-        assertTrue(helperFn.contains("ioPool.execute"))
+        assertTrue(helperFn.contains("statPool.execute"))
+        assertTrue(helperFn.contains("session.isVrMode && !session.parentDrawerOpen"))
+        assertTrue(helperFn.contains("session.diegeticMenuOpen"))
         assertTrue(helperFn.contains("RejectedExecutionException"))
+        val pairFull = readUiCode("CompanionPairDialog.kt")
+        assertTrue(pairFull.contains("ScrollView(context)"))
+        assertTrue(pairFull.contains("errorView.visibility = View.VISIBLE"))
+        assertTrue(worldCard.contains("tagPaint.breakText("))
+        assertTrue(thumbs.contains("paint.breakText("))
+        val router = stripKotlinComments(File("src/main/java/org/automatest/chaosvr/media/CardooInputRouter.kt").readText())
+        assertFalse(router.contains("ToggleCinemaViewMode"))
     }
 
     @Test

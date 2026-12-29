@@ -8,10 +8,12 @@ import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
 import android.view.Window
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import org.automatest.chaosvr.media.CompanionPairingConfig
 
@@ -108,12 +110,34 @@ object CompanionPairDialog {
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT),
         )
 
+        val errorView = TextView(context).apply {
+            text = "Invalid pairing URI. Paste the full chaosvr://pair?... link."
+            textSize = 11f
+            setTextColor(Color.parseColor("#FFFFFF"))
+            val ePad = (8f * density).toInt()
+            setPadding(ePad, (6f * density).toInt(), ePad, (6f * density).toInt())
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#C4162A"))
+                cornerRadius = 8f * density
+                setStroke(strokePx, Color.parseColor("#64748B"))
+            }
+            visibility = View.GONE
+        }
+        card.addView(
+            errorView,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = (8f * density).toInt()
+            },
+        )
+
         fun makeActionBtn(label: String, bgHex: String, onClick: () -> Unit): TextView =
             TextView(context).apply {
                 text = label
                 textSize = 12.5f
                 typeface = Typeface.DEFAULT_BOLD
                 gravity = Gravity.CENTER
+                isClickable = true
+                isFocusable = true
                 setTextColor(Color.parseColor("#FFFFFF"))
                 minHeight = (44f * density).toInt()
                 val hPad = (14f * density).toInt()
@@ -142,9 +166,12 @@ object CompanionPairDialog {
         val connectBtn = makeActionBtn("Connect", "#3C8527") {
             val cfg = CompanionPairingConfig.parsePairingUri(uriField.text?.toString().orEmpty())
             if (cfg != null) {
+                errorView.visibility = View.GONE
                 onPaired(cfg)
+                dialog.dismiss()
+            } else {
+                errorView.visibility = View.VISIBLE
             }
-            dialog.dismiss()
         }
         actionsRow.addView(clearBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
             rightMargin = gapPx
@@ -155,7 +182,11 @@ object CompanionPairDialog {
         actionsRow.addView(connectBtn)
         card.addView(actionsRow)
 
-        dialog.setContentView(card)
+        val scroller = ScrollView(context).apply {
+            isFillViewport = false
+            addView(card, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
+        dialog.setContentView(scroller)
         val targetW = minOf(dm.widthPixels - (32f * density).toInt(), (520f * density).toInt())
             .coerceAtLeast((240f * density).toInt())
         dialog.window?.setLayout(targetW, ViewGroup.LayoutParams.WRAP_CONTENT)

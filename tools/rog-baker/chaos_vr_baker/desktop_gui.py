@@ -72,11 +72,11 @@ def ui_font(size: int, weight: str = "normal", platform_name: str | None = None)
 def button_palette(role: str = "secondary") -> dict[str, str]:
     """Return Caliber v2.0 60/30/10 button colors (primary #3C8527, secondary #64748B border)."""
     if role == "primary":
-        return {"bg": EMERALD_BG, "fg": TEXT_WHITE, "border": BORDER_SLATE}
+        return {"bg": EMERALD_BG, "fg": TEXT_WHITE, "border": BORDER_SLATE, "active_bg": EMERALD_BG}
     if role == "destructive":
-        return {"bg": GARNET_DEL, "fg": TEXT_WHITE, "border": BORDER_SLATE}
+        return {"bg": GARNET_DEL, "fg": TEXT_WHITE, "border": BORDER_SLATE, "active_bg": GARNET_DEL}
     if role == "secondary":
-        return {"bg": CARD_BG, "fg": TEXT_WHITE, "border": BORDER_SLATE}
+        return {"bg": CARD_BG, "fg": TEXT_WHITE, "border": BORDER_SLATE, "active_bg": SURFACE_RAISED}
     raise ValueError(f"Unsupported button role: {role}")
 
 SERVICE_NAME = "chaos-vr-companion.service"
@@ -546,7 +546,7 @@ class ChaosVrCompanionApp:
             command=cmd,  # type: ignore[arg-type]
             bg=pal["bg"],
             fg=pal["fg"],
-            activebackground=EMERALD_BG if role == "primary" else SURFACE_RAISED,
+            activebackground=pal["active_bg"],
             activeforeground=TEXT_WHITE,
             relief="flat",
             highlightthickness=1,
@@ -563,7 +563,8 @@ class ChaosVrCompanionApp:
         left = tk.Frame(hdr, bg=CARD_BG)
         left.pack(side="left")
         tk.Label(left, text="Chaos VR Companion", bg=CARD_BG, fg=TEXT_WHITE, font=ui_font(15, "bold")).pack(anchor="w")
-        tk.Label(left, textvariable=self.srv_var, bg=CARD_BG, fg=EMERALD_HI, font=ui_font(10, "bold")).pack(anchor="w")
+        self.srv_lbl = tk.Label(left, textvariable=self.srv_var, bg=CARD_BG, fg=TEXT_MUTED, font=ui_font(10, "bold"))
+        self.srv_lbl.pack(anchor="w")
         self.tunnel_indicator_lbl = tk.Label(
             left,
             textvariable=self.tunnel_indicator_var,
@@ -785,7 +786,12 @@ class ChaosVrCompanionApp:
         self.tunnel_indicator_var.set(f"Tunnel Health: {state} — {detail}")
         lbl = getattr(self, "tunnel_indicator_lbl", None)
         if lbl is not None:
-            lbl.configure(fg=EMERALD_HI if ok else (TEXT_MUTED if state == "OFF" else GARNET_DEL))
+            if ok:
+                lbl.configure(bg=CARD_BG, fg=EMERALD_HI)
+            elif state == "OFF":
+                lbl.configure(bg=CARD_BG, fg=TEXT_MUTED)
+            else:
+                lbl.configure(bg=GARNET_DEL, fg=TEXT_WHITE)
         self.status_var.set(detail)
 
     def _finish_bg(self, ok: bool, msg: str) -> None:
@@ -801,6 +807,9 @@ class ChaosVrCompanionApp:
         t_url = str(t_state.get("tunnel_url", "")).strip()
         net_label = f"Internet: {t_url}" if t_url else "Internet: OFF"
         self.srv_var.set(f"Server: {'RUNNING' if active else 'STOPPED'}  |  {net_label}  |  Movies: {self.manager.movies_dir}  |  Rides: {self.manager.experiences_dir}")
+        srv_lbl = getattr(self, "srv_lbl", None)
+        if srv_lbl is not None:
+            srv_lbl.configure(fg=EMERALD_HI if active else TEXT_MUTED)
         self._reload_tree(self.movies_tree, "movies", self.manager.list_items("movies"))
         self._reload_tree(self.exp_tree, "experiences", self.manager.list_items("experiences"))
 

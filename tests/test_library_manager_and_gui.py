@@ -531,15 +531,15 @@ class LibraryManagerAndGuiTest(unittest.TestCase):
         # Button palette enforces Caliber v2.0 60/30/10 roles & #64748B borders
         self.assertEqual(
             desktop_gui.button_palette("primary"),
-            {"bg": "#3C8527", "fg": "#FFFFFF", "border": "#64748B"},
+            {"bg": "#3C8527", "fg": "#FFFFFF", "border": "#64748B", "active_bg": "#3C8527"},
         )
         self.assertEqual(
             desktop_gui.button_palette("secondary"),
-            {"bg": "#162033", "fg": "#FFFFFF", "border": "#64748B"},
+            {"bg": "#162033", "fg": "#FFFFFF", "border": "#64748B", "active_bg": "#1E293B"},
         )
         self.assertEqual(
             desktop_gui.button_palette("destructive"),
-            {"bg": "#C4162A", "fg": "#FFFFFF", "border": "#64748B"},
+            {"bg": "#C4162A", "fg": "#FFFFFF", "border": "#64748B", "active_bg": "#C4162A"},
         )
         with self.assertRaises(ValueError):
             desktop_gui.button_palette("neon")
@@ -550,21 +550,26 @@ class LibraryManagerAndGuiTest(unittest.TestCase):
         self.assertIn('HAIRLINE_SUBTLE = "#293548"', src)
         self.assertIn('Treeview.Heading", background=BG_DARK, foreground=TEXT_MUTED', src)
         self.assertIn('LIVE PREVIEW (SINGLE EYE 16:9)", bg=CARD_BG, fg=TEXT_MUTED', src)
+        self.assertIn("lbl.configure(bg=GARNET_DEL, fg=TEXT_WHITE)", src)
 
         tree = ast.parse(src)
         primary_counts: dict[str, int] = {"right": 0, "m_btns": 0, "imp": 0, "e_btns": 0}
+        allowed_roles = {"primary", "secondary", "destructive"}
         for node in ast.walk(tree):
             if (
                 isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Attribute)
                 and node.func.attr == "_btn"
-                and node.args
-                and isinstance(node.args[0], ast.Name)
-                and node.args[0].id in primary_counts
             ):
+                self.assertTrue(node.args and isinstance(node.args[0], ast.Name))
+                parent_id = node.args[0].id
+                self.assertIn(parent_id, primary_counts)
                 for kw in node.keywords:
-                    if kw.arg == "role" and isinstance(kw.value, ast.Constant) and kw.value.value == "primary":
-                        primary_counts[node.args[0].id] += 1
+                    self.assertEqual(kw.arg, "role", f"Unexpected _btn kwarg: {kw.arg}")
+                    self.assertIsInstance(kw.value, ast.Constant)
+                    self.assertIn(kw.value.value, allowed_roles)
+                    if kw.value.value == "primary":
+                        primary_counts[parent_id] += 1
         self.assertEqual(primary_counts["right"], 1)
         self.assertEqual(primary_counts["m_btns"], 1)
         self.assertEqual(primary_counts["imp"] + primary_counts["e_btns"], 1)

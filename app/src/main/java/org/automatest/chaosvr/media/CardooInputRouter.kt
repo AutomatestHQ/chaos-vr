@@ -137,7 +137,6 @@ object CardooInputRouter {
     sealed class CardooCommand {
         object None : CardooCommand()
         object ToggleDiegeticMenu : CardooCommand()
-        object ToggleCinemaViewMode : CardooCommand()
         object CycleStereoMode : CardooCommand()
         object NextItem : CardooCommand()
         object PrevItemOrSurround : CardooCommand()
