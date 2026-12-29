@@ -79,9 +79,17 @@ object CardooInputRouter {
     const val DECK_TILE_EXIT_VR = 13
     const val DECK_PAGE1_TILE_COUNT = 14
 
-    // Page 2 stub tiles (ready for Cycle 4 library browser without trapping the user).
+    // Page 2 Library Browser (4 sub-tabs + 8 item slots + 3 bottom nav = 15 tiles).
+    const val DECK_LIBRARY_ITEMS_PER_PAGE = 8
     const val DECK_TILE_BACK_PAGE1 = 100
     const val DECK_TILE_P2_RESUME = 101
+    const val DECK_TILE_P2_TAB_WORLDS = 102
+    const val DECK_TILE_P2_TAB_RIDES = 103
+    const val DECK_TILE_P2_TAB_MOVIES = 104
+    const val DECK_TILE_P2_PREV = 105
+    const val DECK_TILE_P2_NEXT = 106
+    const val DECK_TILE_P2_ITEM_BASE = 200
+    const val DECK_PAGE2_TILE_COUNT = 15
 
     private const val DECK_PAD_X = 24f
     private const val DECK_GRID_TOP = 84f
@@ -165,6 +173,43 @@ object CardooInputRouter {
         )
     }
 
+    enum class DeckLibraryTab {
+        WORLDS,
+        RIDES,
+        MOVIES,
+    }
+
+    enum class DeckLibraryStatus(val label: String) {
+        BUILT_IN("BUILT-IN"),
+        OFFLINE("OFFLINE"),
+        STREAM("STREAM"),
+        SYNC_PC("SYNC PC"),
+    }
+
+    enum class DeckLibraryItemKind {
+        WORLD,
+        EXPERIENCE_CURATED,
+        EXPERIENCE_EXTRA,
+        MOVIE_LOCAL,
+        MOVIE_REMOTE,
+    }
+
+    data class DeckWorldSummary(
+        val slug: String,
+        val title: String,
+    )
+
+    data class DeckLibraryEntry(
+        val id: String,
+        val title: String,
+        val status: DeckLibraryStatus,
+        val kind: DeckLibraryItemKind,
+        val isActive: Boolean = false,
+        val mediaFilename: String? = null,
+        val stereoMode: CinemaStereoMode = CinemaStereoMode.REALTIME_2D_TO_3D,
+        val expectedSizeBytes: Long = 0L,
+    )
+
     data class DeckRenderState(
         val page: Int = DECK_PAGE_CONTROL,
         val activePillar: ChaosPillar = ChaosPillar.LOOK,
@@ -173,6 +218,13 @@ object CardooInputRouter {
         val cinemaStereoLabel: String = "2D→3D",
         val reclineEnabled: Boolean = false,
         val cinemaPlaying: Boolean = false,
+        val libraryTab: DeckLibraryTab = DeckLibraryTab.WORLDS,
+        val libraryPage: Int = 0,
+        val libraryPageCount: Int = 1,
+        val worldCount: Int = 10,
+        val rideCount: Int = ExperienceCatalog.ALL_EXPERIENCES.size,
+        val movieCount: Int = 0,
+        val libraryPageItems: List<DeckLibraryEntry> = emptyList(),
     )
 
     data class DeckDwellSnapshot(
@@ -207,19 +259,225 @@ object CardooInputRouter {
         add(tile(DECK_TILE_EXIT_VR, 3, 2, colSpan = 2))
     }
 
-    val PAGE2_STUB_TILES: List<DeckTileBounds> = buildList {
+    val PAGE2_TILES: List<DeckTileBounds> = buildList {
         val colW = (DECK_TEX_WIDTH - 2f * DECK_PAD_X - (DECK_COLS - 1) * DECK_GAP) / DECK_COLS
         val rowH = (DECK_GRID_BOTTOM - DECK_GRID_TOP - (DECK_ROWS - 1) * DECK_GAP) / DECK_ROWS
-        val bottomTop = DECK_GRID_TOP + 3 * (rowH + DECK_GAP)
-        val bottomBtm = bottomTop + rowH
-        val midRight = DECK_PAD_X + 2f * colW + DECK_GAP
-        val rightStart = midRight + DECK_GAP
-        add(DeckTileBounds(DECK_TILE_BACK_PAGE1, DECK_PAGE_LIBRARY, DECK_PAD_X, bottomTop, midRight, bottomBtm))
-        add(DeckTileBounds(DECK_TILE_P2_RESUME, DECK_PAGE_LIBRARY, rightStart, bottomTop, DECK_TEX_WIDTH - DECK_PAD_X, bottomBtm))
+        fun tile(id: Int, row: Int, col: Int, colSpan: Int = 1): DeckTileBounds {
+            val l = DECK_PAD_X + col * (colW + DECK_GAP)
+            val t = DECK_GRID_TOP + row * (rowH + DECK_GAP)
+            val r = l + colSpan * colW + (colSpan - 1) * DECK_GAP
+            val b = t + rowH
+            return DeckTileBounds(id, DECK_PAGE_LIBRARY, l, t, r, b)
+        }
+        add(tile(DECK_TILE_P2_TAB_WORLDS, 0, 0))
+        add(tile(DECK_TILE_P2_TAB_RIDES, 0, 1))
+        add(tile(DECK_TILE_P2_TAB_MOVIES, 0, 2))
+        add(tile(DECK_TILE_BACK_PAGE1, 0, 3))
+        for (i in 0 until DECK_LIBRARY_ITEMS_PER_PAGE) {
+            add(tile(DECK_TILE_P2_ITEM_BASE + i, 1 + i / DECK_COLS, i % DECK_COLS))
+        }
+        add(tile(DECK_TILE_P2_PREV, 3, 0))
+        add(tile(DECK_TILE_P2_RESUME, 3, 1, colSpan = 2))
+        add(tile(DECK_TILE_P2_NEXT, 3, 3))
+    }
+
+    fun libraryPageCount(itemCount: Int): Int =
+        if (itemCount <= 0) 1 else (itemCount + DECK_LIBRARY_ITEMS_PER_PAGE - 1) / DECK_LIBRARY_ITEMS_PER_PAGE
+
+    fun sliceLibraryPage(items: List<DeckLibraryEntry>, page: Int): List<DeckLibraryEntry> {
+        if (items.isEmpty()) return emptyList()
+        val safePage = page.coerceIn(0, libraryPageCount(items.size) - 1)
+        val start = safePage * DECK_LIBRARY_ITEMS_PER_PAGE
+        val end = minOf(start + DECK_LIBRARY_ITEMS_PER_PAGE, items.size)
+        return items.subList(start, end)
+    }
+
+    fun buildLibraryEntries(
+        tab: DeckLibraryTab,
+        worlds: List<DeckWorldSummary>,
+        activeWorldSlug: String,
+        activePillar: ChaosPillar,
+        activeExperienceId: String,
+        activeCinemaMediaKey: String?,
+        localExperiences: List<LocalMovieItem>,
+        remoteExperiences: List<CompanionMediaItem>,
+        localMovies: List<LocalMovieItem>,
+        remoteMovies: List<CompanionMediaItem>,
+    ): List<DeckLibraryEntry> = when (tab) {
+        DeckLibraryTab.WORLDS -> worlds.map { w ->
+            DeckLibraryEntry(
+                id = w.slug,
+                title = w.title,
+                status = DeckLibraryStatus.BUILT_IN,
+                kind = DeckLibraryItemKind.WORLD,
+                isActive = w.slug == activeWorldSlug,
+            )
+        }
+        DeckLibraryTab.RIDES -> buildList {
+            val matchedLocalNames = mutableSetOf<String>()
+            val remoteExpByName = remoteExperiences.associateBy { it.filename.lowercase() }
+            for (exp in ExperienceCatalog.ALL_EXPERIENCES) {
+                val active = activePillar == ChaosPillar.EXPERIENCE && activeExperienceId == exp.id
+                if (exp.isBuiltInProcedural) {
+                    add(
+                        DeckLibraryEntry(
+                            id = exp.id,
+                            title = exp.title,
+                            status = DeckLibraryStatus.BUILT_IN,
+                            kind = DeckLibraryItemKind.EXPERIENCE_CURATED,
+                            isActive = active,
+                            stereoMode = exp.defaultStereoMode,
+                        ),
+                    )
+                    continue
+                }
+                val remote = ExperienceCatalog.matchCompanionItem(exp, remoteExperiences)
+                val local = ExperienceCatalog.matchLocalFileVerified(
+                    exp,
+                    localExperiences,
+                    preferredFilename = remote?.filename,
+                    expectedSizeBytes = remote?.sizeBytes ?: 0L,
+                )
+                if (local != null) {
+                    matchedLocalNames += local.videoFile.name.lowercase()
+                    add(
+                        DeckLibraryEntry(
+                            id = exp.id,
+                            title = exp.title,
+                            status = DeckLibraryStatus.OFFLINE,
+                            kind = DeckLibraryItemKind.EXPERIENCE_CURATED,
+                            isActive = active,
+                            mediaFilename = local.videoFile.name,
+                            stereoMode = local.detectedStereoMode,
+                            expectedSizeBytes = remote?.sizeBytes ?: 0L,
+                        ),
+                    )
+                } else if (remote != null) {
+                    add(
+                        DeckLibraryEntry(
+                            id = exp.id,
+                            title = exp.title,
+                            status = DeckLibraryStatus.STREAM,
+                            kind = DeckLibraryItemKind.EXPERIENCE_CURATED,
+                            isActive = active,
+                            mediaFilename = remote.filename,
+                            stereoMode = remote.stereoMode,
+                            expectedSizeBytes = remote.sizeBytes,
+                        ),
+                    )
+                } else {
+                    add(
+                        DeckLibraryEntry(
+                            id = exp.id,
+                            title = exp.title,
+                            status = DeckLibraryStatus.SYNC_PC,
+                            kind = DeckLibraryItemKind.EXPERIENCE_CURATED,
+                            isActive = active,
+                            stereoMode = exp.defaultStereoMode,
+                        ),
+                    )
+                }
+            }
+            for (extra in ExperienceCatalog.extraCompanionExperiences(remoteExperiences)) {
+                val key = extra.filename.lowercase()
+                val local = localExperiences.firstOrNull { it.videoFile.name.equals(extra.filename, ignoreCase = true) }
+                val active = activePillar == ChaosPillar.EXPERIENCE && activeExperienceId == extra.id
+                if (local != null && DownloadProgressFormatter.isExistingFileReady(true, local.sizeBytes, extra.sizeBytes)) {
+                    matchedLocalNames += key
+                    add(
+                        DeckLibraryEntry(
+                            id = extra.id,
+                            title = extra.title,
+                            status = DeckLibraryStatus.OFFLINE,
+                            kind = DeckLibraryItemKind.EXPERIENCE_EXTRA,
+                            isActive = active,
+                            mediaFilename = local.videoFile.name,
+                            stereoMode = local.detectedStereoMode,
+                            expectedSizeBytes = extra.sizeBytes,
+                        ),
+                    )
+                } else {
+                    add(
+                        DeckLibraryEntry(
+                            id = extra.id,
+                            title = extra.title,
+                            status = DeckLibraryStatus.STREAM,
+                            kind = DeckLibraryItemKind.EXPERIENCE_EXTRA,
+                            isActive = active,
+                            mediaFilename = extra.filename,
+                            stereoMode = extra.stereoMode,
+                            expectedSizeBytes = extra.sizeBytes,
+                        ),
+                    )
+                }
+            }
+            for (local in localExperiences) {
+                val key = local.videoFile.name.lowercase()
+                if (key in matchedLocalNames) continue
+                val remote = remoteExpByName[key]
+                if (!DownloadProgressFormatter.isExistingFileReady(true, local.sizeBytes, remote?.sizeBytes ?: 0L)) continue
+                matchedLocalNames += key
+                val id = "local:${local.videoFile.name}"
+                add(
+                    DeckLibraryEntry(
+                        id = id,
+                        title = local.title,
+                        status = DeckLibraryStatus.OFFLINE,
+                        kind = DeckLibraryItemKind.EXPERIENCE_EXTRA,
+                        isActive = activePillar == ChaosPillar.EXPERIENCE && activeExperienceId == id,
+                        mediaFilename = local.videoFile.name,
+                        stereoMode = local.detectedStereoMode,
+                        expectedSizeBytes = remote?.sizeBytes ?: 0L,
+                    ),
+                )
+            }
+        }
+        DeckLibraryTab.MOVIES -> buildList {
+            val remoteByName = remoteMovies.associateBy { it.filename.lowercase() }
+            val seen = mutableSetOf<String>()
+            for (local in localMovies) {
+                val key = local.videoFile.name.lowercase()
+                val remote = remoteByName[key]
+                if (!DownloadProgressFormatter.isExistingFileReady(true, local.sizeBytes, remote?.sizeBytes ?: 0L)) continue
+                seen += key
+                add(
+                    DeckLibraryEntry(
+                        id = "local:${local.videoFile.name}",
+                        title = local.title,
+                        status = DeckLibraryStatus.OFFLINE,
+                        kind = DeckLibraryItemKind.MOVIE_LOCAL,
+                        isActive = activePillar == ChaosPillar.CINEMA &&
+                            activeCinemaMediaKey != null &&
+                            activeCinemaMediaKey.equals(local.videoFile.name, ignoreCase = true),
+                        mediaFilename = local.videoFile.name,
+                        stereoMode = local.detectedStereoMode,
+                        expectedSizeBytes = remote?.sizeBytes ?: 0L,
+                    ),
+                )
+            }
+            for (remote in remoteMovies) {
+                val key = remote.filename.lowercase()
+                if (!seen.add(key)) continue
+                add(
+                    DeckLibraryEntry(
+                        id = remote.id,
+                        title = remote.title,
+                        status = DeckLibraryStatus.STREAM,
+                        kind = DeckLibraryItemKind.MOVIE_REMOTE,
+                        isActive = activePillar == ChaosPillar.CINEMA &&
+                            activeCinemaMediaKey != null &&
+                            activeCinemaMediaKey.equals(remote.filename, ignoreCase = true),
+                        mediaFilename = remote.filename,
+                        stereoMode = remote.stereoMode,
+                        expectedSizeBytes = remote.sizeBytes,
+                    ),
+                )
+            }
+        }
     }
 
     fun tilesForPage(page: Int): List<DeckTileBounds> =
-        if (page == DECK_PAGE_LIBRARY) PAGE2_STUB_TILES else PAGE1_TILES
+        if (page == DECK_PAGE_LIBRARY) PAGE2_TILES else PAGE1_TILES
 
     fun tileBoundsById(tileId: Int, page: Int): DeckTileBounds? =
         tilesForPage(page).firstOrNull { it.id == tileId }
@@ -229,6 +487,15 @@ object CardooInputRouter {
         val px = u * DECK_TEX_WIDTH.toFloat()
         val py = (1f - v) * DECK_TEX_HEIGHT.toFloat()
         return tilesForPage(page).firstOrNull { it.containsPx(px, py) }?.id ?: -1
+    }
+
+    fun hitTestDeckState(u: Float, v: Float, state: DeckRenderState): Int {
+        val raw = hitTestDeckUv(u, v, state.page)
+        if (state.page == DECK_PAGE_LIBRARY && raw >= DECK_TILE_P2_ITEM_BASE) {
+            val slot = raw - DECK_TILE_P2_ITEM_BASE
+            if (slot >= state.libraryPageItems.size) return -1
+        }
+        return raw
     }
 
     /**

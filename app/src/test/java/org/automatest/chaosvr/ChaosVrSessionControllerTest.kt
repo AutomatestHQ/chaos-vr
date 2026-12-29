@@ -323,4 +323,114 @@ class ChaosVrSessionControllerTest {
         assertFalse(s2.autoWalkEnabled)
         assertFalse(s2.diegeticMenuOpen)
     }
+
+    @Test
+    fun page2LibraryNavigationBtScrollAndLocalUpdatesWorkCleanly() {
+        fun remote(id: String, fn: String, title: String, kind: String, size: Long) =
+            org.automatest.chaosvr.media.CompanionMediaItem(id, fn, title, kind, "mp4", size, CinemaStereoMode.REALTIME_2D_TO_3D, false, 2, "/s/$fn", "/d/$fn", "abc", "")
+        fun local(title: String, fn: String, size: Long) =
+            org.automatest.chaosvr.media.LocalMovieItem(title, java.io.File("/tmp/$fn"), null, CinemaStereoMode.REALTIME_2D_TO_3D, size)
+
+        val s = ChaosVrSessionController()
+        val pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        val cfg = CompanionPairingConfig("192.168.100.25", 8765, pin, "0123456789abcdef0123456789abcdef")
+        s.setCompanionState(
+            cfg,
+            CompanionCatalog(
+                movies = listOf(
+                    remote("m1", "Alpha.mp4", "Alpha", "movies", 100L),
+                    remote("m2", "Beta.mp4", "Beta", "movies", 200L),
+                ),
+                experiences = listOf(
+                    remote("r11", "11-mars.360.mp4", "Mars Flight", "experiences", 500L),
+                    remote("r12", "12-moon.360.mp4", "Moon Hop", "experiences", 500L),
+                    remote("r13", "13-ring.360.mp4", "Saturn Ring", "experiences", 500L),
+                ),
+            ),
+        )
+        s.updateLocalLibraries(
+            movies = listOf(
+                local("Alpha", "alpha.mp4", 100L),
+                local("Gamma", "gamma.mp4", 150L),
+            ),
+            experiences = emptyList(),
+        )
+
+        // Default WORLDS (10 items -> 2 pages). BT Vol+/Vol- steps Page 1 <-> Page 2 (0) <-> Page 2 (1).
+        s.toggleDiegeticMenu()
+        assertEquals(CardooInputRouter.DeckLibraryTab.WORLDS, s.deckLibraryTab)
+        assertEquals(10, s.deckLibraryEntries().size)
+        assertEquals(2, s.deckLibraryPageCount())
+        assertEquals(CardooInputRouter.DECK_PAGE_LIBRARY to 0, s.stepDeckForward())
+        assertEquals(8, s.snapshotDeckRenderState().libraryPageItems.size)
+        assertEquals(CardooInputRouter.DECK_PAGE_LIBRARY to 1, s.stepDeckForward())
+        assertEquals(2, s.snapshotDeckRenderState().libraryPageItems.size)
+        assertEquals(CardooInputRouter.DECK_PAGE_CONTROL to 0, s.stepDeckForward())
+
+        assertEquals(CardooInputRouter.DECK_PAGE_LIBRARY to 1, s.stepDeckBackward())
+        assertEquals(CardooInputRouter.DECK_PAGE_LIBRARY to 0, s.stepDeckBackward())
+        assertEquals(CardooInputRouter.DECK_PAGE_CONTROL to 0, s.stepDeckBackward())
+
+        // RIDES (10 curated + 3 extras = 13 -> 2 pages).
+        s.selectDeckLibraryTab(CardooInputRouter.DeckLibraryTab.RIDES)
+        s.setDeckPage(CardooInputRouter.DECK_PAGE_LIBRARY)
+        val rideSnap0 = s.snapshotDeckRenderState()
+        assertEquals(10, rideSnap0.worldCount)
+        assertEquals(13, rideSnap0.rideCount)
+        assertEquals(3, rideSnap0.movieCount)
+        assertEquals(8, rideSnap0.libraryPageItems.size)
+        assertEquals(1, s.nextDeckLibraryPage())
+        assertEquals(5, s.deckLibraryPageItems().size)
+        assertEquals(0, s.prevDeckLibraryPage())
+
+        // Removing remote extras clamps deckLibraryPage back cleanly (multi-page shrink while on page 1/2).
+        s.selectDeckLibraryTab(CardooInputRouter.DeckLibraryTab.MOVIES)
+        s.updateLocalLibraries(
+            movies = (1..17).map { local("Mov $it", "mov-$it.mp4", 100L) },
+            experiences = emptyList(),
+        )
+        assertEquals(3, s.deckLibraryPageCount())
+        assertEquals(1, s.nextDeckLibraryPage())
+        assertEquals(2, s.nextDeckLibraryPage())
+        assertEquals(0, s.nextDeckLibraryPage())
+        assertEquals(2, s.prevDeckLibraryPage())
+        // Shrink 3 pages -> 2 pages via updateLocalLibraries while sitting on page index 2.
+        s.updateLocalLibraries(
+            movies = (1..9).map { local("Mov $it", "mov-$it.mp4", 100L) },
+            experiences = emptyList(),
+        )
+        assertEquals(2, s.deckLibraryPageCount())
+        assertEquals(1, s.deckLibraryPage)
+        // Shrink 2 pages -> 1 page via setCompanionState while sitting on page index 1.
+        s.updateLocalLibraries(emptyList(), emptyList())
+        s.setCompanionState(cfg, CompanionCatalog(movies = (1..10).map { remote("m$it", "m$it.mp4", "M$it", "movies", 100L) }, experiences = emptyList()))
+        assertEquals(1, s.nextDeckLibraryPage())
+        s.setCompanionState(cfg, CompanionCatalog(movies = listOf(remote("m1", "m1.mp4", "M1", "movies", 100L)), experiences = emptyList()))
+        assertEquals(1, s.deckLibraryPageCount())
+        assertEquals(0, s.deckLibraryPage)
+
+        // 0-item MOVIES tab: BT Vol+/Vol- and PREV/NEXT stay safely on page 0.
+        s.setCompanionState(cfg, CompanionCatalog(emptyList(), emptyList()))
+        s.setDeckPage(CardooInputRouter.DECK_PAGE_CONTROL)
+        assertEquals(CardooInputRouter.DECK_PAGE_LIBRARY to 0, s.stepDeckForward())
+        assertEquals(CardooInputRouter.DECK_PAGE_CONTROL to 0, s.stepDeckForward())
+        assertEquals(CardooInputRouter.DECK_PAGE_LIBRARY to 0, s.stepDeckBackward())
+        assertEquals(CardooInputRouter.DECK_PAGE_CONTROL to 0, s.stepDeckBackward())
+        assertEquals(0, s.nextDeckLibraryPage())
+        assertEquals(0, s.prevDeckLibraryPage())
+
+        // snapshotDeckRenderState skips heavy list build when Deck is closed or on Page 1 (verified on non-empty WORLDS tab).
+        s.selectDeckLibraryTab(CardooInputRouter.DeckLibraryTab.WORLDS)
+        s.setDeckPage(CardooInputRouter.DECK_PAGE_LIBRARY)
+        assertEquals(8, s.snapshotDeckRenderState().libraryPageItems.size)
+        assertEquals(CardooInputRouter.DECK_PAGE_CONTROL, s.setDeckPage(CardooInputRouter.DECK_PAGE_CONTROL))
+        assertEquals(0, s.deckLibraryPage)
+        assertTrue(s.snapshotDeckRenderState().libraryPageItems.isEmpty())
+        assertEquals(0, s.snapshotDeckRenderState().movieCount)
+        s.setDeckPage(CardooInputRouter.DECK_PAGE_LIBRARY)
+        s.closeDiegeticMenu()
+        assertEquals(CardooInputRouter.DECK_PAGE_CONTROL, s.deckPage)
+        assertEquals(0, s.deckLibraryPage)
+        assertTrue(s.snapshotDeckRenderState().libraryPageItems.isEmpty())
+    }
 }
