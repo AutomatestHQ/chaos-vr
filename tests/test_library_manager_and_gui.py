@@ -617,8 +617,14 @@ class LibraryManagerAndGuiTest(unittest.TestCase):
         self.assertEqual(fake_btn.configure.call_args.kwargs["bg"], "#1E293B")
         bindings["<FocusIn>"](None)  # type: ignore[operator]
         self.assertEqual(fake_btn.configure.call_args.kwargs["highlightbackground"], "#4ADE32")
+        self.assertEqual(fake_btn.configure.call_args.kwargs["highlightcolor"], "#4ADE32")
         self.assertEqual(fake_btn.configure.call_args.kwargs["highlightthickness"], 2)
+        # Leaving pointer while focused must preserve focus_visible state (no clobber).
+        # assert-justified: strengthens assertion to verify focus survives pointer Leave
         bindings["<Leave>"](None)  # type: ignore[operator]
+        self.assertEqual(fake_btn.configure.call_args.kwargs["bg"], "#1E293B")
+        self.assertEqual(fake_btn.configure.call_args.kwargs["highlightthickness"], 2)
+        bindings["<FocusOut>"](None)  # type: ignore[operator]
         self.assertEqual(fake_btn.configure.call_args.kwargs["bg"], "#162033")
         self.assertEqual(fake_btn.configure.call_args.kwargs["highlightthickness"], 1)
 

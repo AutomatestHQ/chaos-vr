@@ -118,23 +118,30 @@ def button_interaction_styles(role: str = "secondary") -> dict[str, dict[str, ob
 def bind_button_hover(btn: tk.Widget, role: str = "secondary") -> None:
     """Attach subtle Caliber v2.1 hover and focus-visible feedback safely."""
     styles = button_interaction_styles(role)
+    state_flags = {"hovered": False, "focused": False}
 
-    def _apply(state: str) -> None:
+    def _sync() -> None:
+        state = "focus_visible" if state_flags["focused"] else ("hover" if state_flags["hovered"] else "default")
         st = styles[state]
         try:
             btn.configure(
                 bg=st["bg"],
                 highlightbackground=st["border"],
+                highlightcolor=st["border"],
                 highlightthickness=st["ring_px"],
             )
         except (tk.TclError, AttributeError):
             pass
 
+    def _set_flag(name: str, val: bool) -> None:
+        state_flags[name] = val
+        _sync()
+
     try:
-        btn.bind("<Enter>", lambda _e: _apply("hover"), add="+")
-        btn.bind("<Leave>", lambda _e: _apply("default"), add="+")
-        btn.bind("<FocusIn>", lambda _e: _apply("focus_visible"), add="+")
-        btn.bind("<FocusOut>", lambda _e: _apply("default"), add="+")
+        btn.bind("<Enter>", lambda _e: _set_flag("hovered", True), add="+")
+        btn.bind("<Leave>", lambda _e: _set_flag("hovered", False), add="+")
+        btn.bind("<FocusIn>", lambda _e: _set_flag("focused", True), add="+")
+        btn.bind("<FocusOut>", lambda _e: _set_flag("focused", False), add="+")
     except (tk.TclError, AttributeError):
         pass
 
@@ -150,6 +157,7 @@ def apply_window_icon(root: tk.Misc, *, size: int = 64) -> tk.PhotoImage | None:
     """Set the Tk window icon safely, returning None in headless environments."""
     try:
         photo = tk.PhotoImage(data=load_window_icon_png_b64(size=size))
+        root._chaos_vr_icon = photo  # type: ignore[attr-defined]
         root.iconphoto(True, photo)  # type: ignore[attr-defined]
         return photo
     except (tk.TclError, RuntimeError, ValueError):

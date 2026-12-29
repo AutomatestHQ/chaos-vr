@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- SPDX-License-Identifier: MIT -->
-<resources>
+<resources xmlns:tools="http://schemas.android.com/tools">
     <string name="app_name">Chaos VR</string>
-    <string name="subtitle_offline">Offline Family VR Cinema &amp; Clean-Room Worlds</string>
-    <string name="safety_badge">Kid Safety: 5s Shield • 20–20–20 Emerald Timer • 82 dBA Cap</string>
+    <string name="subtitle_offline" tools:ignore="UnusedResources">Offline Family VR Cinema &amp; Clean-Room Worlds</string>
+    <string name="safety_badge" tools:ignore="UnusedResources">Kid Safety: 5s Shield • 20-20-20 Emerald Timer • 82 dBA Cap</string>
 
     <!-- Bastion HUD -->
     <string name="bastion_stats_initial">Walls: 0  Beacons: 0  Shards: 0</string>

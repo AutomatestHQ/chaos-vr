@@ -199,7 +199,6 @@ class KidHubOverlay(
 
         val brandStack = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            contentDescription = context.getString(R.string.subtitle_offline)
             val p = (10f * density).toInt()
             setPadding(p, (2f * density).toInt(), (10f * density).toInt(), (2f * density).toInt())
             background = roundCard(Color.argb(220, 22, 32, 51), "#293548", 16f, 1f)

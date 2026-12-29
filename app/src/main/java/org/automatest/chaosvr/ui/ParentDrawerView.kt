@@ -44,7 +44,6 @@ class ParentDrawerView(
         val card = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            contentDescription = context.getString(R.string.safety_badge)
             val cpH = (18f * density).toInt()
             val cpV = (14f * density).toInt()
             setPadding(cpH, cpV, cpH, cpV)
