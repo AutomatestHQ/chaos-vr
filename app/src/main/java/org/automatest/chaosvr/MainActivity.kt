@@ -41,7 +41,12 @@ import org.automatest.chaosvr.media.DownloadProgressFormatter
 import org.automatest.chaosvr.media.DownloadProgressSnapshot
 import org.automatest.chaosvr.media.ExperienceCatalog
 import org.automatest.chaosvr.media.LocalMovieItem
+import org.automatest.chaosvr.media.MediaPlaybackPolicy
 import org.automatest.chaosvr.media.PinnedHttpsMediaDataSource
+import org.automatest.chaosvr.media.PlaybackStreamMode
+import org.automatest.chaosvr.media.SubtitleFormat
+import org.automatest.chaosvr.media.SubtitleTrackEngine
+import org.automatest.chaosvr.media.UniversalMediaFormatRegistry
 import org.automatest.chaosvr.media.VrExperienceItem
 import org.automatest.chaosvr.safety.RestMode
 import org.automatest.chaosvr.safety.ShieldState
@@ -220,6 +225,42 @@ class MainActivity : Activity() {
         }
     }
 
+    private var activeSubtitleCycleIdx: Int = -1
+    private var activeRemoteSubtitleItem: CompanionMediaItem? = null
+    private var activeLocalSubtitleMovie: LocalMovieItem? = null
+    private val subtitleReqToken = java.util.concurrent.atomic.AtomicLong(0L)
+
+    private fun resetCinemaMediaExtras(
+        remoteItem: CompanionMediaItem? = null,
+        localItem: LocalMovieItem? = null,
+        metadataRotationDeg: Int = 0,
+        audioLabel: String = "AUTO",
+    ) {
+        subtitleReqToken.incrementAndGet()
+        activeRemoteSubtitleItem = remoteItem
+        activeLocalSubtitleMovie = localItem
+        activeSubtitleCycleIdx = -1
+        session.resetCinemaRotationDeg()
+        session.setCinemaTrackLabels(audioLabel = audioLabel, subtitleLabel = "OFF")
+        if (::renderer.isInitialized) {
+            renderer.cinemaMetadataRotationDeg = metadataRotationDeg
+            renderer.cinemaManualRotationDeg = 0
+            renderer.setActiveSubtitleText("")
+        }
+    }
+
+    private val subtitleTickRunnable = object : Runnable {
+        override fun run() {
+            if (::renderer.isInitialized && ::moviePlayer.isInitialized && moviePlayer.isPlaying()) {
+                val text = if (session.cinemaSubtitlesEnabled) moviePlayer.activeSubtitleCueText() else ""
+                renderer.setActiveSubtitleText(text)
+                handler.postDelayed(this, 200L)
+            } else if (::renderer.isInitialized) {
+                renderer.setActiveSubtitleText("")
+            }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableImmersiveSticky()
@@ -235,6 +276,12 @@ class MainActivity : Activity() {
                 if (isFinishing || isDestroyed || playbackEpoch.get() != stateEpoch) return@runOnUiThread
                 session.updateCinemaPlayback(playing, title, channels)
                 renderer.cinemaPlayingVideo = playing
+                handler.removeCallbacks(subtitleTickRunnable)
+                if (playing) {
+                    handler.post(subtitleTickRunnable)
+                } else {
+                    renderer.setActiveSubtitleText("")
+                }
                 syncDeckStateToRenderer()
                 syncKeepScreenOn()
                 if (playing && ::hubOverlay.isInitialized) {
@@ -244,6 +291,35 @@ class MainActivity : Activity() {
         }.apply {
             onVideoSizeChanged = { width, height ->
                 renderer.requestVideoFboResize(width, height)
+                renderer.cinemaVideoWidth = width
+                renderer.cinemaVideoHeight = height
+            }
+            onVideoMetadataChanged = { width, height, rotDeg ->
+                renderer.cinemaVideoWidth = width
+                renderer.cinemaVideoHeight = height
+                renderer.cinemaMetadataRotationDeg = rotDeg
+            }
+            onFallbackModeChanged = { mode, title ->
+                val fbEpoch = playbackEpoch.get()
+                runOnUiThread {
+                    if (isFinishing || isDestroyed || playbackEpoch.get() != fbEpoch) return@runOnUiThread
+                    if (::renderer.isInitialized) {
+                        renderer.showToast("STREAM: ${mode.queryValue.uppercase()}")
+                        if (::hubOverlay.isInitialized) {
+                            hubOverlay.showHint("Switching $title to ${mode.queryValue.uppercase()} stream...")
+                        }
+                    }
+                }
+            }
+            onAudioLabelChanged = { label ->
+                val audioEpoch = playbackEpoch.get()
+                runOnUiThread {
+                    if (isFinishing || isDestroyed || playbackEpoch.get() != audioEpoch) return@runOnUiThread
+                    session.setCinemaTrackLabels(audioLabel = label)
+                    if (::hubOverlay.isInitialized) {
+                        syncHubData()
+                    }
+                }
             }
             onError = { what, extra ->
                 val errorEpoch = playbackEpoch.get()
@@ -475,6 +551,29 @@ class MainActivity : Activity() {
                     syncHubData()
                 }
             },
+            onRotateCinema = {
+                val deg = session.cycleCinemaRotationDeg()
+                renderer.cinemaManualRotationDeg = deg
+                renderer.showToast("ROTATE ${deg}°")
+                syncHubData()
+            },
+            onCycleAudioTrack = {
+                val label = moviePlayer.cycleAudioTrack()
+                session.setCinemaTrackLabels(audioLabel = label)
+                renderer.showToast("AUDIO: $label")
+                syncHubData()
+            },
+            onCycleSubtitleTrack = {
+                cycleSubtitleTrack()
+            },
+            onChapterStep = { next ->
+                val chTitle = moviePlayer.jumpToChapter(next)
+                if (chTitle != null) {
+                    persistCurrentMovieResume()
+                    renderer.showToast(chTitle)
+                    syncHubData()
+                }
+            },
             onPlayVr = { enterVrModeForActivePillar() },
             onToggleExplore = { audioEngine.playWorldSwitch() },
             onRecenter = {
@@ -579,6 +678,7 @@ class MainActivity : Activity() {
         syncKeepScreenOn(forceClear = true)
         displayManager?.unregisterDisplayListener(displayListener)
         handler.removeCallbacks(sessionTickRunnable)
+        handler.removeCallbacks(subtitleTickRunnable)
         handler.removeCallbacks(holdTickRunnable)
         handler.removeCallbacks(clearAbortFlashRunnable)
         handler.removeCallbacks(pendingSingleTapRunnable)
@@ -634,6 +734,7 @@ class MainActivity : Activity() {
         session.selectPillar(ChaosPillar.CINEMA)
         session.setCinemaStereoMode(CinemaLibraryManager.detectStereoMode(name))
         session.setActiveCinemaMediaKey(name)
+        resetCinemaMediaExtras()
         syncCinemaParamsToRenderer()
         moviePlayer.looping = false
         moviePlayer.setRoomPreset(session.cinemaSurroundPreset)
@@ -1213,7 +1314,9 @@ class MainActivity : Activity() {
     private fun stopActiveMediaPlayback() {
         persistCurrentMovieResume()
         clearPendingScrub()
+        handler.removeCallbacks(subtitleTickRunnable)
         session.setActiveCinemaMediaKey(null)
+        resetCinemaMediaExtras()
         playbackEpoch.incrementAndGet()
         if (::moviePlayer.isInitialized) {
             moviePlayer.looping = false
@@ -1235,6 +1338,7 @@ class MainActivity : Activity() {
             enterVrModeForActivePillar(localFileOverride = localExtra.videoFile)
         }
         session.setCinemaStereoMode(localExtra.detectedStereoMode)
+        resetCinemaMediaExtras(localItem = localExtra)
         syncCinemaParamsToRenderer()
         moviePlayer.looping = true
         moviePlayer.setRoomPreset(session.cinemaSurroundPreset)
@@ -1611,6 +1715,7 @@ class MainActivity : Activity() {
                 enterVrModeForActivePillar(localFileOverride = local.videoFile)
             }
             session.setCinemaStereoMode(local.detectedStereoMode)
+            resetCinemaMediaExtras(localItem = local)
             syncCinemaParamsToRenderer()
             moviePlayer.looping = true
             moviePlayer.setRoomPreset(session.cinemaSurroundPreset)
@@ -1652,18 +1757,165 @@ class MainActivity : Activity() {
         }
         session.setCinemaStereoMode(item.stereoMode)
         session.setActiveCinemaMediaKey(if (isMovie) item.filename else null)
+        val hdrPolicy = MediaPlaybackPolicy.resolveHdrPolicy(Build.VERSION.SDK_INT, item.hdrFormat)
+        val startMode = MediaPlaybackPolicy.initialStreamMode(item.recommendedMode, hdrPolicy)
+        resetCinemaMediaExtras(
+            remoteItem = item,
+            metadataRotationDeg = if (startMode == PlaybackStreamMode.TRANSCODE) 0 else item.rotationDeg,
+            audioLabel = item.audioTracks.firstOrNull()?.displayLabel() ?: "AUTO",
+        )
         syncCinemaParamsToRenderer()
         moviePlayer.looping = !isMovie
         moviePlayer.setRoomPreset(session.cinemaSurroundPreset)
-        val started = moviePlayer.openAndPlayStream(
-            dataSourceFactory = { PinnedHttpsMediaDataSource(client, item.streamPath, item.sizeBytes) },
-            title = item.title,
+        val started = moviePlayer.openAndPlayCompanion(
+            client = client,
+            item = item,
             startPositionMs = if (isMovie) session.resumePositionFor(item.filename) else 0L,
         )
         if (!started) {
             handlePlaybackFailure(item.title, "STREAM_FAILED")
         }
         return started
+    }
+
+    private fun cycleSubtitleTrack() {
+        val remote = activeRemoteSubtitleItem
+        val local = activeLocalSubtitleMovie
+        val client = companionClient
+        if (remote != null && client != null && remote.subtitleTracks.isNotEmpty()) {
+            val nextIdx = activeSubtitleCycleIdx + 1
+            if (nextIdx >= remote.subtitleTracks.size) {
+                subtitleReqToken.incrementAndGet()
+                activeSubtitleCycleIdx = -1
+                moviePlayer.setSubtitleTrack(null)
+                renderer.setActiveSubtitleText("")
+                session.setCinemaTrackLabels(subtitleLabel = "OFF")
+                renderer.showToast("SUBS: OFF")
+                syncHubData()
+                return
+            }
+            val sub = remote.subtitleTracks[nextIdx]
+            activeSubtitleCycleIdx = nextIdx
+            if (sub.fetchPath.isBlank()) {
+                subtitleReqToken.incrementAndGet()
+                moviePlayer.setSubtitleTrack(null)
+                renderer.setActiveSubtitleText("")
+                session.setCinemaTrackLabels(subtitleLabel = "OFF")
+                syncHubData()
+                return
+            }
+            val loadEpoch = playbackEpoch.get()
+            val reqToken = subtitleReqToken.incrementAndGet()
+            session.setCinemaTrackLabels(subtitleLabel = sub.displayLabel())
+            renderer.showToast("SUBS: ${sub.displayLabel()}")
+            syncHubData()
+            Thread {
+                val parsed = try {
+                    val vtt = client.fetchSubtitleWebVtt(sub.fetchPath)
+                    SubtitleTrackEngine.parse(vtt, SubtitleFormat.VTT, distanceM = 2.6f)
+                } catch (_: Throwable) {
+                    null
+                }
+                runOnUiThread {
+                    if (isFinishing || isDestroyed ||
+                        playbackEpoch.get() != loadEpoch ||
+                        subtitleReqToken.get() != reqToken
+                    ) {
+                        return@runOnUiThread
+                    }
+                    if (parsed != null) {
+                        moviePlayer.setSubtitleTrack(parsed)
+                    } else {
+                        activeSubtitleCycleIdx = -1
+                        moviePlayer.setSubtitleTrack(null)
+                        renderer.setActiveSubtitleText("")
+                        session.setCinemaTrackLabels(subtitleLabel = "OFF")
+                        syncHubData()
+                    }
+                }
+            }.apply { isDaemon = true; start() }
+            return
+        }
+        if (local != null && local.subtitleSidecars.isNotEmpty()) {
+            val nextIdx = activeSubtitleCycleIdx + 1
+            if (nextIdx >= local.subtitleSidecars.size) {
+                subtitleReqToken.incrementAndGet()
+                activeSubtitleCycleIdx = -1
+                moviePlayer.setSubtitleTrack(null)
+                renderer.setActiveSubtitleText("")
+                session.setCinemaTrackLabels(subtitleLabel = "OFF")
+                renderer.showToast("SUBS: OFF")
+                syncHubData()
+                return
+            }
+            val file = local.subtitleSidecars[nextIdx]
+            activeSubtitleCycleIdx = nextIdx
+            val loadEpoch = playbackEpoch.get()
+            val reqToken = subtitleReqToken.incrementAndGet()
+            val suffix = file.nameWithoutExtension.substringAfterLast('.', "")
+            val label = if (suffix.length in 2..3 && suffix.all { it in 'a'..'z' || it in 'A'..'Z' }) {
+                suffix.uppercase()
+            } else {
+                "SUB ${nextIdx + 1}"
+            }
+            session.setCinemaTrackLabels(subtitleLabel = label)
+            renderer.showToast("SUBS: $label")
+            syncHubData()
+            val movieDir = local.videoFile.parentFile
+            Thread {
+                val parsed = try {
+                    val maxBytes = CompanionLanClient.MAX_SUBTITLE_BYTES
+                    val path = file.toPath()
+                    val sameParent = movieDir != null && file.canonicalFile.parentFile == movieDir.canonicalFile
+                    if (!sameParent || java.nio.file.Files.isSymbolicLink(path) || !file.isFile) {
+                        null
+                    } else {
+                        val out = java.io.ByteArrayOutputStream()
+                        file.inputStream().use { input ->
+                            val buf = ByteArray(16 * 1024)
+                            var total = 0
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n <= 0) break
+                                total += n
+                                if (total > maxBytes) {
+                                    throw java.io.IOException("Subtitle sidecar exceeds 2 MB limit")
+                                }
+                                out.write(buf, 0, n)
+                            }
+                        }
+                        val text = out.toByteArray().toString(Charsets.UTF_8)
+                        val fmt = when (file.extension.lowercase()) {
+                            "vtt" -> SubtitleFormat.VTT
+                            "ass", "ssa" -> SubtitleFormat.ASS
+                            else -> SubtitleFormat.SRT
+                        }
+                        SubtitleTrackEngine.parse(text, fmt, distanceM = 2.6f)
+                    }
+                } catch (_: Throwable) {
+                    null
+                }
+                runOnUiThread {
+                    if (isFinishing || isDestroyed ||
+                        playbackEpoch.get() != loadEpoch ||
+                        subtitleReqToken.get() != reqToken
+                    ) {
+                        return@runOnUiThread
+                    }
+                    if (parsed != null) {
+                        moviePlayer.setSubtitleTrack(parsed)
+                    } else {
+                        activeSubtitleCycleIdx = -1
+                        moviePlayer.setSubtitleTrack(null)
+                        renderer.setActiveSubtitleText("")
+                        session.setCinemaTrackLabels(subtitleLabel = "OFF")
+                        syncHubData()
+                    }
+                }
+            }.apply { isDaemon = true; start() }
+            return
+        }
+        renderer.showToast("NO SUBTITLES")
     }
 
     private fun handlePlaybackFailure(title: String?, reasonTag: String) {
@@ -2215,6 +2467,9 @@ class MainActivity : Activity() {
             resumePositionsMs = session.cinemaResumePositionsMs,
             companionClient = companionClient,
             failedDownloads = errorsSnapshot,
+            rotationDeg = session.cinemaManualRotationDeg,
+            audioLabel = session.cinemaAudioTrackLabel,
+            subtitleLabel = session.cinemaSubtitleTrackLabel,
         )
         if (::moviePlayer.isInitialized) {
             val nowNs = System.nanoTime()
@@ -2233,7 +2488,8 @@ class MainActivity : Activity() {
     private fun launchMoviePicker() {
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
-            type = "video/*"
+            type = "*/*"
+            putExtra(Intent.EXTRA_MIME_TYPES, UniversalMediaFormatRegistry.buildDocumentPickerMimeTypes())
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         try {
@@ -2256,6 +2512,7 @@ class MainActivity : Activity() {
         }
         session.setCinemaStereoMode(item.detectedStereoMode)
         session.setActiveCinemaMediaKey(item.videoFile.name)
+        resetCinemaMediaExtras(localItem = item)
         syncCinemaParamsToRenderer()
         moviePlayer.looping = false
         moviePlayer.setRoomPreset(session.cinemaSurroundPreset)
@@ -2284,6 +2541,7 @@ class MainActivity : Activity() {
         renderer.cinemaInterpEnabled = session.cinemaInterpEnabled
         renderer.cinemaParallaxDeg = session.parallaxDeg
         renderer.cinemaImmersiveFullscreen = session.cinemaImmersiveFullscreen
+        renderer.cinemaManualRotationDeg = session.cinemaManualRotationDeg
         renderer.gazeRecenterEnabled = session.gazeRecenterEnabled
         if (::imuDriver.isInitialized) {
             imuDriver.setReclineMode(session.cinemaReclineMode && session.activePillar == ChaosPillar.CINEMA)

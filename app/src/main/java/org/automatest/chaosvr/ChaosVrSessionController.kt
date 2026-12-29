@@ -119,6 +119,14 @@ class ChaosVrSessionController {
         private set
     var cinemaImmersiveFullscreen: Boolean = false
         private set
+    var cinemaManualRotationDeg: Int = 0
+        private set
+    var cinemaSubtitlesEnabled: Boolean = true
+        private set
+    var cinemaAudioTrackLabel: String = "AUTO"
+        private set
+    var cinemaSubtitleTrackLabel: String = "OFF"
+        private set
     private val resumeLock = Any()
     var preparedLocalMovies: Set<String> = emptySet()
         private set
@@ -640,6 +648,25 @@ class ChaosVrSessionController {
     fun toggleCinemaImmersiveFullscreen(): Boolean {
         cinemaImmersiveFullscreen = !cinemaImmersiveFullscreen
         return cinemaImmersiveFullscreen
+    }
+
+    fun cycleCinemaRotationDeg(): Int {
+        cinemaManualRotationDeg = (cinemaManualRotationDeg + 90) % 360
+        return cinemaManualRotationDeg
+    }
+
+    fun resetCinemaRotationDeg() {
+        cinemaManualRotationDeg = 0
+    }
+
+    fun toggleCinemaSubtitles(): Boolean {
+        cinemaSubtitlesEnabled = !cinemaSubtitlesEnabled
+        return cinemaSubtitlesEnabled
+    }
+
+    fun setCinemaTrackLabels(audioLabel: String? = null, subtitleLabel: String? = null) {
+        if (audioLabel != null) cinemaAudioTrackLabel = audioLabel.ifBlank { "AUTO" }
+        if (subtitleLabel != null) cinemaSubtitleTrackLabel = subtitleLabel.ifBlank { "OFF" }
     }
 
     fun prepareLocalMovieProfile(detectedMode: CinemaStereoMode, localFileKey: String? = null) {

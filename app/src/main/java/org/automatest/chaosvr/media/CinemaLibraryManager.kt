@@ -27,6 +27,7 @@ data class LocalMovieItem(
     val sidecarFile: File?,
     val detectedStereoMode: CinemaStereoMode,
     val sizeBytes: Long,
+    val subtitleSidecars: List<File> = emptyList(),
 )
 
 /**
@@ -34,10 +35,8 @@ data class LocalMovieItem(
  * (zero READ_EXTERNAL_STORAGE / MANAGE_EXTERNAL_STORAGE permissions, 100% COPPA safe).
  */
 object CinemaLibraryManager {
-    val SUPPORTED_EXTENSIONS: Set<String> = setOf(
-        "mp4", "mkv", "webm", "m4v", "mov", "avi", "ts", "m2ts",
-        "flv", "3gp", "wmv", "mpg", "mpeg", "ogv",
-    )
+    val SUPPORTED_EXTENSIONS: Set<String> = UniversalMediaFormatRegistry.VIDEO_EXTENSIONS
+    private val TEXT_SUBTITLE_EXTS: Set<String> = setOf("srt", "ass", "ssa", "vtt")
 
     fun detectStereoMode(fileName: String): CinemaStereoMode {
         val lower = fileName.lowercase()
@@ -100,13 +99,22 @@ object CinemaLibraryManager {
         val sidecarsByBase = files
             .filter { it.isFile && it.extension.equals("cvr3d", ignoreCase = true) }
             .associateBy { normalizeStem(it.nameWithoutExtension) }
+        val subtitleFiles = files
+            .filter { it.isFile && it.extension.lowercase() in TEXT_SUBTITLE_EXTS }
+            .sortedBy { it.name.lowercase() }
 
-        return files
+        val videoFiles = files
             .filter { it.isFile && it.extension.lowercase() in SUPPORTED_EXTENSIONS }
             .sortedBy { it.name.lowercase() }
+        val otherVideoStems = videoFiles
+            .flatMap { listOf(it.nameWithoutExtension.lowercase(), normalizeStem(it.nameWithoutExtension).lowercase()) }
+            .toSet()
+
+        return videoFiles
             .map { video ->
                 val baseKey = normalizeStem(video.nameWithoutExtension)
                 val sidecar = sidecarsByBase[baseKey] ?: sidecarsByBase[video.nameWithoutExtension]
+                val matchingSubs = findSubtitleSidecars(video, subtitleFiles, otherVideoStems)
                 val cleanTitle = baseKey.replace('_', ' ').replace('-', ' ').replace('.', ' ')
                     .replace(Regex("\\s+"), " ").trim().ifEmpty { video.name }
                 LocalMovieItem(
@@ -115,8 +123,35 @@ object CinemaLibraryManager {
                     sidecarFile = sidecar,
                     detectedStereoMode = detectStereoMode(video.name),
                     sizeBytes = video.length(),
+                    subtitleSidecars = matchingSubs,
                 )
             }
+    }
+
+    fun findSubtitleSidecars(
+        videoFile: File,
+        candidateSubtitles: List<File>? = null,
+        siblingVideoStems: Set<String>? = null,
+    ): List<File> {
+        val siblings = candidateSubtitles ?: (videoFile.parentFile?.listFiles()?.toList().orEmpty())
+            .filter { it.isFile && it.extension.lowercase() in TEXT_SUBTITLE_EXTS }
+            .sortedBy { it.name.lowercase() }
+        val exactStem = videoFile.nameWithoutExtension.lowercase()
+        val normStem = normalizeStem(videoFile.nameWithoutExtension).lowercase()
+        val allVideoStems = siblingVideoStems ?: (videoFile.parentFile?.listFiles()?.toList().orEmpty())
+            .filter { it.isFile && it.extension.lowercase() in SUPPORTED_EXTENSIONS }
+            .flatMap { listOf(it.nameWithoutExtension.lowercase(), normalizeStem(it.nameWithoutExtension).lowercase()) }
+            .toSet()
+        val otherStems = allVideoStems.filter { it != exactStem && it != normStem && it.length > normStem.length }
+        return siblings.filter { sub ->
+            val subStem = sub.nameWithoutExtension.lowercase()
+            val matchesThis = subStem == exactStem ||
+                subStem == normStem ||
+                subStem.startsWith("$exactStem.") ||
+                subStem.startsWith("$normStem.")
+            if (!matchesThis) return@filter false
+            otherStems.none { other -> subStem == other || subStem.startsWith("$other.") }
+        }
     }
 
     private fun normalizeStem(stem: String): String {
