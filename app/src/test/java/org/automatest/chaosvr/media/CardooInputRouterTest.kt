@@ -68,8 +68,8 @@ class CardooInputRouterTest {
     }
 
     @Test
-    fun debouncesKeysSuppressesRepeatsAndDetectsHeadsetHookDoubleClick() {
-        val d = CardooInputRouter.CardooKeyDebouncer(minKeyIntervalMs = 180L, doubleClickWindowMs = 450L)
+    fun debouncesKeysSuppressesRepeatsAndRoutesHeadsetHookWithoutDeadDoubleClick() {
+        val d = CardooInputRouter.CardooKeyDebouncer(minKeyIntervalMs = 180L)
 
         // Repeat events always suppressed.
         assertEquals(
@@ -91,30 +91,34 @@ class CardooInputRouterTest {
             d.routeKeyDown(ChaosPillar.CINEMA, CardooInputRouter.KEY_VOLUME_DOWN, repeatCount = 0, nowMs = 1200L),
         )
 
-        // HEADSETHOOK single click opens menu; contact bounce (<35ms) ignored; rapid 2nd click toggles FULL 3D/HALL.
+        // HEADSETHOOK opens Deck when closed, debounces contact bounce (<180ms), and selects gazed tile when open.
         d.reset()
         assertEquals(
             CardooInputRouter.CardooCommand.ToggleDiegeticMenu,
-            d.routeKeyDown(ChaosPillar.CINEMA, CardooInputRouter.KEY_HEADSETHOOK, repeatCount = 0, nowMs = 2000L),
+            d.routeKeyDown(ChaosPillar.CINEMA, CardooInputRouter.KEY_HEADSETHOOK, repeatCount = 0, nowMs = 2000L, deckOpen = false),
         )
         assertEquals(
             CardooInputRouter.CardooCommand.None,
-            d.routeKeyDown(ChaosPillar.CINEMA, CardooInputRouter.KEY_HEADSETHOOK, repeatCount = 0, nowMs = 2020L),
+            d.routeKeyDown(ChaosPillar.CINEMA, CardooInputRouter.KEY_HEADSETHOOK, repeatCount = 0, nowMs = 2020L, deckOpen = false),
         )
         assertEquals(
-            CardooInputRouter.CardooCommand.ToggleCinemaViewMode,
-            d.routeKeyDown(ChaosPillar.CINEMA, CardooInputRouter.KEY_HEADSETHOOK, repeatCount = 0, nowMs = 2160L),
+            CardooInputRouter.CardooCommand.None,
+            d.routeKeyDown(ChaosPillar.CINEMA, CardooInputRouter.KEY_HEADSETHOOK, repeatCount = 0, nowMs = 2160L, deckOpen = true),
+        )
+        assertEquals(
+            CardooInputRouter.CardooCommand.DeckSelectGazed,
+            d.routeKeyDown(ChaosPillar.CINEMA, CardooInputRouter.KEY_HEADSETHOOK, repeatCount = 0, nowMs = 2190L, deckOpen = true),
         )
 
-        // Expired double-click window starts fresh as ToggleDiegeticMenu.
+        // Second tap after deck closes always routes to ToggleDiegeticMenu (never unreachable ToggleCinemaViewMode).
         d.reset()
         assertEquals(
             CardooInputRouter.CardooCommand.ToggleDiegeticMenu,
-            d.routeKeyDown(ChaosPillar.CINEMA, CardooInputRouter.KEY_HEADSETHOOK, repeatCount = 0, nowMs = 3000L),
+            d.routeKeyDown(ChaosPillar.CINEMA, CardooInputRouter.KEY_HEADSETHOOK, repeatCount = 0, nowMs = 3000L, deckOpen = false),
         )
         assertEquals(
             CardooInputRouter.CardooCommand.ToggleDiegeticMenu,
-            d.routeKeyDown(ChaosPillar.CINEMA, CardooInputRouter.KEY_HEADSETHOOK, repeatCount = 0, nowMs = 3600L),
+            d.routeKeyDown(ChaosPillar.CINEMA, CardooInputRouter.KEY_HEADSETHOOK, repeatCount = 0, nowMs = 3250L, deckOpen = false),
         )
     }
 
@@ -567,19 +571,18 @@ class CardooInputRouterTest {
             CardooInputRouter.CardooCommand.None,
             CardooInputRouter.routeKeyDown(ChaosPillar.LOOK, 999, deckOpen = true),
         )
-        // HEADSETHOOK open -> non-key close (clearPendingDoubleClick) -> reopen within 450ms stays ToggleDiegeticMenu.
+        // HEADSETHOOK open -> close -> reopen within 450ms stays ToggleDiegeticMenu (no dead double-click state).
         deb.reset()
         assertEquals(
             CardooInputRouter.CardooCommand.ToggleDiegeticMenu,
             deb.routeKeyDown(ChaosPillar.CINEMA, CardooInputRouter.KEY_HEADSETHOOK, 0, 2000L, deckOpen = false),
         )
-        deb.clearPendingDoubleClick()
         assertEquals(
             CardooInputRouter.CardooCommand.ToggleDiegeticMenu,
             deb.routeKeyDown(ChaosPillar.CINEMA, CardooInputRouter.KEY_HEADSETHOOK, 0, 2250L, deckOpen = false),
         )
 
-        // Transitioning deckOpen true -> false also clears pending double-click state automatically.
+        // Deck open -> navigate -> deck close -> HEADSETHOOK also cleanly routes to ToggleDiegeticMenu.
         deb.reset()
         assertEquals(
             CardooInputRouter.CardooCommand.ToggleDiegeticMenu,

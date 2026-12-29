@@ -517,6 +517,58 @@ class LibraryManagerAndGuiTest(unittest.TestCase):
             mock_err.assert_called_once()
             self.assertIn("[INVALID_INPUT]", app.status_var.set.call_args.args[0])
 
+    def test_desktop_gui_caliber_v2_restraint_and_cross_platform_font_helper(self) -> None:
+        import ast
+        from chaos_vr_baker import desktop_gui
+
+        # Cross-platform font stack helper avoids Linux-only "Sans"
+        self.assertEqual(desktop_gui.resolve_ui_font_family("win32"), "Segoe UI")
+        self.assertEqual(desktop_gui.resolve_ui_font_family("darwin"), "Helvetica Neue")
+        self.assertEqual(desktop_gui.resolve_ui_font_family("linux"), "TkDefaultFont")
+        self.assertEqual(desktop_gui.ui_font(12, "bold", "darwin"), ("Helvetica Neue", 12, "bold"))
+        self.assertEqual(desktop_gui.ui_font(10, platform_name="win32"), ("Segoe UI", 10))
+
+        # Button palette enforces Caliber v2.0 60/30/10 roles & #64748B borders
+        self.assertEqual(
+            desktop_gui.button_palette("primary"),
+            {"bg": "#3C8527", "fg": "#FFFFFF", "border": "#64748B"},
+        )
+        self.assertEqual(
+            desktop_gui.button_palette("secondary"),
+            {"bg": "#162033", "fg": "#FFFFFF", "border": "#64748B"},
+        )
+        self.assertEqual(
+            desktop_gui.button_palette("destructive"),
+            {"bg": "#C4162A", "fg": "#FFFFFF", "border": "#64748B"},
+        )
+        with self.assertRaises(ValueError):
+            desktop_gui.button_palette("neon")
+
+        src = Path(desktop_gui.__file__).read_text(encoding="utf-8")
+        self.assertNotIn('("Sans"', src)
+        self.assertNotIn("border=EMERALD_HI", src)
+        self.assertIn('HAIRLINE_SUBTLE = "#293548"', src)
+        self.assertIn('Treeview.Heading", background=BG_DARK, foreground=TEXT_MUTED', src)
+        self.assertIn('LIVE PREVIEW (SINGLE EYE 16:9)", bg=CARD_BG, fg=TEXT_MUTED', src)
+
+        tree = ast.parse(src)
+        primary_counts: dict[str, int] = {"right": 0, "m_btns": 0, "imp": 0, "e_btns": 0}
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "_btn"
+                and node.args
+                and isinstance(node.args[0], ast.Name)
+                and node.args[0].id in primary_counts
+            ):
+                for kw in node.keywords:
+                    if kw.arg == "role" and isinstance(kw.value, ast.Constant) and kw.value.value == "primary":
+                        primary_counts[node.args[0].id] += 1
+        self.assertEqual(primary_counts["right"], 1)
+        self.assertEqual(primary_counts["m_btns"], 1)
+        self.assertEqual(primary_counts["imp"] + primary_counts["e_btns"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

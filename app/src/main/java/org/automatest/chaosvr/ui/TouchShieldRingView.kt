@@ -34,13 +34,13 @@ class TouchShieldRingView(context: Context) : View(context) {
     }
     private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#FFFFFF")
-        textSize = 18f * density
+        textSize = 14f * density
         textAlign = Paint.Align.CENTER
         isFakeBoldText = true
     }
     private val subPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#CBD5E1")
-        textSize = 10f * density
+        textSize = 11f * density
         textAlign = Paint.Align.CENTER
     }
 

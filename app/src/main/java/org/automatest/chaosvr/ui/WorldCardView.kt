@@ -29,12 +29,12 @@ class WorldCardView(
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
-        textSize = 13.5f * density
+        textSize = 12.5f * density
         isFakeBoldText = true
     }
     private val tagPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.rgb(226, 232, 240)
-        textSize = 9.5f * density
+        textSize = 11f * density
     }
     private val cardRect = RectF()
     private val iconPath = Path()
@@ -97,7 +97,7 @@ class WorldCardView(
         canvas.drawText(shortTag, 14f * density, height - 13f * density, tagPaint)
 
         // Active Voxel Emerald focus border (#4ADE32) vs calm hairline
-        strokePaint.strokeWidth = (if (selectedWorld) 3.4f else 1.5f) * density
+        strokePaint.strokeWidth = (if (selectedWorld) 2f else 1.5f) * density
         strokePaint.color = if (selectedWorld) Color.parseColor("#4ADE32") else Color.parseColor("#64748B")
         canvas.drawRoundRect(cardRect, cornerPx, cornerPx, strokePaint)
     }

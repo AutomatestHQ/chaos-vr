@@ -951,17 +951,19 @@ class KidHubOverlay(
                     setOnClickListener { onStreamExtraExperience(remote) }
                 }
                 val localExtra = localFiles.firstOrNull { it.videoFile.name.equals(remote.filename, ignoreCase = true) }
-                val localExtraReady = localExtra != null &&
-                    DownloadProgressFormatter.isExistingFileReady(true, localExtra.sizeBytes, remote.sizeBytes)
+                val readyLocalExtra = localExtra?.takeIf {
+                    DownloadProgressFormatter.isExistingFileReady(true, it.sizeBytes, remote.sizeBytes)
+                }
+                val localExtraReady = readyLocalExtra != null
                 val thumbView = makeRoundedPoster(thumbW, thumbH, 10f)
-                if (localExtraReady && localExtra != null) {
-                    thumbnailLoader?.loadLocal(thumbView, localExtra.videoFile, localExtra.detectedStereoMode, remote.title)
+                if (readyLocalExtra != null) {
+                    thumbnailLoader?.loadLocal(thumbView, readyLocalExtra.videoFile, readyLocalExtra.detectedStereoMode, remote.title)
                 } else {
                     thumbnailLoader?.loadRemote(thumbView, companionClient, remote, remote.title)
                 }
                 card.addView(thumbView)
-                val badgeText = if (localExtraReady && localExtra != null) {
-                    "#$num OFFLINE • ${localExtra.detectedStereoMode.label}"
+                val badgeText = if (readyLocalExtra != null) {
+                    "#$num OFFLINE • ${readyLocalExtra.detectedStereoMode.label}"
                 } else {
                     "#$num IMPORTED • ${remote.stereoMode.label}"
                 }

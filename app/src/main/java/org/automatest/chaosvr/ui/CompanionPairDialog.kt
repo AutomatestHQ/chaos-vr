@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: MIT
 package org.automatest.chaosvr.ui
 
-import android.app.AlertDialog
+import android.app.Dialog
 import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
+import android.view.ViewGroup
+import android.view.Window
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -15,6 +18,8 @@ import org.automatest.chaosvr.media.CompanionPairingConfig
 /**
  * Simple parent pairing dialog for connecting Chaos VR to the local Companion LAN Server
  * via chaosvr://pair?... URI (strictly TLSv1.3 pinned SPKI SHA-256 + bearer token).
+ * Styled with Caliber v2.0 obsidian surface (#162033), #64748B interactive strokes,
+ * 14/12.5/11sp chrome typography, and explicit ✕ close button.
  */
 object CompanionPairDialog {
     fun show(
@@ -23,23 +28,39 @@ object CompanionPairDialog {
         onPaired: (CompanionPairingConfig) -> Unit,
         onClear: () -> Unit = {},
     ) {
-        val density = context.resources.displayMetrics.density
+        val dm = context.resources.displayMetrics
+        val density = dm.density
         val pad = (16f * density).toInt()
+        val strokePx = (1f * density).toInt().coerceAtLeast(1)
+
+        val dialog = Dialog(context)
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+
+        val card = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, (14f * density).toInt(), pad, pad)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#162033"))
+                cornerRadius = 16f * density
+                setStroke(strokePx, Color.parseColor("#64748B"))
+            }
+        }
+
         val titleRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(pad, (12f * density).toInt(), (10f * density).toInt(), (4f * density).toInt())
         }
         val titleText = TextView(context).apply {
             text = "Pair Companion Computer"
-            textSize = 18f
+            textSize = 14f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#FFFFFF"))
         }
         val closeBtn = TextView(context).apply {
             text = "✕"
             contentDescription = "companion_pair_close_x"
-            textSize = 16f
+            textSize = 14f
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             setTextColor(Color.parseColor("#FFFFFF"))
@@ -49,41 +70,95 @@ object CompanionPairDialog {
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#0F172A"))
                 cornerRadius = 22f * density
-                setStroke((1.5f * density).toInt(), Color.parseColor("#64748B"))
+                setStroke(strokePx, Color.parseColor("#64748B"))
             }
+            setOnClickListener { dialog.dismiss() }
         }
         titleRow.addView(titleText, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         titleRow.addView(closeBtn)
+        card.addView(titleRow)
 
-        val box = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(pad, pad, pad, pad)
+        val messageView = TextView(context).apply {
+            text = "Paste the pinned pairing URI printed by chaos-vr-baker --serve:"
+            textSize = 12.5f
+            setTextColor(Color.parseColor("#CBD5E1"))
+            setPadding(0, (10f * density).toInt(), 0, (10f * density).toInt())
         }
+        card.addView(messageView)
+
         val uriField = EditText(context).apply {
             hint = "chaosvr://pair?host=192.168.x.x&port=8765&pin=...&token=..."
+            textSize = 11f
+            setTextColor(Color.parseColor("#FFFFFF"))
+            setHintTextColor(Color.parseColor("#94A3B8"))
             setText(existing?.toPairingUri().orEmpty())
             setSingleLine(false)
             maxLines = 4
             setSelectAllOnFocus(true)
+            val fieldPad = (10f * density).toInt()
+            setPadding(fieldPad, fieldPad, fieldPad, fieldPad)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#0F172A"))
+                cornerRadius = 10f * density
+                setStroke(strokePx, Color.parseColor("#64748B"))
+            }
         }
-        box.addView(uriField)
+        card.addView(
+            uriField,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT),
+        )
 
-        val dialog = AlertDialog.Builder(context)
-            .setCustomTitle(titleRow)
-            .setMessage("Paste the pinned pairing URI printed by chaos-vr-baker --serve:")
-            .setView(box)
-            .setPositiveButton("Connect") { _, _ ->
-                val cfg = CompanionPairingConfig.parsePairingUri(uriField.text?.toString().orEmpty())
-                if (cfg != null) {
-                    onPaired(cfg)
+        fun makeActionBtn(label: String, bgHex: String, onClick: () -> Unit): TextView =
+            TextView(context).apply {
+                text = label
+                textSize = 12.5f
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                setTextColor(Color.parseColor("#FFFFFF"))
+                minHeight = (44f * density).toInt()
+                val hPad = (14f * density).toInt()
+                setPadding(hPad, (8f * density).toInt(), hPad, (8f * density).toInt())
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor(bgHex))
+                    cornerRadius = 10f * density
+                    setStroke(strokePx, Color.parseColor("#64748B"))
                 }
+                setOnClickListener { onClick() }
             }
-            .setNeutralButton("Clear") { _, _ ->
-                onClear()
+
+        val actionsRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            setPadding(0, (14f * density).toInt(), 0, 0)
+        }
+        val gapPx = (8f * density).toInt()
+        val clearBtn = makeActionBtn("Clear", "#1E293B") {
+            onClear()
+            dialog.dismiss()
+        }
+        val cancelBtn = makeActionBtn("Cancel", "#1E293B") {
+            dialog.dismiss()
+        }
+        val connectBtn = makeActionBtn("Connect", "#3C8527") {
+            val cfg = CompanionPairingConfig.parsePairingUri(uriField.text?.toString().orEmpty())
+            if (cfg != null) {
+                onPaired(cfg)
             }
-            .setNegativeButton("Cancel", null)
-            .create()
-        closeBtn.setOnClickListener { dialog.dismiss() }
+            dialog.dismiss()
+        }
+        actionsRow.addView(clearBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            rightMargin = gapPx
+        })
+        actionsRow.addView(cancelBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            rightMargin = gapPx
+        })
+        actionsRow.addView(connectBtn)
+        card.addView(actionsRow)
+
+        dialog.setContentView(card)
+        val targetW = minOf(dm.widthPixels - (32f * density).toInt(), (520f * density).toInt())
+            .coerceAtLeast((240f * density).toInt())
+        dialog.window?.setLayout(targetW, ViewGroup.LayoutParams.WRAP_CONTENT)
         dialog.setOnShowListener {
             if (!uriField.text.isNullOrEmpty()) {
                 uriField.requestFocus()

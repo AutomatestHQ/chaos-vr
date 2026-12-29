@@ -421,7 +421,7 @@ class MediaThumbnailLoader(context: Context) {
         c.drawRect(0f, POSTER_H * 0.65f, POSTER_W.toFloat(), POSTER_H.toFloat(), paint)
         paint.shader = null
         paint.color = Color.parseColor("#4ADE32")
-        paint.textSize = 15f
+        paint.textSize = 14f
         paint.isFakeBoldText = true
         c.drawText("#10 BUILT-IN 3D COASTER", 14f, POSTER_H - 14f, paint)
         return bmp
@@ -453,12 +453,12 @@ class MediaThumbnailLoader(context: Context) {
         c.drawPath(play, paint)
 
         paint.color = Color.parseColor("#CBD5E1")
-        paint.textSize = 13f
+        paint.textSize = 11f
         paint.textAlign = Paint.Align.CENTER
         paint.isFakeBoldText = true
         c.drawText(stereoMode.label, POSTER_W * 0.5f, POSTER_H * 0.78f, paint)
         paint.color = Color.parseColor("#FFFFFF")
-        paint.textSize = 14f
+        paint.textSize = 12.5f
         val trimmed = if (label.length > 26) label.take(25) + "…" else label
         c.drawText(trimmed, POSTER_W * 0.5f, POSTER_H * 0.90f, paint)
         return bmp

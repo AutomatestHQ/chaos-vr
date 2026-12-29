@@ -419,18 +419,34 @@ class ChaosVrSessionControllerTest {
         assertEquals(0, s.nextDeckLibraryPage())
         assertEquals(0, s.prevDeckLibraryPage())
 
-        // snapshotDeckRenderState skips heavy list build when Deck is closed or on Page 1 (verified on non-empty WORLDS tab).
+        // snapshotDeckRenderState skips heavy page-item slice when Deck is closed or on Page 1,
+        // while keeping libraryPageCount accurate (ceil(activeItems.size / 8), min 1) for interop.
         s.selectDeckLibraryTab(CardooInputRouter.DeckLibraryTab.WORLDS)
         s.setDeckPage(CardooInputRouter.DECK_PAGE_LIBRARY)
         assertEquals(8, s.snapshotDeckRenderState().libraryPageItems.size)
+        assertEquals(2, s.snapshotDeckRenderState().libraryPageCount)
         assertEquals(CardooInputRouter.DECK_PAGE_CONTROL, s.setDeckPage(CardooInputRouter.DECK_PAGE_CONTROL))
         assertEquals(0, s.deckLibraryPage)
         assertTrue(s.snapshotDeckRenderState().libraryPageItems.isEmpty())
+        assertEquals(2, s.snapshotDeckRenderState().libraryPageCount)
         assertEquals(0, s.snapshotDeckRenderState().movieCount)
         s.setDeckPage(CardooInputRouter.DECK_PAGE_LIBRARY)
         s.closeDiegeticMenu()
         assertEquals(CardooInputRouter.DECK_PAGE_CONTROL, s.deckPage)
         assertEquals(0, s.deckLibraryPage)
         assertTrue(s.snapshotDeckRenderState().libraryPageItems.isEmpty())
+        assertEquals(2, s.snapshotDeckRenderState().libraryPageCount)
+
+        // Closed-deck libraryPageCount tracks MOVIES (0 -> 1, 9 -> 2, 16 -> 2, 17 -> 3) and RIDES accurately.
+        s.selectDeckLibraryTab(CardooInputRouter.DeckLibraryTab.MOVIES)
+        assertEquals(1, s.snapshotDeckRenderState().libraryPageCount)
+        s.setCompanionState(cfg, CompanionCatalog(movies = (1..9).map { remote("m$it", "m$it.mp4", "M$it", "movies", 100L) }, experiences = emptyList()))
+        assertEquals(2, s.snapshotDeckRenderState().libraryPageCount)
+        s.setCompanionState(cfg, CompanionCatalog(movies = (1..16).map { remote("m$it", "m$it.mp4", "M$it", "movies", 100L) }, experiences = emptyList()))
+        assertEquals(2, s.snapshotDeckRenderState().libraryPageCount)
+        s.setCompanionState(cfg, CompanionCatalog(movies = (1..17).map { remote("m$it", "m$it.mp4", "M$it", "movies", 100L) }, experiences = emptyList()))
+        assertEquals(3, s.snapshotDeckRenderState().libraryPageCount)
+        s.selectDeckLibraryTab(CardooInputRouter.DeckLibraryTab.RIDES)
+        assertEquals(2, s.snapshotDeckRenderState().libraryPageCount)
     }
 }
