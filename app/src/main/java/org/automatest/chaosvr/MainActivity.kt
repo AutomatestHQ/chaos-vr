@@ -5,6 +5,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Rect
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
@@ -415,6 +416,9 @@ class MainActivity : Activity() {
             }
             onRemotePlaySurfaceTextureReady = { st ->
                 remotePlayOesTexture = st
+                if (remotePlayHost.isProjectionActive) {
+                    remotePlayHost.rebindSurface(st)
+                }
             }
             onRemotePlayBlackoutDetected = {
                 runOnUiThread {
@@ -848,6 +852,9 @@ class MainActivity : Activity() {
                         val tex = remotePlayOesTexture
                         if (tex == null) {
                             stopRemotePlayRuntime()
+                            session.exitVrMode()
+                            renderer.vrStereoMode = false
+                            syncOverlays()
                             hubOverlay.showHint("VR surface not ready — try again.")
                             return@runOnUiThread
                         }
@@ -860,6 +867,10 @@ class MainActivity : Activity() {
                             if (!session.remotePlayActive) {
                                 session.startRemotePlaySession(session.remotePlayConfig.targetApp)
                             }
+                            renderer.setRemotePlayInputSize(
+                                RemotePlayAndroidHost.STREAM_WIDTH,
+                                RemotePlayAndroidHost.STREAM_HEIGHT,
+                            )
                             renderer.remotePlayActive = true
                             renderer.remotePlayMode = session.remotePlayConfig.immersiveMode
                             renderer.vrStereoMode = true
@@ -879,6 +890,9 @@ class MainActivity : Activity() {
             } else {
                 pendingProjectionStart = false
                 stopRemotePlayRuntime()
+                session.exitVrMode()
+                renderer.vrStereoMode = false
+                syncOverlays()
                 hubOverlay.showHint("Screen projection canceled — Console VR stopped.")
             }
         }
@@ -905,9 +919,6 @@ class MainActivity : Activity() {
                 )
                 else -> PlayStationGamepadRouter.GamepadAction.None
             }
-            if (session.remotePlayActive) {
-                remotePlayStreamPlayer?.sendGamepadInput(gamepadRouter.snapshot(System.currentTimeMillis()).toInputJson())
-            }
             when (action) {
                 PlayStationGamepadRouter.GamepadAction.ToggleVrDeck -> {
                     val open = session.toggleDiegeticMenu()
@@ -921,7 +932,13 @@ class MainActivity : Activity() {
                     renderer.showToast("RECENTERED")
                     return true
                 }
-                PlayStationGamepadRouter.GamepadAction.None -> Unit
+                PlayStationGamepadRouter.GamepadAction.None -> {
+                    if (session.remotePlayActive) {
+                        remotePlayStreamPlayer?.sendGamepadInput(
+                            gamepadRouter.snapshot(System.currentTimeMillis()).toInputJson(),
+                        )
+                    }
+                }
             }
         }
         return super.dispatchKeyEvent(event)
@@ -2779,15 +2796,16 @@ class MainActivity : Activity() {
         }
         remotePlayBlackoutDetected = false
         renderer.resetRemotePlayBlackoutDetector()
-        if (!session.startRemotePlaySession(report.selectedTarget)) return
-        renderer.remotePlayActive = true
-        renderer.remotePlayMode = session.remotePlayConfig.immersiveMode
-        renderer.vrStereoMode = true
-        syncKeepScreenOn()
-        syncOverlays()
 
         val client = companionClient
         if (report.ingestTier == org.automatest.chaosvr.media.RemotePlayIngestTier.ROG_COMPANION_STREAM && client != null) {
+            if (!session.startRemotePlaySession(report.selectedTarget)) return
+            renderer.remotePlayActive = true
+            renderer.remotePlayMode = session.remotePlayConfig.immersiveMode
+            renderer.vrStereoMode = true
+            syncKeepScreenOn()
+            syncOverlays()
+
             val api = RemotePlayApiClient(client)
             val player = RemotePlayStreamPlayer(
                 apiClient = api,
@@ -2797,13 +2815,23 @@ class MainActivity : Activity() {
                     remotePlayRttMs = rtt
                 },
                 headQuatProvider = { imuDriver.currentHeadQuaternion() },
-                onFrameLumaVariance = { variance -> renderer.reportRemotePlayFrameLumaVariance(variance) },
+                onVideoSizeChanged = { w, h -> renderer.setRemotePlayInputSize(w, h) },
+                onFatalError = { errMsg ->
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        stopRemotePlayRuntime()
+                        session.exitVrMode()
+                        renderer.vrStereoMode = false
+                        syncOverlays()
+                        hubOverlay.showHint(errMsg)
+                    }
+                },
             )
             remotePlaySurface?.let { player.attachSurface(it) }
             remotePlayStreamPlayer = player
             player.start(session.remotePlayConfig)
-            scheduleRemotePlayBlackoutProbe()
         } else {
+            // Keep Hub visible until single-app MediaProjection consent succeeds so cancellation never traps the wearer.
             pendingProjectionStart = true
             try {
                 startActivityForResult(
@@ -2813,6 +2841,9 @@ class MainActivity : Activity() {
             } catch (_: Throwable) {
                 pendingProjectionStart = false
                 stopRemotePlayRuntime()
+                session.exitVrMode()
+                renderer.vrStereoMode = false
+                syncOverlays()
                 hubOverlay.showHint("Could not request single-app capture consent.")
             }
         }
@@ -2841,42 +2872,58 @@ class MainActivity : Activity() {
 
     private val remotePlayBlackoutProbeRunnable = object : Runnable {
         override fun run() {
-            if (!isActivityResumed || !session.remotePlayActive || !::renderer.isInitialized || !renderer.remotePlayActive) {
+            if (!isActivityResumed || !session.remotePlayActive || !remotePlayHost.isProjectionActive ||
+                !::renderer.isInitialized || !renderer.remotePlayActive
+            ) {
                 return
             }
-            try {
-                val probeW = 32
-                val probeH = 18
-                val bmp = Bitmap.createBitmap(probeW, probeH, Bitmap.Config.ARGB_8888)
-                PixelCopy.request(
-                    window,
-                    bmp,
-                    { copyResult ->
-                        try {
-                            if (copyResult == PixelCopy.SUCCESS && session.remotePlayActive) {
-                                val buf = ByteBuffer.allocate(bmp.byteCount)
-                                bmp.copyPixelsToBuffer(buf)
-                                buf.rewind()
-                                val variance = RemotePlayAndroidHost.computeRgbaLumaVariance(
-                                    buffer = buf,
-                                    width = probeW,
-                                    height = probeH,
-                                    rowStride = bmp.rowBytes,
-                                    pixelStride = 4,
-                                    sampleStep = 1,
-                                )
-                                renderer.reportRemotePlayFrameLumaVariance(variance)
-                            }
-                        } finally {
-                            bmp.recycle()
+            if (!session.diegeticMenuOpen) {
+                try {
+                    val winW = window.decorView.width
+                    val winH = window.decorView.height
+                    if (winW >= 64 && winH >= 36) {
+                        // Sample an off-center patch inside the left-eye video region, avoiding the center reticle,
+                        // top toast bar, and outer lens vignette so solid-black FLAG_SECURE frames measure ~0 variance.
+                        val srcRect = if (renderer.vrStereoMode) {
+                            Rect(winW / 12, winH / 6, (winW * 3) / 16, (winH * 3) / 8)
+                        } else {
+                            Rect(winW / 8, winH / 6, (winW * 3) / 8, (winH * 3) / 8)
                         }
-                    },
-                    handler,
-                )
-            } catch (_: Throwable) {
-                // Headless or transitioning surface; stall detector remains active in renderer.
+                        val probeW = 32
+                        val probeH = 18
+                        val bmp = Bitmap.createBitmap(probeW, probeH, Bitmap.Config.ARGB_8888)
+                        PixelCopy.request(
+                            window,
+                            srcRect,
+                            bmp,
+                            { copyResult ->
+                                try {
+                                    if (copyResult == PixelCopy.SUCCESS && session.remotePlayActive && !session.diegeticMenuOpen) {
+                                        val buf = ByteBuffer.allocate(bmp.byteCount)
+                                        bmp.copyPixelsToBuffer(buf)
+                                        buf.rewind()
+                                        val variance = RemotePlayAndroidHost.computeRgbaLumaVariance(
+                                            buffer = buf,
+                                            width = probeW,
+                                            height = probeH,
+                                            rowStride = bmp.rowBytes,
+                                            pixelStride = 4,
+                                            sampleStep = 1,
+                                        )
+                                        renderer.reportRemotePlayFrameLumaVariance(variance)
+                                    }
+                                } finally {
+                                    bmp.recycle()
+                                }
+                            },
+                            handler,
+                        )
+                    }
+                } catch (_: Throwable) {
+                    // Headless or transitioning surface; wall-clock stall guard remains active in renderer.
+                }
             }
-            if (isActivityResumed && session.remotePlayActive) {
+            if (isActivityResumed && session.remotePlayActive && remotePlayHost.isProjectionActive) {
                 handler.postDelayed(this, REMOTE_PLAY_BLACKOUT_PROBE_MS)
             }
         }

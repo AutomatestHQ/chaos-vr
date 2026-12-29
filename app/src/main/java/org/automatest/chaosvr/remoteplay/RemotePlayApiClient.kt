@@ -9,6 +9,8 @@ import java.io.DataInputStream
 import java.io.EOFException
 import java.io.IOException
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicReference
+import javax.net.ssl.HttpsURLConnection
 
 /**
  * Pure-Kotlin authenticated client for /api/v1/remoteplay/{status,start,stream,input,stop}
@@ -129,6 +131,7 @@ class RemotePlayApiClient(private val lanClient: CompanionLanClient) {
     fun streamFrames(
         maxFrames: Int = 60,
         synthetic: Boolean = false,
+        activeConnectionRef: AtomicReference<HttpsURLConnection?>? = null,
         onPacket: (CvrpPacketCodec.RelayFramePacket) -> Boolean,
     ): Int {
         val clampedMax = maxFrames.coerceIn(1, MAX_STREAM_FRAMES)
@@ -138,6 +141,7 @@ class RemotePlayApiClient(private val lanClient: CompanionLanClient) {
             path,
             readTimeoutMs = CompanionLanClient.DEFAULT_STREAM_READ_TIMEOUT_MS,
         )
+        activeConnectionRef?.set(conn)
         return try {
             val code = conn.responseCode
             if (code == 204) return 0
@@ -162,6 +166,7 @@ class RemotePlayApiClient(private val lanClient: CompanionLanClient) {
             }
             received
         } finally {
+            activeConnectionRef?.compareAndSet(conn, null)
             conn.disconnect()
         }
     }

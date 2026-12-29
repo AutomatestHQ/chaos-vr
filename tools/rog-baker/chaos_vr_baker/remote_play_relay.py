@@ -757,6 +757,7 @@ class RemotePlayBridgeSession:
       "target_app": str(self._projection_meta.get("target", "")),
       "codec": self._codec,
       "audio_channels": self._audio_channels,
+      "live_audio_capture": False,
       "depth_enabled": self._depth_enabled,
       "depth_model_id": self._depth_model_id,
       "depth_spdx_license": self._depth_spdx_license,
@@ -864,12 +865,13 @@ class RemotePlayBridgeSession:
         return
 
       assembler = AnnexBFrameAssembler(codec=codec)
+      read_fn = getattr(proc.stdout, "read1", proc.stdout.read) if proc.stdout is not None else None
       emitted = 0
       while emitted < max_frames:
         with self._lock:
           if not self._active:
             break
-        chunk = proc.stdout.read(65536) if proc.stdout is not None else b""
+        chunk = read_fn(65536) if read_fn is not None else b""
         if not chunk:
           access_units = assembler.flush()
           done = True

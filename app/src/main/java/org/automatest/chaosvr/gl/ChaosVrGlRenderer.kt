@@ -90,22 +90,36 @@ class ChaosVrGlRenderer(
         private set
     private val remotePlayFrameAvailable = AtomicBoolean(false)
     private val remotePlayPendingDepth = AtomicReference<Triple<ByteArray, Int, Int>?>(null)
+    private val remotePlayBlackoutLock = Any()
     private val remotePlayBlackoutDetector = RemotePlaySessionCoordinator.FlagSecureBlackoutDetector()
     @Volatile private var remotePlayBlackoutFired = false
+    @Volatile private var remotePlayInputWidth = 1920
+    @Volatile private var remotePlayInputHeight = 1080
     private var remotePlayOesTex = 0
     private var remotePlaySurfaceTex: SurfaceTexture? = null
     private var remotePlaySurface: Surface? = null
     private var remotePlayDepthTex = 0
     private var remotePlayUpscaledFbo = 0
     private var remotePlayUpscaledTex = 0
+    private var remotePlayUpscaledW = 0
+    private var remotePlayUpscaledH = 0
     private var remotePlaySgsrProgram = 0
     private var remotePlayPaniniProgram = 0
     private var remotePlayFpsWindowStartNs = 0L
     private var remotePlayFpsWindowFrames = 0L
     private var remotePlayActiveStartNs = 0L
+    private var remotePlayLastFrameNs = 0L
+    private var remotePlayLastStallProbeNs = 0L
     private val remotePlayStMatrix = FloatArray(16)
     private var glEsMajor = 3
     private var glEsMinor = 0
+
+    fun setRemotePlayInputSize(width: Int, height: Int) {
+        if (width >= 16 && height >= 16) {
+            remotePlayInputWidth = width
+            remotePlayInputHeight = height
+        }
+    }
 
     fun uploadRemotePlayDepthMap(depthU8: ByteArray, width: Int, height: Int) {
         if (depthU8.isEmpty() || width <= 0 || height <= 0 || depthU8.size < width * height) return
@@ -113,16 +127,27 @@ class ChaosVrGlRenderer(
     }
 
     fun reportRemotePlayFrameLumaVariance(variance: Float) {
-        if (!remotePlayBlackoutFired && remotePlayBlackoutDetector.observeFrameLumaVariance(variance)) {
-            remotePlayBlackoutFired = true
+        val triggered = synchronized(remotePlayBlackoutLock) {
+            if (!remotePlayBlackoutFired && remotePlayBlackoutDetector.observeFrameLumaVariance(variance)) {
+                remotePlayBlackoutFired = true
+                true
+            } else {
+                false
+            }
+        }
+        if (triggered) {
             onRemotePlayBlackoutDetected?.invoke()
         }
     }
 
     fun resetRemotePlayBlackoutDetector() {
-        remotePlayBlackoutDetector.reset()
-        remotePlayBlackoutFired = false
+        synchronized(remotePlayBlackoutLock) {
+            remotePlayBlackoutDetector.reset()
+            remotePlayBlackoutFired = false
+        }
         remotePlayActiveStartNs = 0L
+        remotePlayLastFrameNs = 0L
+        remotePlayLastStallProbeNs = 0L
     }
 
     @Volatile var gazeRecenterEnabled: Boolean = false
@@ -1023,7 +1048,7 @@ class ChaosVrGlRenderer(
         remotePlayPaniniProgram = 0
 
         val sgsrVert = CvrpPacketCodec.adaptShaderVersion(CINEMA_OES_VERT, glEsMajor, glEsMinor)
-        val sgsrFrag = loadShaderAssetOrFallback("shaders/sgsr_v1_oes_4k.frag", CINEMA_OES_FRAG)
+        val sgsrFrag = loadShaderAssetOrFallback("shaders/sgsr_v1_oes_4k.frag", FALLBACK_REMOTE_PLAY_OES_FRAG)
         val paniniVert = CvrpPacketCodec.adaptShaderVersion(HUD_VERT, glEsMajor, glEsMinor)
         val paniniFrag = loadShaderAssetOrFallback("shaders/panini_180_arena.frag", FALLBACK_PANINI_FRAG)
         remotePlaySgsrProgram = buildProgram(sgsrVert, sgsrFrag)
@@ -1049,11 +1074,12 @@ class ChaosVrGlRenderer(
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
         GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_R8, 2, 2, 0, GLES30.GL_RED, GLES30.GL_UNSIGNED_BYTE, neutralDepth)
+        GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 4)
 
-        val upW = minOf(MAX_VIDEO_FBO_W, glMaxTextureSize)
-        val upH = minOf(MAX_VIDEO_FBO_H, glMaxTextureSize)
+        var upW = minOf(MAX_VIDEO_FBO_W, glMaxTextureSize)
+        var upH = minOf(MAX_VIDEO_FBO_H, glMaxTextureSize)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, remotePlayUpscaledTex)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR_MIPMAP_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
@@ -1064,6 +1090,21 @@ class ChaosVrGlRenderer(
         remotePlayUpscaledFbo = fbos[0]
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, remotePlayUpscaledFbo)
         GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, remotePlayUpscaledTex, 0)
+        if (GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER) != GLES30.GL_FRAMEBUFFER_COMPLETE) {
+            upW = minOf(1920, glMaxTextureSize)
+            upH = minOf(1080, glMaxTextureSize)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, remotePlayUpscaledTex)
+            GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA, upW, upH, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null)
+            GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, remotePlayUpscaledTex, 0)
+            if (GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER) != GLES30.GL_FRAMEBUFFER_COMPLETE) {
+                GLES30.glDeleteFramebuffers(1, intArrayOf(remotePlayUpscaledFbo), 0)
+                remotePlayUpscaledFbo = 0
+                upW = 0
+                upH = 0
+            }
+        }
+        remotePlayUpscaledW = upW
+        remotePlayUpscaledH = upH
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
 
         val st = SurfaceTexture(remotePlayOesTex).apply {
@@ -1086,10 +1127,14 @@ class ChaosVrGlRenderer(
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, remotePlayDepthTex)
             GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
             GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_R8, w, h, 0, GLES30.GL_RED, GLES30.GL_UNSIGNED_BYTE, buf)
+            GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 4)
         }
         if (!remotePlayFrameAvailable.getAndSet(false)) {
-            // After a 3s stream startup grace period, sustained zero-frame delivery feeds the FLAG_SECURE blackout detector.
-            if (nowNs - remotePlayActiveStartNs > 3_000_000_000L) {
+            // Wall-clock stall guard (refresh-rate independent): only feed blackout detector after >= 3.0s
+            // of zero decoded frames, throttled to ~15 Hz so 90/120Hz panels or brief pauses never false-trigger.
+            val lastActivityNs = maxOf(remotePlayActiveStartNs, remotePlayLastFrameNs)
+            if (nowNs - lastActivityNs >= 3_000_000_000L && nowNs - remotePlayLastStallProbeNs >= 66_000_000L) {
+                remotePlayLastStallProbeNs = nowNs
                 reportRemotePlayFrameLumaVariance(0f)
             }
             return
@@ -1101,6 +1146,8 @@ class ChaosVrGlRenderer(
         } catch (_: Throwable) {
             return
         }
+        remotePlayLastFrameNs = nowNs
+        remotePlayLastStallProbeNs = nowNs
         remotePlayDecodedFrameCount++
         remotePlayFpsWindowFrames++
         if (remotePlayFpsWindowStartNs == 0L) {
@@ -1113,9 +1160,11 @@ class ChaosVrGlRenderer(
                 remotePlayFpsWindowStartNs = nowNs
             }
         }
-        if (remotePlayUpscaledFbo == 0 || remotePlaySgsrProgram == 0) return
-        val upW = minOf(MAX_VIDEO_FBO_W, glMaxTextureSize)
-        val upH = minOf(MAX_VIDEO_FBO_H, glMaxTextureSize)
+        if (remotePlayUpscaledFbo == 0 || remotePlaySgsrProgram == 0 || remotePlayUpscaledW <= 0 || remotePlayUpscaledH <= 0) return
+        val upW = remotePlayUpscaledW
+        val upH = remotePlayUpscaledH
+        val inW = remotePlayInputWidth.coerceAtLeast(16).toFloat()
+        val inH = remotePlayInputHeight.coerceAtLeast(16).toFloat()
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, remotePlayUpscaledFbo)
         GLES30.glViewport(0, 0, upW, upH)
         GLES30.glDisable(GLES30.GL_DEPTH_TEST)
@@ -1123,7 +1172,7 @@ class ChaosVrGlRenderer(
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, remotePlayOesTex)
         GLES30.glUniform1i(GLES30.glGetUniformLocation(remotePlaySgsrProgram, "uOesInputTex"), 0)
-        GLES30.glUniform2f(GLES30.glGetUniformLocation(remotePlaySgsrProgram, "uInvInputSize"), 1f / 1920f, 1f / 1080f)
+        GLES30.glUniform2f(GLES30.glGetUniformLocation(remotePlaySgsrProgram, "uInvInputSize"), 1f / inW, 1f / inH)
         GLES30.glUniform1f(GLES30.glGetUniformLocation(remotePlaySgsrProgram, "uSharpness"), remotePlaySharpness.coerceIn(0f, 1f))
         GLES30.glUniform1f(GLES30.glGetUniformLocation(remotePlaySgsrProgram, "uEdgeThreshold"), 0.04f)
         GLES30.glUniform1i(GLES30.glGetUniformLocation(remotePlaySgsrProgram, "uEnableCasDetail"), 1)
@@ -2661,6 +2710,16 @@ uniform samplerExternalOES uOesTex;
 out vec4 outColor;
 void main() {
     outColor = texture(uOesTex, clamp(vUv, 0.0, 1.0));
+}"""
+
+        private const val FALLBACK_REMOTE_PLAY_OES_FRAG = """#version 300 es
+#extension GL_OES_EGL_image_external_essl3 : require
+precision mediump float;
+in vec2 vUv;
+uniform samplerExternalOES uOesInputTex;
+out vec4 outColor;
+void main() {
+    outColor = texture(uOesInputTex, clamp(vUv, 0.0, 1.0));
 }"""
 
         private const val FALLBACK_PANINI_FRAG = """#version 300 es

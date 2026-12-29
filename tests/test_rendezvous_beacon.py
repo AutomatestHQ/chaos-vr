@@ -529,6 +529,10 @@ class RendezvousBeaconTest(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(mock_mgr.call_args.kwargs["named_tunnel_url"], "https://legacy-alias.example.org")
 
+        # Whitespace-only --public-url fails closed with exit 2 instead of silently falling back.
+        rc_ws = cli.main(["--serve", "--public-url", "   ", "--tunnel-url", "https://legacy-alias.example.org/"])
+        self.assertEqual(rc_ws, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -83,7 +83,6 @@ class RemotePlayAndroidHost(private val context: Context) {
     private var virtualDisplay: VirtualDisplay? = null
     private var streamSurface: Surface? = null
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val blackoutDetector = RemotePlaySessionCoordinator.FlagSecureBlackoutDetector()
     @Volatile private var releasingFromCallback = false
 
     val activeDisplayId: Int get() = virtualDisplay?.display?.displayId ?: -1
@@ -129,7 +128,6 @@ class RemotePlayAndroidHost(private val context: Context) {
         oesTexture: SurfaceTexture,
     ): Boolean {
         release()
-        blackoutDetector.reset()
         val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         val projection = mpm.getMediaProjection(resultCode, data) ?: return false
         mediaProjection = projection
@@ -165,6 +163,32 @@ class RemotePlayAndroidHost(private val context: Context) {
             return false
         }
         return true
+    }
+
+    /**
+     * Rebinds the active VirtualDisplay after an EGL context loss delivers a fresh SurfaceTexture.
+     */
+    fun rebindSurface(oesTexture: SurfaceTexture): Boolean {
+        val vd = virtualDisplay ?: return false
+        if (mediaProjection == null) return false
+        oesTexture.setDefaultBufferSize(STREAM_WIDTH, STREAM_HEIGHT)
+        val newSurface = Surface(oesTexture)
+        return try {
+            vd.surface = newSurface
+            val old = streamSurface
+            streamSurface = newSurface
+            try {
+                old?.release()
+            } catch (_: Throwable) {
+            }
+            true
+        } catch (_: Throwable) {
+            try {
+                newSurface.release()
+            } catch (_: Throwable) {
+            }
+            false
+        }
     }
 
     fun launchTargetApp(target: RemotePlayTargetApp): Boolean {

@@ -94,10 +94,10 @@ class ConsolePanelView(
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             setTextColor(colCanvas)
-            val sz = (40f * density).toInt()
+            val sz = (48f * density).toInt()
             minWidth = sz
             minHeight = sz
-            background = roundCard(colObsidian, colStroke, 20f, 1f)
+            background = roundCard(colObsidian, colStroke, 24f, 1f)
             setOnClickListener { onClosePanel() }
         }
         headerRow.addView(titleView, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
@@ -131,10 +131,10 @@ class ConsolePanelView(
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             setTextColor(colCanvas)
-            val sz = (40f * density).toInt()
+            val sz = (48f * density).toInt()
             minWidth = sz
             minHeight = sz
-            background = roundCard(colObsidian, colStroke, 20f, 1f)
+            background = roundCard(colObsidian, colStroke, 24f, 1f)
             setOnClickListener { onDismissBlackout() }
         }
         blackoutBannerRow = LinearLayout(context).apply {
@@ -239,8 +239,8 @@ class ConsolePanelView(
         ellipsize = TextUtils.TruncateAt.END
         setTextColor(textColor)
         setPadding((14f * density).toInt(), (8f * density).toInt(), (14f * density).toInt(), (8f * density).toInt())
-        minHeight = (40f * density).toInt()
-        background = roundCard(fillColor, strokeColor, 18f, 1f)
+        minHeight = (48f * density).toInt()
+        background = roundCard(fillColor, strokeColor, 20f, 1f)
         setOnClickListener { onClick() }
     }
 

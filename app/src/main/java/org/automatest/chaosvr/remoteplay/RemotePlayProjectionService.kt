@@ -11,7 +11,7 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import org.automatest.chaosvr.R
-import java.lang.ref.WeakReference
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Android 14+ Foreground Service for single-app MediaProjection capture.
@@ -22,7 +22,7 @@ class RemotePlayProjectionService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
-            onServiceReadyRef = null
+            onServiceReadyRef.set(null)
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return START_NOT_STICKY
@@ -33,14 +33,12 @@ class RemotePlayProjectionService : Service() {
         } else {
             startForeground(NOTIF_ID, notif)
         }
-        val cb = onServiceReadyRef?.get()
-        onServiceReadyRef = null
-        cb?.invoke()
+        onServiceReadyRef.getAndSet(null)?.invoke()
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
-        onServiceReadyRef = null
+        onServiceReadyRef.set(null)
         super.onDestroy()
     }
 
@@ -55,7 +53,7 @@ class RemotePlayProjectionService : Service() {
         return Notification.Builder(this, CHANNEL_ID)
             .setContentTitle(getString(R.string.console_notif_title))
             .setContentText(getString(R.string.console_notif_text))
-            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setSmallIcon(R.drawable.ic_stat_chaosvr)
             .setOngoing(true)
             .build()
     }
@@ -65,10 +63,10 @@ class RemotePlayProjectionService : Service() {
         const val NOTIF_ID = 4109
         const val ACTION_START = "org.automatest.chaosvr.action.START_PROJECTION"
         const val ACTION_STOP = "org.automatest.chaosvr.action.STOP_PROJECTION"
-        @Volatile private var onServiceReadyRef: WeakReference<(() -> Unit)>? = null
+        private val onServiceReadyRef = AtomicReference<(() -> Unit)?>(null)
 
         fun start(context: Context, onReady: (() -> Unit)? = null) {
-            onServiceReadyRef = onReady?.let { WeakReference(it) }
+            onServiceReadyRef.set(onReady)
             val intent = Intent(context, RemotePlayProjectionService::class.java).apply {
                 action = ACTION_START
             }
@@ -76,7 +74,7 @@ class RemotePlayProjectionService : Service() {
         }
 
         fun stop(context: Context) {
-            onServiceReadyRef = null
+            onServiceReadyRef.set(null)
             val intent = Intent(context, RemotePlayProjectionService::class.java).apply {
                 action = ACTION_STOP
             }

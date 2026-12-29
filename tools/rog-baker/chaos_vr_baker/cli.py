@@ -196,11 +196,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.serve:
-        raw_public_url = args.public_url if args.public_url else args.tunnel_url
+        raw_public_url = args.public_url if args.public_url != "" else args.tunnel_url
         eff_public_url = ""
-        if raw_public_url:
+        if raw_public_url != "":
             try:
                 eff_public_url = validate_tunnel_url(raw_public_url)
+                if not eff_public_url:
+                    raise ValueError("empty --public-url")
             except ValueError:
                 print(
                     "[ERROR] Invalid --public-url: expected clean https:// origin "

@@ -308,6 +308,22 @@ class RemotePlayRelayTests(unittest.TestCase):
     dw, dh = struct.unpack_from("!HH", pkt.depth_u8_payload, 0)
     self.assertEqual((dw, dh), (64, 36))
     self.assertEqual(len(pkt.depth_u8_payload), 4 + dw * dh)
+    self.assertFalse(st["live_audio_capture"])
+
+    # Live ffmpeg stdout streaming uses read1() for low-latency P-frame delivery (never blocks for 64KB fill).
+    live_session = RemotePlayBridgeSession()
+    live_session.start(capture_mode="hdmi_uvc", source_label="/dev/video0", codec="h264_nvenc")
+    fake_proc = mock.Mock()
+    fake_proc.poll.return_value = 0
+    chunks = [b"\x00\x00\x00\x01\x67\x42\x00\x1f\x00\x00\x00\x01\x65\x88\x84\x01", b""]
+    fake_proc.stdout = mock.Mock()
+    fake_proc.stdout.read1.side_effect = chunks
+    fake_proc.stdout.read.side_effect = AssertionError("must prefer read1() over blocking read()")
+    with mock.patch("chaos_vr_baker.remote_play_relay.shutil.which", return_value="/usr/bin/ffmpeg"), \
+         mock.patch("chaos_vr_baker.remote_play_relay.subprocess.Popen", return_value=fake_proc):
+      out = list(live_session.iter_authenticated_frames("bridge-test-secret-token-0123456789", max_frames=2))
+    self.assertEqual(len(out), 1)
+    self.assertGreaterEqual(fake_proc.stdout.read1.call_count, 1)
 
 if __name__ == "__main__":
   unittest.main()
