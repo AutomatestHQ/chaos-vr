@@ -4,14 +4,15 @@
 Theme invariants (Caliber v2.1 Voxel Emerald):
   - Top rail: #526378
   - Bottom rail: #00335C
-  - Structural chamfered octagon: #3C8527 (4.37:1 AA-Large — strictly gated away from small text)
-  - Luminous Voxel core & small-text ink: #4ADE32 (11.24:1 AAA on #090D16)
+  - Structural chamfered octagon: #3C8527 (3.89:1 AA-Large on #0F172A; strictly gated away from small text)
+  - Luminous Voxel core & small-text ink: #4ADE32 (10.02:1 AAA on #0F172A)
+  - Canvas background: #0F172A (caliber_baker_theme.DARK_BG_L0)
   - 0% forbidden legacy sapphire blue everywhere
 
 Safety & performance invariants:
-  - Stereo disparity <= 1.5 deg (ADR-002 / ADR-004; tracked as ADR-018 in issue #86)
+  - Stereo disparity <= 1.5 deg PCVR / <= 1.2 deg mobile (ADR-002 / ADR-004)
   - WCAG 2.3.1 PSE flash rate <= 3.0 Hz (ADR-014)
-  - ROG VRAM ceiling <= 4,740 MiB (ADR-016; mobile_cardoo_60hz vs rog_pcvr_90hz)
+  - ROG VRAM ceiling <= 4,740 MiB / mobile <= 1,024 MiB (ADR-016)
 """
 
 from __future__ import annotations
@@ -23,9 +24,11 @@ import math
 import re
 import struct
 from typing import Mapping
+import unicodedata
 import zlib
 
 from .caliber_baker_theme import (
+    DARK_BG_L0 as HUD_DARK_BG,
     DEEP_NAVY_RAIL as BOTTOM_RAIL_HEX,
     TITANIUM_RAIL as TOP_RAIL_HEX,
     VOXEL_EMERALD_DARK as LUMINOUS_VOXEL_HEX,
@@ -33,7 +36,6 @@ from .caliber_baker_theme import (
 )
 
 FORBIDDEN_AUTOMATEST_BLUE = "#" + "005596"
-HUD_DARK_BG = "#090D16"
 
 MAX_STEREO_DISPARITY_DEG = 1.5
 MAX_PSE_FLASH_HZ = 3.0
@@ -43,8 +45,13 @@ MIN_DIM_PX = 48
 MAX_DIM_PX = 4096
 MIN_STUD_SIZE_PX = 6
 MAX_STUD_SIZE_PX = 128
+MAX_SVG_STUDS = 4096
+MAX_PNG_PIXELS = 512 * 512
+MAX_COMBINING_RUN = 2
 MAX_TITLE_LEN = 128
 LARGE_TEXT_MIN_PX = 18.0
+RAIL_HEIGHT_PX = 10
+SCANLINE_ALPHA_BYTE = round(0.08 * 255)
 
 SPLASH_TIERS: tuple[str, ...] = ("screen_reader", "plain", "ansi16", "ansi256", "truecolor")
 
@@ -53,24 +60,35 @@ PROFILES: dict[str, dict[str, int | float]] = {
     "rog_pcvr_90hz": {"refresh_hz": 90, "vram_budget_mib": ROG_VRAM_CEILING_MIB, "max_disparity_deg": 1.5},
 }
 
-_HEX_6_RE = re.compile(r"^[0-9A-Fa-f]{6}$")
+_HEX_6_RE = re.compile(r"\A[0-9A-Fa-f]{6}\Z")
+_FORBIDDEN_CATS = frozenset({"Cc", "Cf", "Cs", "Co", "Zl", "Zp"})
 
 
 def _normalize_hex(hex_color: str) -> str:
     if not isinstance(hex_color, str):
         raise ValueError(f"Expected 6-digit hex color string, got {type(hex_color).__name__}")
-    stripped = hex_color.strip()
-    if stripped.startswith("#"):
-        stripped = stripped[1:]
-    if not _HEX_6_RE.fullmatch(stripped):
+    raw = hex_color[1:] if hex_color.startswith("#") else hex_color
+    if not _HEX_6_RE.fullmatch(raw):
         raise ValueError(f"Expected 6-digit hex color, got {hex_color!r}")
-    return f"#{stripped.upper()}"
+    return f"#{raw.upper()}"
+
+
+def _hex_rgba(hex_color: str, alpha: int = 255) -> tuple[int, int, int, int]:
+    cleaned = _normalize_hex(hex_color)[1:]
+    return int(cleaned[0:2], 16), int(cleaned[2:4], 16), int(cleaned[4:6], 16), alpha
 
 
 def _require_finite_number(value: object, name: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{name} must be a finite number, got {value!r}")
-    return float(value)
+    try:
+        finite = math.isfinite(value)
+        as_float = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} overflows float range: {value!r}") from exc
+    if not finite or not math.isfinite(as_float):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    return as_float
 
 
 def _require_int_range(value: object, name: str, lo: int, hi: int) -> int:
@@ -84,10 +102,19 @@ def _require_int_range(value: object, name: str, lo: int, hi: int) -> int:
 def _validate_title(title: str) -> str:
     if not isinstance(title, str):
         raise ValueError(f"title must be a str, got {type(title).__name__}")
-    if any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in title):
-        raise ValueError("title must not contain control or ANSI escape characters")
+    combining_run = 0
+    for ch in title:
+        cat = unicodedata.category(ch)
+        if cat in _FORBIDDEN_CATS:
+            raise ValueError("title must not contain control, bidi, invisible, surrogate, or separator characters")
+        if cat.startswith("M"):
+            combining_run += 1
+            if combining_run > MAX_COMBINING_RUN:
+                raise ValueError(f"title exceeds max consecutive combining marks ({MAX_COMBINING_RUN})")
+        else:
+            combining_run = 0
     cleaned = title.strip()
-    if not cleaned:
+    if not cleaned or not any(unicodedata.category(ch)[0] not in ("Z", "M") for ch in cleaned):
         raise ValueError("title must be non-empty")
     if len(cleaned) > MAX_TITLE_LEN:
         raise ValueError(f"title length {len(cleaned)} exceeds limit {MAX_TITLE_LEN}")
@@ -154,7 +181,7 @@ class SpatialHudSpec:
         max_disparity = min(MAX_STEREO_DISPARITY_DEG, float(prof["max_disparity_deg"]))
         if disparity < 0.0 or disparity > max_disparity:
             raise ValueError(
-                f"ADR-018 stereo disparity violation: {disparity} deg not in 0.0..{max_disparity} deg"
+                f"ADR-002/ADR-004 stereo disparity violation: {disparity} deg not in 0.0..{max_disparity} deg"
             )
 
         flash = _require_finite_number(self.flash_hz, "flash_hz")
@@ -177,20 +204,33 @@ def compile_voxel_hud_svg(spec: SpatialHudSpec) -> str:
     check_text_ink_allowed(LUMINOUS_VOXEL_HEX, font_size_px=12.0, bg_hex=HUD_DARK_BG)
     safe_title = html.escape(_validate_title(spec.title), quote=True)
     s = spec.stud_size
-    studs = []
-    for y in range(20, spec.height - 20, s):
-        for x in range(16, spec.width - 16, s):
-            studs.append(f"M{x + 2},{y + 2}h{s - 4}v{s - 4}h-{s - 4}Z")
-    scans = [f"M0,{y}H{spec.width}V{y + 1}H0Z" for y in range(0, spec.height, 4)]
     w, h = spec.width, spec.height
+    inner_x1, inner_y1 = w - 16, h - 20
+    est_cols = max(0, (inner_x1 - 16 + s - 1) // s)
+    est_rows = max(0, (inner_y1 - 20 + s - 1) // s)
+    if est_cols * est_rows > MAX_SVG_STUDS:
+        raise ValueError(
+            f"Stud count {est_cols * est_rows} exceeds DoS cap {MAX_SVG_STUDS}; increase stud_size or reduce dimensions"
+        )
+    studs = []
+    for y in range(20, inner_y1, s):
+        sh = min(s - 4, inner_y1 - (y + 2))
+        if sh <= 0:
+            continue
+        for x in range(16, inner_x1, s):
+            sw = min(s - 4, inner_x1 - (x + 2))
+            if sw <= 0:
+                continue
+            studs.append(f"M{x + 2},{y + 2}h{sw}v{sh}h-{sw}Z")
+    scans = [f"M0,{y}H{w}V{y + 1}H0Z" for y in range(0, h, 4)]
     return (
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" '
         f'data-profile="{html.escape(spec.profile, quote=True)}" data-disparity-deg="{float(spec.stereo_disparity_deg)}" '
         f'role="img" aria-label="{safe_title}">'
         f"<title>{safe_title}</title>"
         f'<rect width="{w}" height="{h}" fill="{HUD_DARK_BG}"/>'
-        f'<rect x="0" y="0" width="{w}" height="10" fill="{TOP_RAIL_HEX}"/>'
-        f'<rect x="0" y="{h - 10}" width="{w}" height="10" fill="{BOTTOM_RAIL_HEX}"/>'
+        f'<rect x="0" y="0" width="{w}" height="{RAIL_HEIGHT_PX}" fill="{TOP_RAIL_HEX}"/>'
+        f'<rect x="0" y="{h - RAIL_HEIGHT_PX}" width="{w}" height="{RAIL_HEIGHT_PX}" fill="{BOTTOM_RAIL_HEX}"/>'
         f'<polygon points="16,12 {w - 16},12 {w - 4},24 {w - 4},{h - 24} {w - 16},{h - 12} 16,{h - 12} 4,{h - 24} 4,24" '
         f'fill="none" stroke="{VOXEL_STRUCTURAL_HEX}" stroke-width="2"/>'
         f'<path d="{" ".join(studs)}" fill="{VOXEL_STRUCTURAL_HEX}" fill-opacity="0.22"/>'
@@ -208,21 +248,30 @@ def _png_chunk(tag: bytes, data: bytes) -> bytes:
 def compile_voxel_hud_png(spec: SpatialHudSpec) -> bytes:
     """Export stdlib 32-bit RGBA PNG preview of the Voxel Emerald HUD."""
     spec.validate()
+    if spec.width * spec.height > MAX_PNG_PIXELS:
+        raise ValueError(
+            f"PNG pixel count {spec.width * spec.height} exceeds cap {MAX_PNG_PIXELS}"
+        )
+    top_rgba = _hex_rgba(TOP_RAIL_HEX, 255)
+    bot_rgba = _hex_rgba(BOTTOM_RAIL_HEX, 255)
+    scan_rgba = _hex_rgba(LUMINOUS_VOXEL_HEX, SCANLINE_ALPHA_BYTE)
+    stud_rgba = _hex_rgba(VOXEL_STRUCTURAL_HEX, 255)
+    bg_rgba = _hex_rgba(HUD_DARK_BG, 255)
+    rail_h = min(RAIL_HEIGHT_PX, spec.height // 4)
     rows = bytearray()
     for y in range(spec.height):
         rows.append(0)
         for x in range(spec.width):
-            if y < 6:
-                r, g, b, a = 0x52, 0x63, 0x78, 255
-            elif y >= spec.height - 6:
-                r, g, b, a = 0x00, 0x33, 0x5C, 255
+            if y < rail_h:
+                rows.extend(top_rgba)
+            elif y >= spec.height - rail_h:
+                rows.extend(bot_rgba)
             elif y % 4 == 0:
-                r, g, b, a = 0x4A, 0xDE, 0x32, 64
+                rows.extend(scan_rgba)
             elif (x % spec.stud_size < 2) or (y % spec.stud_size < 2):
-                r, g, b, a = 0x3C, 0x85, 0x27, 255
+                rows.extend(stud_rgba)
             else:
-                r, g, b, a = 0x09, 0x0D, 0x16, 255
-            rows.extend((r, g, b, a))
+                rows.extend(bg_rgba)
     ihdr = struct.pack(">IIBBBBB", spec.width, spec.height, 8, 6, 0, 0, 0)
     return (
         b"\x89PNG\r\n\x1a\n"
@@ -259,8 +308,8 @@ def build_hud_manifest(spec: SpatialHudSpec) -> Mapping[str, object]:
         "stereo_disparity_deg": float(spec.stereo_disparity_deg),
         "flash_hz": float(spec.flash_hz),
         "estimated_vram_mib": spec.estimated_vram_mib,
-        "vram_ceiling_mib": ROG_VRAM_CEILING_MIB,
-        "zero_005596": True,
+        "vram_ceiling_mib": int(PROFILES[spec.profile]["vram_budget_mib"]),
+        "zero_005596": FORBIDDEN_AUTOMATEST_BLUE not in svg.upper(),
         "structural_contrast_on_dark": round(contrast_ratio(VOXEL_STRUCTURAL_HEX, HUD_DARK_BG), 2),
         "luminous_contrast_on_dark": round(contrast_ratio(LUMINOUS_VOXEL_HEX, HUD_DARK_BG), 2),
         "svg_sha256": hashlib.sha256(svg.encode("utf-8")).hexdigest(),
