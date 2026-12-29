@@ -122,6 +122,8 @@ class ChaosVrGlRenderer(
     private var deckAnchorY = 0f
     private var deckAnchorZ = 0f
     private var deckAnchorYawRad = 0f
+    private var deckCoasterRelYawRad = 0f
+    private var deckCoasterCartYawRad = 0f
     private var deckGazedRect = floatArrayOf(-1f, -1f, -1f, -1f)
 
     private var toastVbo = 0
@@ -1166,6 +1168,8 @@ class ChaosVrGlRenderer(
     private fun updateHeadGesturesAndDeckState(nowNs: Long, timeS: Float) {
         val nowMs = nowNs / 1_000_000L
         val resetRequested = pendingGazeReset.getAndSet(false)
+        // Advance locomotion strictly once per rendered frame before either stereo eye computes view matrices.
+        imuDriver.advanceLocomotionFrame()
 
         // Update floating toast texture once per new message (zero allocation).
         val newToast = pendingToastText.getAndSet(null)
@@ -1194,9 +1198,10 @@ class ChaosVrGlRenderer(
 
         val theme = currentScene.theme
         val (hx, hy, hz) = theme.cameraHome
-        if (activeWorldSlug == ProceduralCoasterScene.SLUG) {
-            val pose = ProceduralCoasterScene.sampleTrack(coasterProgress)
-            imuDriver.computeCoasterViewMatrix(headViewTmp, headPos, headFwd, pose, 0f)
+        val onCoaster = activeWorldSlug == ProceduralCoasterScene.SLUG
+        val coasterPose = if (onCoaster) ProceduralCoasterScene.sampleTrack(coasterProgress) else null
+        if (coasterPose != null) {
+            imuDriver.computeCoasterViewMatrix(headViewTmp, headPos, headFwd, coasterPose, 0f)
         } else if (activeWorldSlug == ExperienceCatalog.PLAYER_360_WORLD_SLUG) {
             imuDriver.computeViewMatrix(headViewTmp, headPos, headFwd, 0f, 0f, 0f, 0f, timeS)
         } else {
@@ -1214,14 +1219,30 @@ class ChaosVrGlRenderer(
                 deckAnchorX = headPos[0]
                 deckAnchorY = headPos[1] + CardooInputRouter.DECK_Y_OFFSET_M
                 deckAnchorZ = headPos[2]
-                deckAnchorYawRad = -(yawDeg * PI / 180.0).toFloat()
+                if (coasterPose != null) {
+                    deckCoasterCartYawRad = CardooInputRouter.computeDeckAnchorYawRad(coasterPose.fx, coasterPose.fz)
+                    deckCoasterRelYawRad = -(yawDeg * PI / 180.0).toFloat()
+                    deckAnchorYawRad = deckCoasterCartYawRad + deckCoasterRelYawRad
+                } else {
+                    deckAnchorYawRad = CardooInputRouter.computeDeckAnchorYawRad(
+                        headFwd[0],
+                        headFwd[2],
+                        fallbackYawRad = -(yawDeg * PI / 180.0).toFloat(),
+                    )
+                }
                 deckDwellTracker.reset()
                 headShakeDetector.reset()
-            } else if (activeWorldSlug == ProceduralCoasterScene.SLUG) {
-                // Keep Deck origin attached to moving coaster cart while holding horizontal yaw anchor.
+            } else if (coasterPose != null) {
+                // Keep Deck origin and heading attached to the moving coaster cart around 360-degree curves.
                 deckAnchorX = headPos[0]
                 deckAnchorY = headPos[1] + CardooInputRouter.DECK_Y_OFFSET_M
                 deckAnchorZ = headPos[2]
+                deckCoasterCartYawRad = CardooInputRouter.computeDeckAnchorYawRad(
+                    coasterPose.fx,
+                    coasterPose.fz,
+                    fallbackYawRad = deckCoasterCartYawRad,
+                )
+                deckAnchorYawRad = deckCoasterCartYawRad + deckCoasterRelYawRad
             }
             if (headShakeDetector.update(true, yawDeg, nowMs)) {
                 deckDwellTracker.reset()
@@ -1490,7 +1511,7 @@ class ChaosVrGlRenderer(
         if (line2 == null) {
             canvas.drawText(line1, cx, cy + deckTitlePaint.textSize * 0.34f, deckTitlePaint)
         } else {
-            canvas.drawText(line1, cx, cy - 6f, deckTitlePaint)
+            canvas.drawText(line1, cx, cy - 8f, deckTitlePaint)
             // Never place luminous #4ADE32 text on #3C8527 CTA fill.
             deckSubPaint.color = when {
                 cta -> Color.parseColor("#FFFFFF")
@@ -1503,7 +1524,7 @@ class ChaosVrGlRenderer(
             if (measured2 > maxW && measured2 > 0f) {
                 deckSubPaint.textScaleX = (maxW / measured2).coerceIn(0.62f, 1f)
             }
-            canvas.drawText(line2, cx, cy + 30f, deckSubPaint)
+            canvas.drawText(line2, cx, cy + 32f, deckSubPaint)
         }
         deckTitlePaint.textScaleX = 1f
         deckSubPaint.textScaleX = 1f

@@ -430,6 +430,52 @@ class CardooInputRouterTest {
             ),
         )
 
+        // Stepping > radiusM behind center (oz = +3.0m) looking forward (-Z): t0 hits outer rear half (rejected),
+        // t1 hits the visible concave front face at center (0.5, 0.5).
+        assertTrue(
+            CardooInputRouter.raycastCurvedDeckUv(
+                0f, 0f, 3.0f,
+                0f, 0f, -1f,
+                0f, 0f, 0f, 0f,
+                outUv = offUv,
+            ),
+        )
+        assertEquals(0.5f, offUv[0], 1e-3f)
+        assertEquals(0.5f, offUv[1], 1e-3f)
+
+        // computeDeckAnchorYawRad spawns Deck dead-center in front of viewer at 0, +90, -90, and 180 deg track headings.
+        val headings = listOf(
+            0f to -1f,   // 0 deg (-Z)
+            1f to 0f,    // +90 deg (+X)
+            -1f to 0f,   // -90 deg (-X)
+            0f to 1f,    // 180 deg (+Z)
+        )
+        for ((fx, fz) in headings) {
+            val anchorYaw = CardooInputRouter.computeDeckAnchorYawRad(fx, fz)
+            // Under GL Matrix.rotateM(..., -anchorYawDeg, 0, 1, 0), local center (0, 0, -R) maps to (sin(yaw), 0, -cos(yaw)).
+            val deckDirX = kotlin.math.sin(anchorYaw)
+            val deckDirZ = -kotlin.math.cos(anchorYaw)
+            val dot = deckDirX * fx + deckDirZ * fz
+            assertEquals("heading ($fx, $fz) dot product", 1f, dot, 1e-4f)
+            assertTrue(
+                CardooInputRouter.raycastCurvedDeckUv(0f, 0f, 0f, fx, 0f, fz, 0f, 0f, 0f, anchorYaw, outUv = offUv),
+            )
+            assertEquals(0.5f, offUv[0], 1e-3f)
+            assertEquals(0.5f, offUv[1], 1e-3f)
+        }
+        // Coaster cart heading (+X, +90 deg) + rider turned +20 deg right matches world forward.
+        val cartYaw = CardooInputRouter.computeDeckAnchorYawRad(1f, 0f)
+        val relYaw = (20.0 * PI / 180.0).toFloat()
+        val combinedYaw = cartYaw + relYaw
+        val riderFx = kotlin.math.sin(combinedYaw)
+        val riderFz = -kotlin.math.cos(combinedYaw)
+        assertTrue(
+            CardooInputRouter.raycastCurvedDeckUv(0f, 0f, 0f, riderFx, 0f, riderFz, 0f, 0f, 0f, combinedYaw, outUv = offUv),
+        )
+        assertEquals(0.5f, offUv[0], 1e-3f)
+        // Near-vertical coaster crest falls back cleanly to prior cart yaw.
+        assertEquals(1.23f, CardooInputRouter.computeDeckAnchorYawRad(0.01f, -0.02f, fallbackYawRad = 1.23f), 1e-4f)
+
         // Ray behind deck or above deck misses cleanly.
         assertNull(CardooInputRouter.raycastCurvedDeckUv(0f, 0f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 0f))
         assertNull(CardooInputRouter.raycastCurvedDeckUv(0f, 0f, 0f, 0f, 1f, -0.5f, 0f, 0f, 0f, 0f))

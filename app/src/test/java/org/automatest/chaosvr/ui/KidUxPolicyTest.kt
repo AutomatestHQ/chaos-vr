@@ -94,6 +94,11 @@ class KidUxPolicyTest {
         assertTrue(keyUp.contains("session.restTimer.mode != RestMode.ACTIVE"))
         val dbl = main.substringAfter("private fun dispatchCardooDoubleTap()").substringBefore("private fun cycleNextExperienceOrMovie()")
         assertTrue(dbl.contains("session.diegeticMenuOpen || session.restTimer.mode != RestMode.ACTIVE"))
-        assertTrue(main.contains("session.isVrMode && !session.diegeticMenuOpen && heldMs >= 450L"))
+        assertTrue(main.contains("session.isVrMode && !session.diegeticMenuOpen && session.restTimer.mode == RestMode.ACTIVE && heldMs >= 450L"))
+        assertTrue(main.contains("session.enforceRestStateGuards()"))
+        assertTrue(renderer.contains("imuDriver.advanceLocomotionFrame()"))
+        val imu = File("src/main/java/org/automatest/chaosvr/gl/ImuSensorDriver.kt").readText()
+        assertTrue(imu.contains("walkInputSuppressed"))
+        assertFalse(imu.substringAfter("fun computeViewMatrix(").substringBefore("fun computeCoasterViewMatrix(").contains("advanceLocomotion()"))
     }
 }

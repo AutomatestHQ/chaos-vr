@@ -159,7 +159,7 @@ class MainActivity : Activity() {
             val heldMs = nowMs - vrButtonDownMs
             val unlocked = session.touchShield.onHoldTick(nowMs)
             // Keep VR 100% zero-HUD on brief taps/walks/recenter holds; show mono 5s Parent-Lock ring only past 1.85s.
-            if (session.isVrMode && !session.diegeticMenuOpen && heldMs >= 450L && heldMs < 650L && session.activePillar == ChaosPillar.LOOK && !vrWalkTriggered) {
+            if (session.isVrMode && !session.diegeticMenuOpen && session.restTimer.mode == RestMode.ACTIVE && heldMs >= 450L && heldMs < 650L && session.activePillar == ChaosPillar.LOOK && !vrWalkTriggered) {
                 vrWalkTriggered = true
                 imuDriver.walkForwardPulse(0.65f)
                 renderer.triggerWalkVignettePulse()
@@ -1102,6 +1102,7 @@ class MainActivity : Activity() {
                 val msg = when {
                     on -> "AUTO-WALK: ON"
                     session.activePillar == ChaosPillar.LOOK && session.cinemaPlaying -> "AUTO-WALK: PAUSE VIDEO"
+                    !session.isAutoWalkAllowed() && session.activePillar == ChaosPillar.LOOK -> "AUTO-WALK: UNAVAILABLE"
                     !session.isAutoWalkAllowed() -> "AUTO-WALK: LOOK ONLY"
                     else -> "AUTO-WALK: OFF"
                 }
@@ -1784,6 +1785,7 @@ class MainActivity : Activity() {
     private fun syncOverlays() {
         syncKeepScreenOn()
         val restMode = session.restTimer.mode
+        session.enforceRestStateGuards()
         if (::renderer.isInitialized) {
             syncDeckStateToRenderer()
             val suppressGaze = session.parentDrawerOpen || restMode != RestMode.ACTIVE
@@ -1963,7 +1965,8 @@ class MainActivity : Activity() {
             renderer.deckState = session.snapshotDeckRenderState()
         }
         if (::imuDriver.isInitialized) {
-            // Pause auto-walk while Deck is open so user never walks through the anchored panel; resumes on close.
+            // Pause auto-walk and step pulses while Deck is open so user never walks through the anchored panel.
+            imuDriver.setWalkInputSuppressed(deckOpen)
             imuDriver.setAutoWalkEnabled(session.autoWalkEnabled && session.isAutoWalkAllowed() && !deckOpen)
         }
     }

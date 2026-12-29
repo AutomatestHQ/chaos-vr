@@ -266,9 +266,25 @@ object CardooInputRouter {
     }
 
     /**
+     * Computes world-space anchor yaw (radians) so the curved Deck center direction
+     * `(sin(yaw), 0, -cos(yaw))` matches horizontal forward `(forwardX, forwardZ)`
+     * under `Matrix.rotateM(..., -yawDeg, 0, 1, 0)`. Falls back cleanly near zenith/nadir.
+     */
+    fun computeDeckAnchorYawRad(
+        forwardX: Float,
+        forwardZ: Float,
+        fallbackYawRad: Float = 0f,
+    ): Float {
+        val len = sqrt(forwardX * forwardX + forwardZ * forwardZ)
+        if (!len.isFinite() || len < 0.1f) return fallbackYawRad
+        return atan2(forwardX, -forwardZ)
+    }
+
+    /**
      * Zero-allocation ray-cylinder intersection against the yaw-anchored curved Control Deck.
-     * Rejects back-face hits (`hx * dx + hz * dz <= 0`) so walking past the deck never allows
-     * mirrored rear selection. Writes (u, v) in [0, 1] into [outUv] and returns true on hit.
+     * Tests `t0` and `t1` independently and rejects back-face hits (`hx * dx + hz * dz <= 0`)
+     * so both walking past the deck and stepping > radiusM behind the center behave cleanly.
+     * Writes (u, v) in [0, 1] into [outUv] and returns true on hit.
      */
     fun raycastCurvedDeckUv(
         rayOriginX: Float,
@@ -313,22 +329,24 @@ object CardooInputRouter {
         val sqrtDisc = sqrt(disc)
         val t0 = (-b - sqrtDisc) / (2f * a)
         val t1 = (-b + sqrtDisc) / (2f * a)
-        val t = when {
-            t0 > 0.05f -> t0
-            t1 > 0.05f -> t1
-            else -> return false
+        var i = 0
+        while (i < 2) {
+            val t = if (i == 0) t0 else t1
+            i++
+            if (t <= 0.05f) continue
+            val hx = ox + dx * t
+            val hy = oy + dy * t
+            val hz = oz + dz * t
+            // Front (concave interior) face only: outward radial normal dot ray direction must be > 0.
+            if (hx * dx + hz * dz <= 0f) continue
+            if (abs(hy) > halfHeightM) continue
+            val angle = atan2(hx, -hz)
+            if (!angle.isFinite() || abs(angle) > halfArcRad) continue
+            outUv[0] = ((angle + halfArcRad) / (2f * halfArcRad)).coerceIn(0f, 1f)
+            outUv[1] = ((hy + halfHeightM) / (2f * halfHeightM)).coerceIn(0f, 1f)
+            return true
         }
-        val hx = ox + dx * t
-        val hy = oy + dy * t
-        val hz = oz + dz * t
-        // Front (concave interior) face only: outward radial normal dot ray direction must be > 0.
-        if (hx * dx + hz * dz <= 0f) return false
-        if (abs(hy) > halfHeightM) return false
-        val angle = atan2(hx, -hz)
-        if (!angle.isFinite() || abs(angle) > halfArcRad) return false
-        outUv[0] = ((angle + halfArcRad) / (2f * halfArcRad)).coerceIn(0f, 1f)
-        outUv[1] = ((hy + halfHeightM) / (2f * halfHeightM)).coerceIn(0f, 1f)
-        return true
+        return false
     }
 
     /**

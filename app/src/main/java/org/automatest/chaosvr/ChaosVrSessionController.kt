@@ -412,6 +412,18 @@ class ChaosVrSessionController {
 
     fun toggleAutoWalk(): Boolean = setAutoWalkEnabled(!autoWalkEnabled)
 
+    /**
+     * Closes the Control Deck and stops auto-walk whenever a mandatory rest/cap break is active
+     * (including automatic transitions from sessionTickRunnable).
+     */
+    fun enforceRestStateGuards(): Boolean {
+        if (restTimer.mode == org.automatest.chaosvr.safety.RestMode.ACTIVE) return false
+        val changed = diegeticMenuOpen || autoWalkEnabled
+        closeDiegeticMenu()
+        autoWalkEnabled = false
+        return changed
+    }
+
     fun snapshotDeckRenderState(): CardooInputRouter.DeckRenderState =
         CardooInputRouter.DeckRenderState(
             page = deckPage,

@@ -309,6 +309,16 @@ class ChaosVrSessionControllerTest {
         s2.selectWorld(StereoWorldScene.VOXEL_BASTION_SLUG)
         assertTrue(s2.setAutoWalkEnabled(true))
         s2.enterVrMode()
+        s2.toggleDiegeticMenu()
+        // Auto-triggered rest/cap transition closes open Deck and disables auto-walk.
+        assertFalse(s2.enforceRestStateGuards())
+        s2.restTimer.setSessionCapMinutes(20)
+        s2.restTimer.tickActive(1200L)
+        assertTrue(s2.restTimer.mode != RestMode.ACTIVE)
+        assertTrue(s2.enforceRestStateGuards())
+        assertFalse(s2.diegeticMenuOpen)
+        assertFalse(s2.autoWalkEnabled)
+
         s2.exitVrMode()
         assertFalse(s2.autoWalkEnabled)
         assertFalse(s2.diegeticMenuOpen)
