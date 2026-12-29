@@ -178,6 +178,7 @@ struct Vec3 {
     return std::clamp(pulse_hz, 0.0f, kMaxWcagBloomHz);
 }
 
+// Scalar RRT+ODT fit (Stephen Hill) without 3x3 AP1 gamut matrices; linear RGB in/out.
 [[nodiscard]] inline float aces_hill_channel(float x) noexcept {
     if (std::isnan(x) || x <= 0.0f) {
         return 0.0f;
@@ -213,6 +214,7 @@ struct Vec3 {
     );
 }
 
+// Scalar AgX log2+6th-order sigmoid approximation without 3x3 inset/outset matrices.
 [[nodiscard]] inline Vec3 tone_map_agx(Vec3 linear_rgb) noexcept {
     auto encode = [](float c) noexcept -> float {
         if (std::isnan(c) || c <= 0.0f) {

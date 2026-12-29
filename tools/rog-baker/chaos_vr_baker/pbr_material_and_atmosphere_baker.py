@@ -62,8 +62,13 @@ _BLOCKED_SPDX_SUBSTRINGS: tuple[str, ...] = (
     "UE-CUSTOM-EULA",
 )
 
+_MULTI_WORD_BLOCKED_SPDX: tuple[str, ...] = tuple(
+    sub for sub in _BLOCKED_SPDX_SUBSTRINGS if "-" in sub
+)
+
 _SPDX_KEYWORDS: frozenset[str] = frozenset({"AND", "OR", "WITH"})
 _SPDX_SPLIT_RE = re.compile(r"""[()\[\]{}\s,;/+:|&="\\']+""")
+_COLLAPSE_SEP_RE = re.compile(r"[\s_-]+")
 _UNICODE_DASH_RE = re.compile(r"[\u2010-\u2015\u2212]")
 SUPPORTED_TONE_MAPPERS: tuple[str, ...] = ("AgX", "ACES_Hill")
 
@@ -107,7 +112,7 @@ def _short_repr(value: Any, limit: int = 32) -> str:
     if type(value) is int:
         text = f"<int:{value.bit_length()}bits>" if value.bit_length() > 14_000 else str(value)
     elif isinstance(value, (float, bool, str)) or value is None:
-        text = repr(value) if isinstance(value, str) else str(value)
+        text = repr(value[:limit]) if isinstance(value, str) else str(value)
     else:
         text = type(value).__name__
     return text if len(text) <= limit else f"{text[:limit]}..."
@@ -115,12 +120,10 @@ def _short_repr(value: Any, limit: int = 32) -> str:
 
 def _is_blocked_spdx_token(tok: str) -> bool:
     folded = tok.replace("_", "-")
-    if any(folded.startswith(prefix) for prefix in BLOCKED_SPDX_PREFIXES):
-        return True
     parts = [p for p in folded.split("-") if p]
-    return any(sub in parts for sub in _BLOCKED_SPDX_SUBSTRINGS) or any(
-        sub in folded for sub in _BLOCKED_SPDX_SUBSTRINGS
-    )
+    if any(p.rstrip("0123456789.") in BLOCKED_SPDX_PREFIXES for p in parts):
+        return True
+    return any(sub in folded for sub in _BLOCKED_SPDX_SUBSTRINGS)
 
 
 def _hash_u32(x: int, y: int, seed: int) -> int:
@@ -202,6 +205,11 @@ def assert_permissive_spdx(spdx: str) -> str:
     for tok in stripped_tokens + spaced_tokens:
         if _is_blocked_spdx_token(tok):
             raise ValueError(f"SPDX_BLOCKED:{tok[:64]}")
+    for variant in (stripped, spaced):
+        collapsed = _COLLAPSE_SEP_RE.sub("-", variant.upper())
+        for phrase in _MULTI_WORD_BLOCKED_SPDX:
+            if phrase in collapsed:
+                raise ValueError(f"SPDX_BLOCKED:{phrase}")
     return stripped
 
 
@@ -276,7 +284,7 @@ def compile_gles32_uniform_preset(cfg: Mapping[str, Any]) -> dict[str, Any]:
         "mediump_flt_max": MEDIUMP_FLT_MAX,
         "min_perceptual_roughness": MIN_PERCEPTUAL_ROUGHNESS,
         "smith_guard": SMITH_GUARD,
-        "bloom_pulse_hz": round(pulse_hz, 3),
+        "bloom_pulse_hz": 0.0 if pulse_hz == 0.0 else round(pulse_hz, 3),
         "planar_reflections_cap": 1,
         "planar_res_scale": 0.5,
         "fog_mode": "analytical_height_exp_fog",

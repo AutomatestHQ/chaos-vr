@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import math
 from pathlib import Path
 import shutil
 import subprocess
@@ -72,6 +73,20 @@ class TestPbrMaterialAndAtmosphereBaker(unittest.TestCase):
             "CC\u2212BY\u2212SA\u22124.0",
             "NO\u00adASSERTION",
             "MIT\u200bOR\u200bGPL-3.0-only",
+            "DocumentRef-foo:LicenseRef-MPL-2.0",
+            "CUSTOM-CDDL-1.0",
+            "CUSTOM-EUPL-1.2",
+            "CUSTOM-UNKNOWN",
+            "CUSTOM-NONE",
+            "MIT OR DocumentRef-x:LicenseRef-MPL-2.0",
+            "UE CUSTOM EULA",
+            "BLENDER TAINT",
+            "BLENDER DERIVATIVE PROVENANCE TAINT",
+            "CC BY SA 4.0",
+            "CC BY NC 4.0",
+            "CC BY ND 4.0",
+            "UE\u200bCUSTOM\u200bEULA",
+            "CC_BY SA 4.0",
         )
         for lic in blocked:
             with self.subTest(spdx=lic):
@@ -91,6 +106,9 @@ class TestPbrMaterialAndAtmosphereBaker(unittest.TestCase):
             "BSD-3-Clause",
             "MIT OR Apache-2.0",
             "CC0-1.0 AND MIT",
+            "SIMPLE",
+            "NONEMPTY",
+            "REPLACE",
         ):
             self.assertTrue(baker.assert_permissive_spdx(allowed))
 
@@ -128,6 +146,15 @@ class TestPbrMaterialAndAtmosphereBaker(unittest.TestCase):
         self.assertEqual(preset["agx_ev_range"], [-12.47393, 4.026069])
         aces = baker.compile_gles32_uniform_preset({"bloom_pulse_hz": 3.0, "tone_mapper": "ACES_Hill"})
         self.assertIsNone(aces["agx_ev_range"])
+        neg_zero = baker.compile_gles32_uniform_preset({"bloom_pulse_hz": -0.0})
+        self.assertEqual(neg_zero["bloom_pulse_hz"], 0.0)
+        self.assertGreater(math.copysign(1.0, neg_zero["bloom_pulse_hz"]), 0.0)
+        huge_str = "x" * 100_000
+        short = baker._short_repr(huge_str)
+        self.assertEqual(len(short), 35)
+        self.assertTrue(short.endswith("..."))
+        self.assertEqual(len(baker._short_repr("\n" * 100_000)), 35)
+        self.assertEqual(baker._short_repr("ok"), "'ok'")
         with self.assertRaisesRegex(ValueError, "WCAG_BLOOM_FLASH_EXCEEDED"):
             baker.compile_gles32_uniform_preset({"bloom_pulse_hz": 4.0})
         for bad_hz in (float("nan"), float("inf"), float("-inf"), -0.1, True, "2.0"):
@@ -208,7 +235,7 @@ int main() {{
             exe = Path(td) / "t"
             cpp.write_text(src, encoding="utf-8")
             r1 = subprocess.run(
-                [gpp, "-std=c++20", "-Wall", "-Wextra", "-Werror", str(cpp), "-o", str(exe)],
+                [gpp, "-std=c++20", "-Wall", "-Wextra", "-Wpedantic", "-Werror", str(cpp), "-o", str(exe)],
                 capture_output=True,
                 text=True,
                 check=False,
