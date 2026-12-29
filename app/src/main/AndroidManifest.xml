@@ -2,10 +2,13 @@
 <!-- SPDX-License-Identifier: MIT -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- Zero camera, zero microphone, zero location, zero contacts, zero AD_ID, zero storage permissions. -->
+    <!-- Zero camera, zero microphone (COPPA zero-mic ADR-019), zero location, zero contacts, zero AD_ID, zero storage permissions. -->
     <!-- Companion LAN streaming/downloads use strictly pinned TLSv1.3 (DualPinSpkiTrustManager), zero cleartext. -->
+    <!-- ROG Companion Host Bridge delivers 7.1/stereo PCM over CVRP directly into NativeBridge.mixRemotePlaySurround71 (<= 82.0 dBA). -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
 
     <queries>
         <package android:name="psplay.grill.com" />
@@ -22,6 +25,10 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.ChaosVR"
         android:usesCleartextTraffic="false">
+        <service
+            android:name=".remoteplay.RemotePlayProjectionService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection" />
         <activity
             android:name=".MainActivity"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"

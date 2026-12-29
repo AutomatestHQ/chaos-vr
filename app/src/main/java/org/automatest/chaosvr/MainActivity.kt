@@ -9,7 +9,11 @@ import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.hardware.display.DisplayManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
+import android.net.wifi.WifiInfo
+import android.net.wifi.WifiManager
 import android.opengl.GLSurfaceView
 import android.os.Build
 import android.os.Bundle
@@ -19,6 +23,7 @@ import android.os.Looper
 import android.provider.OpenableColumns
 import android.view.Display
 import android.view.Gravity
+import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
@@ -44,10 +49,18 @@ import org.automatest.chaosvr.media.LocalMovieItem
 import org.automatest.chaosvr.media.MediaPlaybackPolicy
 import org.automatest.chaosvr.media.PinnedHttpsMediaDataSource
 import org.automatest.chaosvr.media.PlaybackStreamMode
+import org.automatest.chaosvr.media.RemotePlaySessionConfig
+import org.automatest.chaosvr.media.RemotePlayTargetApp
 import org.automatest.chaosvr.media.SubtitleFormat
 import org.automatest.chaosvr.media.SubtitleTrackEngine
 import org.automatest.chaosvr.media.UniversalMediaFormatRegistry
 import org.automatest.chaosvr.media.VrExperienceItem
+import org.automatest.chaosvr.remoteplay.PlayStationGamepadRouter
+import org.automatest.chaosvr.remoteplay.RemotePlayAndroidHost
+import org.automatest.chaosvr.remoteplay.RemotePlayApiClient
+import org.automatest.chaosvr.remoteplay.RemotePlayPreferencesStore
+import org.automatest.chaosvr.remoteplay.RemotePlayProjectionService
+import org.automatest.chaosvr.remoteplay.RemotePlayStreamPlayer
 import org.automatest.chaosvr.safety.RestMode
 import org.automatest.chaosvr.safety.ShieldState
 import org.automatest.chaosvr.ui.CompanionPairDialog
@@ -102,7 +115,39 @@ class MainActivity : Activity() {
     private var cachedLocalExperiences: List<LocalMovieItem> = emptyList()
     private var companionClient: CompanionLanClient? = null
     private var companionStatusText: String = "Companion: Not paired — tap PAIR"
+    @Volatile private var companionCatalogFailed = false
     @Volatile private var catalogFetchInFlight = false
+    private val remotePlayHost by lazy {
+        RemotePlayAndroidHost(this).apply {
+            onProjectionStopped = {
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    if (session.remotePlayActive) {
+                        stopRemotePlayRuntime()
+                        session.exitVrMode()
+                        renderer.vrStereoMode = false
+                        syncOverlays()
+                        hubOverlay.showHint("Screen projection stopped — Console VR ended.")
+                    }
+                }
+            }
+        }
+    }
+    private val remotePlayPrefs by lazy {
+        RemotePlayPreferencesStore.fromSharedPreferences(
+            getSharedPreferences(RemotePlayPreferencesStore.PREFS_NAME, Context.MODE_PRIVATE),
+        )
+    }
+    private val gamepadRouter = PlayStationGamepadRouter()
+    private var remotePlayStreamPlayer: RemotePlayStreamPlayer? = null
+    private var remotePlaySurface: Surface? = null
+    private var remotePlayOesTexture: android.graphics.SurfaceTexture? = null
+    private var remotePlayBlackoutDetected = false
+    private var remotePlayFps = 0f
+    private var remotePlayRttMs = -1
+    private var lastControllerVid = 0
+    private var lastControllerPid = 0
+    private var pendingProjectionStart = false
     private val catalogFetchEpoch = AtomicLong(0L)
     private val downloadProgress = ConcurrentHashMap<String, DownloadProgressSnapshot>()
     private val downloadErrors = ConcurrentHashMap<String, String>()
@@ -351,6 +396,7 @@ class MainActivity : Activity() {
             imuDriver = imuDriver,
             initialWorldSlug = session.activeWorld,
             initialIpdMm = session.kidIpdMm,
+            assetManager = assets,
         ).apply {
             setVoxelSandbox(session.voxelGrid)
             onSpriteDissolved = { total ->
@@ -359,6 +405,19 @@ class MainActivity : Activity() {
             }
             onCinemaSurfaceReady = { surface ->
                 moviePlayer.attachSurface(surface)
+            }
+            onRemotePlaySurfaceReady = { surface ->
+                remotePlaySurface = surface
+                remotePlayStreamPlayer?.attachSurface(surface)
+            }
+            onRemotePlaySurfaceTextureReady = { st ->
+                remotePlayOesTexture = st
+            }
+            onRemotePlayBlackoutDetected = {
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    handleRemotePlayBlackout()
+                }
             }
             onGazeRecenterTriggered = {
                 runOnUiThread {
@@ -420,6 +479,14 @@ class MainActivity : Activity() {
                 session.selectPillar(pillar)
                 renderer.requestWorldSwitch(session.activeWorld)
                 syncCinemaParamsToRenderer()
+                if (pillar == ChaosPillar.CINEMA &&
+                    companionClient != null &&
+                    (companionCatalogFailed ||
+                        (session.companionCatalog.movies.isEmpty() &&
+                            session.companionCatalog.experiences.isEmpty()))
+                ) {
+                    fetchCompanionCatalogAsync(force = true)
+                }
                 syncOverlays()
                 audioEngine.playWorldSwitch()
             },
@@ -582,6 +649,31 @@ class MainActivity : Activity() {
             },
             onParentHoldStart = ::startParentHold,
             onParentHoldEnd = ::endParentHold,
+            onCycleConsoleMode = {
+                val mode = session.cycleRemotePlayImmersiveMode()
+                remotePlayPrefs.saveConfig(session.remotePlayConfig)
+                renderer.remotePlayMode = mode
+                syncHubData()
+            },
+            onCycleConsoleTarget = {
+                val targets = listOf(
+                    RemotePlayTargetApp.PXPLAY,
+                    RemotePlayTargetApp.PS_REMOTE_PLAY,
+                    RemotePlayTargetApp.ROG_COMPANION_RELAY,
+                )
+                val idx = targets.indexOf(session.remotePlayConfig.targetApp)
+                val next = targets[(idx + 1) % targets.size]
+                session.configureRemotePlay(session.remotePlayConfig.copy(targetApp = next))
+                remotePlayPrefs.saveConfig(session.remotePlayConfig)
+                syncHubData()
+            },
+            onSwitchConsoleToBridge = ::switchConsoleToPxplayOrBridge,
+            onDismissConsoleBlackout = {
+                remotePlayBlackoutDetected = false
+                renderer.resetRemotePlayBlackoutDetector()
+                syncHubData()
+            },
+            onStartConsoleVr = ::startConsoleVrSession,
             thumbnailLoader = thumbnailLoader,
         )
         root.addView(hubOverlay, matchParent())
@@ -592,6 +684,7 @@ class MainActivity : Activity() {
         parentDrawer = ParentDrawerView(
             context = this,
             onExitVr = {
+                stopRemotePlayRuntime()
                 persistCurrentMovieResume()
                 if (moviePlayer.isPlaying()) moviePlayer.togglePlayPause()
                 session.closeDiegeticMenu()
@@ -621,6 +714,14 @@ class MainActivity : Activity() {
                 saveCinemaPreferences()
                 syncParentDrawer()
             },
+            onToggleRemotePlayWhitelist = {
+                val next = !session.remotePlayParentWhitelisted
+                session.setRemotePlayParentWhitelist(next)
+                remotePlayPrefs.saveWhitelist(next)
+                if (!next) stopRemotePlayRuntime()
+                syncParentDrawer()
+                syncHubData()
+            },
             onTriggerRest = {
                 persistCurrentMovieResume()
                 if (moviePlayer.isPlaying()) moviePlayer.togglePlayPause()
@@ -643,6 +744,7 @@ class MainActivity : Activity() {
         CinemaLibraryManager.cleanupStalePartFiles(moviesDir())
         CinemaLibraryManager.cleanupStalePartFiles(experiencesDir())
         loadCinemaPreferences()
+        loadRemotePlayPreferences()
         loadSavedCompanionConfig()
         refreshLocalLibraries()
         syncCinemaParamsToRenderer()
@@ -698,12 +800,14 @@ class MainActivity : Activity() {
         if (::renderer.isInitialized) {
             renderer.resetGazeRecenter()
         }
+        stopRemotePlayRuntime()
         glView.onPause()
         imuDriver.stop()
         super.onPause()
     }
 
     override fun onDestroy() {
+        stopRemotePlayRuntime()
         statPool.shutdownNow()
         ioPool.shutdownNow()
         if (::thumbnailLoader.isInitialized) {
@@ -722,7 +826,102 @@ class MainActivity : Activity() {
             val uri: Uri = data?.data ?: return
             val name = resolveDisplayName(uri)
             openPickedMovieUri(uri, name)
+        } else if (requestCode == RemotePlayAndroidHost.REQ_MEDIA_PROJECTION) {
+            if (resultCode == RESULT_OK && data != null && pendingProjectionStart) {
+                pendingProjectionStart = false
+                RemotePlayProjectionService.start(this) {
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        val tex = remotePlayOesTexture
+                        if (tex == null) {
+                            stopRemotePlayRuntime()
+                            hubOverlay.showHint("VR surface not ready — try again.")
+                            return@runOnUiThread
+                        }
+                        val started = remotePlayHost.startMediaProjectionCapture(
+                            resultCode = resultCode,
+                            data = data,
+                            oesTexture = tex,
+                        )
+                        if (started) {
+                            remotePlayHost.launchTargetApp(session.remotePlayConfig.targetApp)
+                        }
+                    }
+                }
+            } else {
+                pendingProjectionStart = false
+                stopRemotePlayRuntime()
+                hubOverlay.showHint("Screen projection canceled — Console VR stopped.")
+            }
         }
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val dev = event.device
+        if (dev != null && gamepadRouter.isGamepadSource(event.source)) {
+            lastControllerVid = dev.vendorId
+            lastControllerPid = dev.productId
+            val action = when (event.action) {
+                KeyEvent.ACTION_DOWN -> gamepadRouter.onKeyDown(
+                    keyCode = event.keyCode,
+                    vendorId = dev.vendorId,
+                    productId = dev.productId,
+                    repeatCount = event.repeatCount,
+                    nowMs = System.currentTimeMillis(),
+                )
+                KeyEvent.ACTION_UP -> gamepadRouter.onKeyUp(
+                    keyCode = event.keyCode,
+                    vendorId = dev.vendorId,
+                    productId = dev.productId,
+                    nowMs = System.currentTimeMillis(),
+                )
+                else -> PlayStationGamepadRouter.GamepadAction.None
+            }
+            if (session.remotePlayActive) {
+                remotePlayStreamPlayer?.sendGamepadInput(gamepadRouter.snapshot(System.currentTimeMillis()).toInputJson())
+            }
+            when (action) {
+                PlayStationGamepadRouter.GamepadAction.ToggleVrDeck -> {
+                    val open = session.toggleDiegeticMenu()
+                    syncDeckStateToRenderer()
+                    renderer.showToast(if (open) "CONTROL DECK" else "RESUMED")
+                    return true
+                }
+                PlayStationGamepadRouter.GamepadAction.RecenterHeadset -> {
+                    imuDriver.recenter()
+                    renderer.triggerFeedbackCue(CardooInputRouter.FeedbackCueKind.RECENTER)
+                    renderer.showToast("RECENTERED")
+                    return true
+                }
+                PlayStationGamepadRouter.GamepadAction.None -> Unit
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+        val dev = ev.device
+        if (dev != null && gamepadRouter.isGamepadSource(ev.source) && ev.action == MotionEvent.ACTION_MOVE) {
+            lastControllerVid = dev.vendorId
+            lastControllerPid = dev.productId
+            val snap = gamepadRouter.onMotionAxes(
+                vendorId = dev.vendorId,
+                productId = dev.productId,
+                lx = ev.getAxisValue(MotionEvent.AXIS_X),
+                ly = ev.getAxisValue(MotionEvent.AXIS_Y),
+                rx = ev.getAxisValue(MotionEvent.AXIS_Z),
+                ry = ev.getAxisValue(MotionEvent.AXIS_RZ),
+                l2 = ev.getAxisValue(MotionEvent.AXIS_LTRIGGER),
+                r2 = ev.getAxisValue(MotionEvent.AXIS_RTRIGGER),
+                dpadX = ev.getAxisValue(MotionEvent.AXIS_HAT_X),
+                dpadY = ev.getAxisValue(MotionEvent.AXIS_HAT_Y),
+            )
+            if (session.remotePlayActive) {
+                remotePlayStreamPlayer?.sendGamepadInput(snap.toInputJson())
+                return true
+            }
+        }
+        return super.dispatchGenericMotionEvent(ev)
     }
 
     private fun openPickedMovieUri(uri: Uri, name: String) {
@@ -1646,6 +1845,10 @@ class MainActivity : Activity() {
     }
 
     private fun enterVrModeForActivePillar(streamOverride: CompanionMediaItem? = null, localFileOverride: File? = null) {
+        if (streamOverride == null && localFileOverride == null && session.activePillar == ChaosPillar.CONSOLE) {
+            startConsoleVrSession()
+            return
+        }
         session.enterVrMode()
         session.closeDiegeticMenu()
         renderer.vrStereoMode = true
@@ -2186,6 +2389,7 @@ class MainActivity : Activity() {
                         companionClient = activeClient
                     }
                     session.setCompanionState(activeCfg, cat)
+                    companionCatalogFailed = false
                     if (session.diegeticMenuOpen) syncDeckStateToRenderer()
                     val mode = activeClient.activeTransportLabel()
                     val endpoint = activeCfg.displayEndpointLabel(mode)
@@ -2197,6 +2401,7 @@ class MainActivity : Activity() {
                 runOnUiThread {
                     if (companionClient !== client || epoch != catalogFetchEpoch.get()) return@runOnUiThread
                     catalogFetchInFlight = false
+                    companionCatalogFailed = true
                     session.setCompanionState(cfg, CompanionCatalog(emptyList(), emptyList()))
                     if (session.diegeticMenuOpen) syncDeckStateToRenderer()
                     companionStatusText = "Companion: Offline • ${cfg.displayEndpointLabel(null)} [${err.javaClass.simpleName}]"
@@ -2482,6 +2687,139 @@ class MainActivity : Activity() {
             }
             hubOverlay.updateCinemaTimeline(displayPos, moviePlayer.durationMs())
         }
+        val report = evaluateConsolePreflight()
+        hubOverlay.updateConsolePanel(
+            report = report,
+            mode = session.remotePlayConfig.immersiveMode,
+            target = session.remotePlayConfig.targetApp,
+            companionPaired = companionClient != null,
+            fps = if (::renderer.isInitialized && renderer.remotePlayFps > 0f) renderer.remotePlayFps else remotePlayFps,
+            rttMs = remotePlayRttMs,
+            blackoutDetected = remotePlayBlackoutDetected,
+        )
+    }
+
+    private fun loadRemotePlayPreferences() {
+        session.setRemotePlayParentWhitelist(remotePlayPrefs.loadWhitelist())
+        session.configureRemotePlay(remotePlayPrefs.loadConfig())
+        if (::renderer.isInitialized) {
+            renderer.remotePlayMode = session.remotePlayConfig.immersiveMode
+            renderer.remotePlayParallaxDeg = session.remotePlayConfig.parallaxDeg
+            renderer.remotePlayPaniniD = session.remotePlayConfig.paniniD
+            renderer.remotePlayHorizontalFovDeg = session.remotePlayConfig.domeHorizontalFovDeg
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun isWifi5GhzOr6Ghz(): Boolean = try {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val net = cm?.activeNetwork
+        val caps = net?.let { cm.getNetworkCapabilities(it) }
+        if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) != true) {
+            false
+        } else {
+            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                caps.transportInfo as? WifiInfo
+            } else {
+                null
+            } ?: (applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)?.connectionInfo
+            val freq = info?.frequency ?: -1
+            freq >= 4900
+        }
+    } catch (_: Throwable) {
+        false
+    }
+
+    private fun evaluateConsolePreflight() = remotePlayHost.preflight(
+        target = session.remotePlayConfig.targetApp,
+        companionPaired = companionClient != null,
+        parentWhitelisted = session.remotePlayParentWhitelisted,
+        controllerVid = lastControllerVid,
+        controllerPid = lastControllerPid,
+        usbOtg = false,
+        btHeadset = false,
+        wifi5Ghz = isWifi5GhzOr6Ghz(),
+    )
+
+    private fun startConsoleVrSession() {
+        val report = evaluateConsolePreflight()
+        if (!report.parentApproved) {
+            hubOverlay.showHint("Console / PS5 VR is locked — unlock inside PARENTS drawer (5s hold).")
+            return
+        }
+        if (!report.canStartSession) {
+            hubOverlay.showHint("Install PXPlay or pair ROG Companion Bridge to start Console VR.")
+            return
+        }
+        remotePlayBlackoutDetected = false
+        renderer.resetRemotePlayBlackoutDetector()
+        if (!session.startRemotePlaySession(report.selectedTarget)) return
+        renderer.remotePlayActive = true
+        renderer.remotePlayMode = session.remotePlayConfig.immersiveMode
+        renderer.vrStereoMode = true
+        syncKeepScreenOn()
+        syncOverlays()
+
+        val client = companionClient
+        if (report.ingestTier == org.automatest.chaosvr.media.RemotePlayIngestTier.ROG_COMPANION_STREAM && client != null) {
+            val api = RemotePlayApiClient(client)
+            val player = RemotePlayStreamPlayer(
+                apiClient = api,
+                onDepthMap = { depth, w, h -> renderer.uploadRemotePlayDepthMap(depth, w, h) },
+                onStatusUpdate = { fps, rtt ->
+                    remotePlayFps = fps
+                    remotePlayRttMs = rtt
+                },
+                headQuatProvider = { imuDriver.currentHeadQuaternion() },
+            )
+            remotePlaySurface?.let { player.attachSurface(it) }
+            remotePlayStreamPlayer = player
+            player.start(session.remotePlayConfig)
+        } else {
+            pendingProjectionStart = true
+            try {
+                startActivityForResult(
+                    remotePlayHost.createSingleAppCaptureIntent(),
+                    RemotePlayAndroidHost.REQ_MEDIA_PROJECTION,
+                )
+            } catch (_: Throwable) {
+                pendingProjectionStart = false
+                stopRemotePlayRuntime()
+                hubOverlay.showHint("Could not request single-app capture consent.")
+            }
+        }
+    }
+
+    private fun handleRemotePlayBlackout() {
+        remotePlayBlackoutDetected = true
+        stopRemotePlayRuntime()
+        session.exitVrMode()
+        session.selectPillar(ChaosPillar.CONSOLE)
+        renderer.vrStereoMode = false
+        renderer.remotePlayActive = false
+        syncOverlays()
+        hubOverlay.showHint(getString(R.string.console_blackout_recovery))
+    }
+
+    private fun switchConsoleToPxplayOrBridge() {
+        val next = remotePlayHost.preferredStandaloneTarget(companionClient != null)
+        session.configureRemotePlay(session.remotePlayConfig.copy(targetApp = next))
+        remotePlayPrefs.saveConfig(session.remotePlayConfig)
+        remotePlayBlackoutDetected = false
+        renderer.resetRemotePlayBlackoutDetector()
+        syncHubData()
+        hubOverlay.showHint("Switched target to ${next.displayName}. Tap ENTER VR GAMING.")
+    }
+
+    private fun stopRemotePlayRuntime() {
+        remotePlayStreamPlayer?.shutdown()
+        remotePlayStreamPlayer = null
+        remotePlayHost.release()
+        RemotePlayProjectionService.stop(this)
+        if (::renderer.isInitialized) {
+            renderer.remotePlayActive = false
+        }
+        session.stopRemotePlaySession()
     }
 
     @Suppress("DEPRECATION")
@@ -2581,6 +2919,7 @@ class MainActivity : Activity() {
             sessionCapMin = session.restTimer.sessionCapMinutes,
             thermalLabel = session.thermalLabel,
             gazeRecenterEnabled = session.gazeRecenterEnabled,
+            remotePlayWhitelisted = session.remotePlayParentWhitelisted,
         )
     }
 

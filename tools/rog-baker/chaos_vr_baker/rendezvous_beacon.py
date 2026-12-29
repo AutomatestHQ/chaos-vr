@@ -21,8 +21,9 @@ BEACON_VERSION = "CVRB1"
 DEFAULT_BEACON_RELAY_URL = "https://ntfy.sh"
 BEACON_MAX_AGE_MS = 72 * 60 * 60 * 1000
 BEACON_MAX_FUTURE_SKEW_MS = 5 * 60 * 1000
-BEACON_PUBLISH_INTERVAL_S = 12 * 60 * 60
+BEACON_PUBLISH_INTERVAL_S = 90 * 60
 BEACON_FAILURE_RETRY_S = 5 * 60
+BEACON_MAX_FAILURE_BACKOFF_S = 30 * 60
 MIN_BEACON_REFRESH_INTERVAL_S = 60
 MAX_BEACON_REFRESH_INTERVAL_S = 72 * 60 * 60
 BEACON_HTTP_TIMEOUT_S = 8.0
@@ -358,7 +359,7 @@ def publish_beacon(
 
 
 class RendezvousBeaconPublisher:
-    """Background daemon publisher that refreshes encrypted CVRB1 beacons every 12h."""
+    """Background daemon publisher that refreshes encrypted CVRB1 beacons every 90m with exponential backoff."""
 
     def __init__(
         self,
@@ -370,6 +371,7 @@ class RendezvousBeaconPublisher:
         relay_url: str = DEFAULT_BEACON_RELAY_URL,
         interval_s: float = BEACON_PUBLISH_INTERVAL_S,
         failure_retry_s: float = BEACON_FAILURE_RETRY_S,
+        max_failure_backoff_s: float = BEACON_MAX_FAILURE_BACKOFF_S,
         publish_fn: Callable[..., tuple[bool, str]] | None = None,
         on_event: Callable[[str], None] | None = None,
     ) -> None:
@@ -381,25 +383,45 @@ class RendezvousBeaconPublisher:
         max_wait_s = float(MAX_BEACON_REFRESH_INTERVAL_S)
         self.interval_s = _validate_positive_timeout_s(interval_s, "interval_s", max_s=max_wait_s)
         self.failure_retry_s = _validate_positive_timeout_s(failure_retry_s, "failure_retry_s", max_s=max_wait_s)
+        self.max_failure_backoff_s = _validate_positive_timeout_s(
+            max_failure_backoff_s,
+            "max_failure_backoff_s",
+            max_s=max_wait_s,
+        )
         self._publish_fn = publish_fn or publish_beacon
         self._on_event = on_event
         self._cond = threading.Condition()
         self._stopped = False
         self._target_url = ""
         self._dirty = False
+        self._consecutive_failures = 0
         self._thread: threading.Thread | None = None
 
-    def notify_tunnel_url(self, tunnel_url: str) -> None:
+    def next_retry_delay_s(self) -> float:
+        """Compute bounded exponential retry delay for consecutive transient publish failures."""
+        if self._consecutive_failures <= 0:
+            return self.interval_s
+        cap = min(self.interval_s, self.max_failure_backoff_s)
+        exponent = min(self._consecutive_failures - 1, 30)
+        return min(cap, self.failure_retry_s * (2 ** exponent))
+
+    def notify_tunnel_url(self, tunnel_url: str, *, force: bool = False) -> None:
         clean = validate_tunnel_url(tunnel_url)
         if not clean:
             return
         with self._cond:
             if self._stopped:
                 return
-            if clean == self._target_url and self._thread is not None and self._thread.is_alive():
+            if (
+                not force
+                and clean == self._target_url
+                and self._thread is not None
+                and self._thread.is_alive()
+            ):
                 return
             self._target_url = clean
             self._dirty = True
+            self._consecutive_failures = 0
             if self._thread is None or not self._thread.is_alive():
                 self._thread = threading.Thread(
                     target=self._run,
@@ -434,7 +456,13 @@ class RendezvousBeaconPublisher:
                 )
             except Exception as exc:  # noqa: BLE001
                 ok, msg = False, f"beacon publish failed ({type(exc).__name__})"
-            wait_s = self.interval_s if ok else min(self.interval_s, self.failure_retry_s)
+            with self._cond:
+                if ok:
+                    self._consecutive_failures = 0
+                    wait_s = self.interval_s
+                else:
+                    self._consecutive_failures += 1
+                    wait_s = self.next_retry_delay_s()
             if self._on_event is not None:
                 self._on_event(msg)
 

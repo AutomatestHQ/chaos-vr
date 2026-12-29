@@ -77,7 +77,7 @@ class CiGatesTest(unittest.TestCase):
                 '<path android:fillColor="#4ADE32" android:pathData="M54 50 L58 54 L54 58 L50 54 Z"/></vector>\n',
                 encoding="utf-8",
             )
-            self.assertTrue(any("25.00dp" in f for f in check_brand_palette.audit_repo(root)))
+            self.assertTrue(any("31.00dp" in f for f in check_brand_palette.audit_repo(root)))
 
     def test_brand_enforces_wcag_framing_on_garnet_dark(self) -> None:
         with tempfile.TemporaryDirectory() as td:

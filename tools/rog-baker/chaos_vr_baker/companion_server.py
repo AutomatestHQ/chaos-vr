@@ -36,6 +36,11 @@ from .media_transcoder import (
     plan_playback_strategy,
     probe_media_streams,
 )
+from .remote_play_relay import (
+    MAX_INPUT_PAYLOAD_BYTES,
+    MAX_STREAM_FRAMES,
+    RemotePlayBridgeSession,
+)
 from .rendezvous_beacon import (
     BEACON_FAILURE_RETRY_S,
     BEACON_PUBLISH_INTERVAL_S,
@@ -296,14 +301,14 @@ class CloudflaredTunnelManager:
         with self._lock:
             self._beacon_publisher = publisher
 
-    def _notify_beacon(self, url: str) -> None:
+    def _notify_beacon(self, url: str, *, force: bool = False) -> None:
         if not url:
             return
         with self._lock:
             publisher = self._beacon_publisher
             enabled = self.beacon_enabled
         if enabled and publisher is not None:
-            publisher.notify_tunnel_url(url)
+            publisher.notify_tunnel_url(url, force=force)
 
     def record_output_line(self, raw_line: str) -> str:
         with self._lock:
@@ -356,6 +361,8 @@ class CloudflaredTunnelManager:
                 "--no-tls-verify",
             ]
             return cmd, env, "quick"
+        if self.named_tunnel_url:
+            return [], env, "static"
         return [], env, "disabled"
 
     def _try_adopt_live_quick_tunnel(self) -> str:
@@ -387,10 +394,29 @@ class CloudflaredTunnelManager:
                 self.mode = "disabled"
                 self._last_event = "disabled"
             return ""
+        if mode == "static":
+            ev = "static public url active"
+            with self._lock:
+                self.mode = "static"
+                self.tunnel_url = self.named_tunnel_url
+                self._adopted_tunnel = False
+                self._adopted_pid = None
+                self._last_event = ev
+                self._output_ring.append(ev)
+                write_tunnel_state(
+                    self.cert_dir,
+                    self.tunnel_url,
+                    "static",
+                    ready=True,
+                    last_event=ev,
+                )
+                self._ready_event.set()
+            self._notify_beacon(self.tunnel_url, force=True)
+            return self.tunnel_url
         if mode == "quick":
             adopted_url = self._try_adopt_live_quick_tunnel()
             if adopted_url:
-                self._notify_beacon(adopted_url)
+                self._notify_beacon(adopted_url, force=True)
                 return adopted_url
         with self._lock:
             self.mode = mode
@@ -407,6 +433,7 @@ class CloudflaredTunnelManager:
                     ready=False,
                     last_event="named tunnel starting",
                 )
+            self._notify_beacon(self.named_tunnel_url, force=True)
         threading.Thread(
             target=self._supervise,
             args=(cmd, env, mode),
@@ -461,6 +488,7 @@ class CloudflaredTunnelManager:
             if already_stopped:
                 self._terminate_proc(proc)
                 return
+            announced_in_proc = False
             if proc.stdout is not None:
                 for line in proc.stdout:
                     if self._stop_event.is_set():
@@ -476,7 +504,7 @@ class CloudflaredTunnelManager:
                                     break
                                 changed = found != self.tunnel_url
                                 self.tunnel_url = found
-                                if changed:
+                                if changed or not announced_in_proc:
                                     write_tunnel_state(
                                         self.cert_dir,
                                         found,
@@ -486,9 +514,10 @@ class CloudflaredTunnelManager:
                                         pid=proc.pid,
                                     )
                                     should_notify = True
+                                    announced_in_proc = True
                                 self._ready_event.set()
                             if should_notify:
-                                self._notify_beacon(found)
+                                self._notify_beacon(found, force=True)
                     elif mode == "named" and "registered tunnel connection" in redacted.lower():
                         named_url = ""
                         with self._lock:
@@ -505,7 +534,7 @@ class CloudflaredTunnelManager:
                             )
                             self._ready_event.set()
                         if named_url:
-                            self._notify_beacon(named_url)
+                            self._notify_beacon(named_url, force=True)
                     if self._stop_event.is_set():
                         break
             rc = proc.wait()
@@ -788,6 +817,7 @@ class CompanionState:
         self._sha_cache: dict[tuple[str, int, int], str] = {}
         self._enhance_jobs: dict[str, dict[str, object]] = {}
         self._stream_sem = threading.BoundedSemaphore(value=MAX_CONCURRENT_STREAMS)
+        self.remote_play = RemotePlayBridgeSession()
 
     def tunnel_diagnostics(self) -> dict[str, object]:
         mgr = self.tunnel_manager
@@ -1148,7 +1178,14 @@ def _make_handler(state: CompanionState) -> type[BaseHTTPRequestHandler]:
         def _is_authorized(self) -> bool:
             # Header-only token authentication (CWE-598: never accept bearer tokens in URL queries).
             header_tok = self.headers.get("X-ChaosVR-Token", "").strip()
-            return bool(header_tok) and hmac.compare_digest(header_tok, state.token)
+            if header_tok and hmac.compare_digest(header_tok, state.token):
+                return True
+            auth_hdr = self.headers.get("Authorization", "").strip()
+            if auth_hdr.lower().startswith("bearer "):
+                bearer = auth_hdr[7:].strip()
+                if bearer and hmac.compare_digest(bearer, state.token):
+                    return True
+            return False
 
         def _attach_server_proof(self, path_only: str) -> None:
             nonce = self.headers.get("X-ChaosVR-Nonce", "").strip()
@@ -1461,6 +1498,108 @@ def _make_handler(state: CompanionState) -> type[BaseHTTPRequestHandler]:
                 return
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
 
+        def _read_json_body(self, max_bytes: int = MAX_INPUT_PAYLOAD_BYTES, timeout_s: float = 5.0) -> tuple[dict[str, object] | None, int, str]:
+            raw_len = self.headers.get("Content-Length", "0").strip()
+            try:
+                content_len = int(raw_len)
+            except ValueError:
+                return None, int(HTTPStatus.BAD_REQUEST), "invalid_content_length"
+            if content_len < 0:
+                return None, int(HTTPStatus.BAD_REQUEST), "invalid_content_length"
+            if content_len > max_bytes:
+                return None, int(HTTPStatus.REQUEST_ENTITY_TOO_LARGE), "payload_too_large"
+            if content_len == 0:
+                return {}, 0, ""
+            conn = getattr(self, "connection", None)
+            prev_timeout: float | None = None
+            has_timeout = conn is not None and hasattr(conn, "gettimeout") and hasattr(conn, "settimeout")
+            if has_timeout:
+                try:
+                    prev_timeout = conn.gettimeout()
+                    conn.settimeout(timeout_s)
+                except OSError:
+                    has_timeout = False
+            try:
+                body = self.rfile.read(content_len)
+            except (socket.timeout, TimeoutError):
+                self.close_connection = True
+                return None, int(HTTPStatus.REQUEST_TIMEOUT), "request_timeout"
+            except (OSError, ssl.SSLError):
+                self.close_connection = True
+                return None, int(HTTPStatus.BAD_REQUEST), "read_error"
+            finally:
+                if has_timeout:
+                    try:
+                        conn.settimeout(prev_timeout)
+                    except OSError:
+                        pass
+            if len(body) != content_len:
+                return None, int(HTTPStatus.BAD_REQUEST), "truncated_body"
+            try:
+                parsed = json.loads(body.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                return None, int(HTTPStatus.BAD_REQUEST), "invalid_json"
+            if not isinstance(parsed, dict):
+                return None, int(HTTPStatus.BAD_REQUEST), "expected_json_object"
+            return parsed, 0, ""
+
+        def _handle_remoteplay_stream(self, query: str) -> None:
+            params = urllib.parse.parse_qs(query, keep_blank_values=False)
+            max_frames = 60
+            if "max_frames" in params:
+                raw_mf = params["max_frames"][0].strip()
+                if not re.fullmatch(r"\d+", raw_mf, flags=re.ASCII):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_max_frames"})
+                    return
+                max_frames = int(raw_mf)
+                if not (1 <= max_frames <= MAX_STREAM_FRAMES):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_max_frames"})
+                    return
+            synthetic = (params.get("synthetic", ["0"])[0] or "0").strip().lower() in ("1", "true", "yes")
+            ok_ready, ready_code, ready_err = state.remote_play.preflight_stream(synthetic=synthetic)
+            if not ok_ready:
+                self._send_json(ready_code, {"error": ready_err})
+                return
+            if not state._stream_sem.acquire(blocking=False):
+                self._send_json(HTTPStatus.TOO_MANY_REQUESTS, {"error": "too_many_streams"})
+                return
+            headers_sent = False
+            try:
+                path_only = urllib.parse.urlsplit(self.path).path
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Transfer-Encoding", "chunked")
+                self._attach_server_proof(path_only)
+                self.end_headers()
+                headers_sent = True
+                disconnected = False
+                for packet in state.remote_play.iter_authenticated_frames(
+                    state.token,
+                    max_frames=max_frames,
+                    synthetic=synthetic,
+                ):
+                    frame = f"{len(packet):x}\r\n".encode("ascii") + packet + b"\r\n"
+                    if not self._write_bytes(frame):
+                        disconnected = True
+                        break
+                if not disconnected:
+                    self._write_bytes(b"0\r\n\r\n")
+            except RuntimeError as exc:
+                if not headers_sent:
+                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(exc)})
+                else:
+                    self.close_connection = True
+            except ValueError as exc:
+                if not headers_sent:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                else:
+                    self.close_connection = True
+            except (OSError, ssl.SSLError):
+                self.close_connection = True
+            finally:
+                state._stream_sem.release()
+
         def do_GET(self) -> None:
             parsed = urllib.parse.urlsplit(self.path)
             if not self._is_authorized():
@@ -1480,10 +1619,17 @@ def _make_handler(state: CompanionState) -> type[BaseHTTPRequestHandler]:
                     "tunnel_mode": t_diag["tunnel_mode"],
                     "tunnel_ready": t_diag["tunnel_ready"],
                     "tunnel_last_event": t_diag["tunnel_last_event"],
+                    "remote_play_available": True,
                 })
                 return
             if parsed.path == "/api/v1/catalog":
                 self._send_json(HTTPStatus.OK, state.catalog())
+                return
+            if parsed.path == "/api/v1/remoteplay/status":
+                self._send_json(HTTPStatus.OK, state.remote_play.status())
+                return
+            if parsed.path == "/api/v1/remoteplay/stream":
+                self._handle_remoteplay_stream(parsed.query)
                 return
             parts = [p for p in parsed.path.split("/") if p]
             if len(parts) == 5 and parts[:3] == ["api", "v1", "media"]:
@@ -1507,6 +1653,51 @@ def _make_handler(state: CompanionState) -> type[BaseHTTPRequestHandler]:
             parsed = urllib.parse.urlsplit(self.path)
             if not self._is_authorized():
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
+                return
+            if parsed.path == "/api/v1/remoteplay/start":
+                body, err_code, err_msg = self._read_json_body()
+                if body is None:
+                    self._send_json(err_code, {"error": err_msg})
+                    return
+                try:
+                    status = state.remote_play.start(
+                        capture_mode=body.get("capture_mode") if "capture_mode" in body else None,  # type: ignore[arg-type]
+                        source_label=body.get("source_label") if "source_label" in body else None,  # type: ignore[arg-type]
+                        width=body.get("width") if "width" in body else None,  # type: ignore[arg-type]
+                        height=body.get("height") if "height" in body else None,  # type: ignore[arg-type]
+                        fps=body.get("fps") if "fps" in body else None,  # type: ignore[arg-type]
+                        codec=body.get("codec") if "codec" in body else None,  # type: ignore[arg-type]
+                        audio_channels=body.get("audio_channels") if "audio_channels" in body else None,  # type: ignore[arg-type]
+                        depth_enabled=body.get("depth_enabled") if "depth_enabled" in body else None,  # type: ignore[arg-type]
+                        depth_model_id=body.get("depth_model_id") if "depth_model_id" in body else None,  # type: ignore[arg-type]
+                        depth_spdx_license=body.get("depth_spdx_license") if "depth_spdx_license" in body else None,  # type: ignore[arg-type]
+                        target=body.get("target") if "target" in body else None,  # type: ignore[arg-type]
+                        mode=body.get("mode") if "mode" in body else None,  # type: ignore[arg-type]
+                        upscale=body.get("upscale") if "upscale" in body else None,  # type: ignore[arg-type]
+                        surround71=body.get("surround71") if "surround71" in body else None,  # type: ignore[arg-type]
+                        panini_d=body.get("panini_d") if "panini_d" in body else None,  # type: ignore[arg-type]
+                        fov_deg=body.get("fov_deg") if "fov_deg" in body else None,  # type: ignore[arg-type]
+                        parallax_deg=body.get("parallax_deg") if "parallax_deg" in body else None,  # type: ignore[arg-type]
+                    )
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                self._send_json(HTTPStatus.OK, status)
+                return
+            if parsed.path == "/api/v1/remoteplay/stop":
+                self._send_json(HTTPStatus.OK, state.remote_play.stop())
+                return
+            if parsed.path == "/api/v1/remoteplay/input":
+                body, err_code, err_msg = self._read_json_body()
+                if body is None:
+                    self._send_json(err_code, {"error": err_msg})
+                    return
+                try:
+                    receipt = state.remote_play.accept_gamepad_input(body)
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                self._send_json(HTTPStatus.OK, receipt)
                 return
             parts = [p for p in parsed.path.split("/") if p]
             if len(parts) == 5 and parts[:3] == ["api", "v1", "enhance"]:
@@ -1576,7 +1767,7 @@ class CompanionServer:
             )
             tunnel_manager.attach_beacon_publisher(publisher)
         if existing_url:
-            tunnel_manager._notify_beacon(existing_url)
+            tunnel_manager._notify_beacon(existing_url, force=True)
 
     def pairing_uri(
         self,
@@ -1607,5 +1798,6 @@ class CompanionServer:
         self.httpd.serve_forever()
 
     def shutdown(self) -> None:
+        self.state.remote_play.stop()
         self.httpd.shutdown()
         self.httpd.server_close()

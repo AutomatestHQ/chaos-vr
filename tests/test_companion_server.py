@@ -586,6 +586,314 @@ class CompanionServerTest(unittest.TestCase):
             finally:
                 srv.httpd.server_close()
 
+    def test_companion_restart_rotated_tunnel_publishes_decryptable_cvrb1_beacon(self) -> None:
+        from chaos_vr_baker.rendezvous_beacon import (
+            RendezvousBeaconPublisher,
+            decrypt_beacon,
+            encrypt_beacon,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cert_dir = root / "tls"
+            movies_dir = root / "movies"
+            exp_dir = root / "experiences"
+            movies_dir.mkdir()
+            exp_dir.mkdir()
+
+            wires: list[str] = []
+            ev = threading.Event()
+
+            def _capture_publish(tok: str, pin: str, url: str, **kwargs: object) -> tuple[bool, str]:
+                wires.append(encrypt_beacon(tok, pin, url, host=str(kwargs["host"]), port=int(kwargs["port"])))
+                ev.set()
+                return True, "beacon published (HTTP 200)"
+
+            # Restart server onto a rotated static/tunnel URL and verify immediate publish + decryption.
+            srv = CompanionServer(movies_dir, exp_dir, host="127.0.0.1", port=0, cert_dir=cert_dir)
+            try:
+                pub = RendezvousBeaconPublisher(
+                    srv.token,
+                    srv.spki_sha256,
+                    host=srv.primary_host,
+                    port=srv.port,
+                    publish_fn=_capture_publish,
+                )
+                rotated_url = "https://rotated-second-vr.trycloudflare.com"
+                mgr = CloudflaredTunnelManager(
+                    srv.port,
+                    cert_dir=cert_dir,
+                    named_tunnel_url=rotated_url,
+                    beacon_publisher=pub,
+                )
+                srv.attach_tunnel_manager(mgr)
+                self.assertEqual(mgr.start(timeout_s=1.0), rotated_url)
+                self.assertTrue(ev.wait(timeout=3.0))
+                self.assertTrue(wires)
+                decoded = decrypt_beacon(wires[-1], srv.token, srv.spki_sha256)
+                self.assertIsNotNone(decoded)
+                assert decoded is not None
+                self.assertEqual(decoded["url"], rotated_url)
+                self.assertEqual(decoded["port"], srv.port)
+                mgr.stop()
+            finally:
+                srv.httpd.server_close()
+
+    def test_remoteplay_https_e2e_stream_auth_input_and_spdx_guard(self) -> None:
+        import struct
+        from chaos_vr_baker.remote_play_relay import unpack_authenticated_relay_frame
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cert_dir = root / "tls"
+            movies_dir = root / "movies"
+            exp_dir = root / "experiences"
+            movies_dir.mkdir()
+            exp_dir.mkdir()
+
+            cert_path, _, pin_hex = ensure_pinned_tls_cert(cert_dir, san_ips=["127.0.0.1"])
+            server = CompanionServer(movies_dir, exp_dir, host="127.0.0.1", port=0, cert_dir=cert_dir)
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                client_ctx = ssl.create_default_context(cafile=str(cert_path))
+                client_ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+                base = f"https://127.0.0.1:{server.port}"
+                hdrs = {"X-ChaosVR-Token": server.token}
+                bearer_hdrs = {"Authorization": f"Bearer {server.token}"}
+
+                # Health reports remote_play_available=True.
+                with urllib.request.urlopen(urllib.request.Request(f"{base}/api/v1/health", headers=hdrs), context=client_ctx, timeout=5) as r:
+                    self.assertTrue(json.loads(r.read().decode("utf-8"))["remote_play_available"])
+
+                # Bad token rejected (401) across remoteplay routes.
+                with self.assertRaises(urllib.error.HTTPError) as ctx_401:
+                    urllib.request.urlopen(
+                        urllib.request.Request(f"{base}/api/v1/remoteplay/status", headers={"X-ChaosVR-Token": "bad-token-1234567890"}),
+                        context=client_ctx,
+                        timeout=5,
+                    )
+                self.assertEqual(ctx_401.exception.code, 401)
+
+                # Bearer auth accepted on status endpoint.
+                with urllib.request.urlopen(urllib.request.Request(f"{base}/api/v1/remoteplay/status", headers=bearer_hdrs), context=client_ctx, timeout=5) as r:
+                    st = json.loads(r.read().decode("utf-8"))
+                    self.assertTrue(st["available"])
+                    self.assertFalse(st["active"])
+
+                # Non-synthetic stream before start returns 409 Conflict.
+                with self.assertRaises(urllib.error.HTTPError) as ctx_409:
+                    urllib.request.urlopen(urllib.request.Request(f"{base}/api/v1/remoteplay/stream?max_frames=5", headers=hdrs), context=client_ctx, timeout=5)
+                self.assertEqual(ctx_409.exception.code, 409)
+
+                # Invalid depth model rejected (400).
+                bad_req = urllib.request.Request(
+                    f"{base}/api/v1/remoteplay/start",
+                    data=json.dumps({
+                        "capture_mode": "synthetic_test",
+                        "depth_enabled": True,
+                        "depth_model_id": "depth-anything-v2-large-fp16",
+                        "depth_spdx_license": "CC-BY-NC-4.0",
+                    }).encode("utf-8"),
+                    headers={**hdrs, "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_400:
+                    urllib.request.urlopen(bad_req, context=client_ctx, timeout=5)
+                self.assertEqual(ctx_400.exception.code, 400)
+
+                # Start synthetic bridge with 7.1 PCM audio + Apache-2.0 depth map.
+                start_req = urllib.request.Request(
+                    f"{base}/api/v1/remoteplay/start",
+                    data=json.dumps({
+                        "capture_mode": "synthetic_test",
+                        "codec": "hevc_nvenc",
+                        "width": 1280,
+                        "height": 720,
+                        "fps": 60,
+                        "audio_channels": 8,
+                        "depth_enabled": True,
+                        "depth_model_id": "depth-anything-v2-small-fp16",
+                        "depth_spdx_license": "Apache-2.0",
+                    }).encode("utf-8"),
+                    headers={**hdrs, "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(start_req, context=client_ctx, timeout=5) as r:
+                    started = json.loads(r.read().decode("utf-8"))
+                    self.assertTrue(started["active"])
+                    self.assertTrue(started["depth_enabled"])
+
+                # Stream 35 authenticated CVRP packets over HTTPS + verify X-ChaosVR-Server-Proof + HMAC-SHA256.
+                nonce = "fedcba9876543210fedcba9876543210"
+                stream_req = urllib.request.Request(
+                    f"{base}/api/v1/remoteplay/stream?max_frames=35&synthetic=1",
+                    headers={**hdrs, "X-ChaosVR-Nonce": nonce},
+                )
+                with urllib.request.urlopen(stream_req, context=client_ctx, timeout=10) as r:
+                    self.assertEqual(r.status, 200)
+                    self.assertEqual(r.headers["Content-Type"], "application/octet-stream")
+                    self.assertEqual(
+                        r.headers["X-ChaosVR-Server-Proof"],
+                        compute_server_proof(server.token, pin_hex, nonce, "/api/v1/remoteplay/stream"),
+                    )
+                    raw_stream = r.read()
+
+                offset = 0
+                decoded_pkts = []
+                while offset < len(raw_stream):
+                    (plen,) = struct.unpack_from("!I", raw_stream, offset)
+                    offset += 4
+                    frame_bytes = raw_stream[offset : offset + plen]
+                    offset += plen
+                    pkt = unpack_authenticated_relay_frame(frame_bytes, server.token)
+                    decoded_pkts.append(pkt)
+                self.assertEqual(len(decoded_pkts), 35)
+                self.assertEqual(decoded_pkts[0].sequence, 0)
+                self.assertTrue(decoded_pkts[0].video_payload.startswith(b"\x00\x00\x00\x01"))
+                self.assertEqual(decoded_pkts[0].audio_channels, 8)
+                self.assertGreater(len(decoded_pkts[0].audio_pcm_f32le), 0)
+                self.assertGreater(len(decoded_pkts[0].depth_u8_payload), 0)
+
+                # Relay valid DualSense fallback input.
+                in_req = urllib.request.Request(
+                    f"{base}/api/v1/remoteplay/input",
+                    data=json.dumps({
+                        "vid": 0x054C,
+                        "pid": 0x0CE6,
+                        "buttons": 0x0001,
+                        "hat": 0,
+                        "axes": {"lx": 0.25, "ly": -0.5},
+                        "triggers": {"l2": 0.0, "r2": 0.75},
+                    }).encode("utf-8"),
+                    headers={**hdrs, "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(in_req, context=client_ctx, timeout=5) as r:
+                    receipt = json.loads(r.read().decode("utf-8"))
+                    self.assertTrue(receipt["accepted"])
+                    self.assertEqual(receipt["inputs_received"], 1)
+
+                # Reject out-of-range axis (400) and oversized input payload (413).
+                bad_axis = urllib.request.Request(
+                    f"{base}/api/v1/remoteplay/input",
+                    data=json.dumps({"axes": {"lx": 1.5}}).encode("utf-8"),
+                    headers={**hdrs, "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_axis:
+                    urllib.request.urlopen(bad_axis, context=client_ctx, timeout=5)
+                self.assertEqual(ctx_axis.exception.code, 400)
+
+                big_in = urllib.request.Request(
+                    f"{base}/api/v1/remoteplay/input",
+                    data=b"{" + (b'"a":1,' * 800) + b'"z":1}',
+                    headers={**hdrs, "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_big:
+                    urllib.request.urlopen(big_in, context=client_ctx, timeout=5)
+                self.assertEqual(ctx_big.exception.code, 413)
+
+                # Stop bridge cleanly.
+                stop_req = urllib.request.Request(f"{base}/api/v1/remoteplay/stop", headers=hdrs, method="POST")
+                with urllib.request.urlopen(stop_req, context=client_ctx, timeout=5) as r:
+                    stopped = json.loads(r.read().decode("utf-8"))
+                    self.assertFalse(stopped["active"])
+                    self.assertEqual(stopped["frames_sent"], 35)
+
+                # Android client fields (/start metadata + flat /input) round-trip cleanly.
+                android_start = urllib.request.Request(
+                    f"{base}/api/v1/remoteplay/start",
+                    data=json.dumps({
+                        "target": "ps5",
+                        "mode": "synthetic_test",
+                        "upscale": "sgsr",
+                        "surround71": True,
+                        "panini_d": 0.5,
+                        "fov_deg": 100.0,
+                        "parallax_deg": 1.2,
+                    }).encode("utf-8"),
+                    headers={**hdrs, "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(android_start, context=client_ctx, timeout=5) as r:
+                    ast_res = json.loads(r.read().decode("utf-8"))
+                    self.assertEqual(ast_res["audio_channels"], 8)
+                    self.assertEqual(ast_res["projection"]["target"], "ps5")
+                    self.assertEqual(ast_res["projection"]["panini_d"], 0.5)
+
+                flat_in = urllib.request.Request(
+                    f"{base}/api/v1/remoteplay/input",
+                    data=json.dumps({
+                        "device_vid": 0x054C,
+                        "device_pid": 0x0CE6,
+                        "ts_ms": 999,
+                        "lx": 0.1,
+                        "ly": -0.2,
+                        "rx": 0.3,
+                        "ry": -0.4,
+                        "l2": 0.5,
+                        "r2": 1.0,
+                        "dx": -1.0,
+                        "dy": 0.0,
+                    }).encode("utf-8"),
+                    headers={**hdrs, "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(flat_in, context=client_ctx, timeout=5) as r:
+                    frec = json.loads(r.read().decode("utf-8"))
+                    self.assertTrue(frec["accepted"])
+                    self.assertEqual(frec["input"]["vid"], 0x054C)
+                    self.assertEqual(frec["input"]["sticks"]["lx"], 0.1)
+                    self.assertEqual(frec["input"]["triggers"]["r2"], 1.0)
+                    self.assertEqual(frec["input"]["hat"]["dx"], -1.0)
+
+                # Live capture preflight returns JSON 503 BEFORE sending 200 chunked headers if ffmpeg missing.
+                live_start = urllib.request.Request(
+                    f"{base}/api/v1/remoteplay/start",
+                    data=json.dumps({"capture_mode": "hdmi_uvc"}).encode("utf-8"),
+                    headers={**hdrs, "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(live_start, context=client_ctx, timeout=5) as r:
+                    self.assertTrue(json.loads(r.read().decode("utf-8"))["active"])
+                with mock.patch("chaos_vr_baker.remote_play_relay.shutil.which", return_value=None):
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_503:
+                        urllib.request.urlopen(
+                            urllib.request.Request(f"{base}/api/v1/remoteplay/stream?max_frames=5", headers=hdrs),
+                            context=client_ctx,
+                            timeout=5,
+                        )
+                self.assertEqual(ctx_503.exception.code, 503)
+                urllib.request.urlopen(urllib.request.Request(f"{base}/api/v1/remoteplay/stop", headers=hdrs, method="POST"), context=client_ctx, timeout=5).close()
+            finally:
+                server.shutdown()
+
+    def test_read_json_body_slowloris_timeout_returns_408(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            movies = root / "movies"
+            exps = root / "experiences"
+            movies.mkdir()
+            exps.mkdir()
+            state = CompanionState(movies, exps, "a" * 64, "b" * 32, cert_dir=root / "tls")
+            handler_cls = _make_handler(state)
+            inst = handler_cls.__new__(handler_cls)
+            inst.headers = {"Content-Length": "16"}
+            inst.close_connection = False
+            inst.connection = mock.Mock()
+            inst.connection.gettimeout.return_value = None
+            inst.rfile = mock.Mock()
+            inst.rfile.read.side_effect = TimeoutError("slow client")
+            data, code, msg = inst._read_json_body(timeout_s=0.1)
+            self.assertIsNone(data)
+            self.assertEqual(code, 408)
+            self.assertEqual(msg, "request_timeout")
+            self.assertTrue(inst.close_connection)
+            inst.connection.settimeout.assert_any_call(0.1)
+            inst.connection.settimeout.assert_any_call(None)
+
 
 if __name__ == "__main__":
     unittest.main()

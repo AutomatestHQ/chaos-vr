@@ -34,6 +34,9 @@ import org.automatest.chaosvr.media.DownloadProgressFormatter
 import org.automatest.chaosvr.media.DownloadProgressSnapshot
 import org.automatest.chaosvr.media.ExperienceCatalog
 import org.automatest.chaosvr.media.LocalMovieItem
+import org.automatest.chaosvr.media.RemotePlayImmersiveMode
+import org.automatest.chaosvr.media.RemotePlayPreflightReport
+import org.automatest.chaosvr.media.RemotePlayTargetApp
 import org.automatest.chaosvr.media.VrExperienceItem
 
 /**
@@ -79,6 +82,11 @@ class KidHubOverlay(
     private val onRecenter: () -> Unit,
     private val onParentHoldStart: () -> Unit,
     private val onParentHoldEnd: () -> Unit,
+    private val onCycleConsoleMode: () -> Unit = {},
+    private val onCycleConsoleTarget: () -> Unit = {},
+    private val onSwitchConsoleToBridge: () -> Unit = {},
+    private val onDismissConsoleBlackout: () -> Unit = {},
+    private val onStartConsoleVr: () -> Unit = {},
     private val thumbnailLoader: MediaThumbnailLoader? = null,
 ) : LinearLayout(context) {
     private val density = context.resources.displayMetrics.density
@@ -95,12 +103,14 @@ class KidHubOverlay(
     private val lookTab: TextView
     private val expTab: TextView
     private val enjoyTab: TextView
+    private val consoleTab: TextView
 
     private val lookPanel: LinearLayout
     private val expPanel: LinearLayout
     private val expContentScroll: MaxHeightScrollView
     private val expListRow: LinearLayout
     private val enjoyPanel: LinearLayout
+    private val consolePanel: ConsolePanelView
     private val cinemaContentScroll: MaxHeightScrollView
     private val companionMoviesList: LinearLayout
     private val localMoviesRow: LinearLayout
@@ -189,6 +199,7 @@ class KidHubOverlay(
     private var lookPanelOpen = true
     private var expPanelOpen = true
     private var enjoyPanelOpen = true
+    private var consolePanelOpen = true
     private var currentPillar: ChaosPillar = ChaosPillar.LOOK
     private var currentWorldSlug: String = initialWorldSlug
     private var currentExpTitle: String = ExperienceCatalog.byId(ExperienceCatalog.PROCEDURAL_COASTER_ID).title
@@ -258,6 +269,16 @@ class KidHubOverlay(
             enjoyPanelOpen = true
             onSelectPillar(ChaosPillar.CINEMA)
         }
+        consoleTab = makePill(
+            context.getString(R.string.console_pillar_label),
+            "#162033",
+            "#64748B",
+            "#CBD5E1",
+            "pillar_tab_console",
+        ) {
+            consolePanelOpen = true
+            onSelectPillar(ChaosPillar.CONSOLE)
+        }
 
         val tabsWrap = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -267,6 +288,8 @@ class KidHubOverlay(
             addView(expTab)
             addView(gap(6))
             addView(enjoyTab)
+            addView(gap(6))
+            addView(consoleTab)
         }
 
         hintBanner = TextView(context).apply {
@@ -674,6 +697,21 @@ class KidHubOverlay(
         enjoyCard.addView(formatScroll)
         enjoyPanel.addView(enjoyCard)
 
+        consolePanel = ConsolePanelView(
+            context = context,
+            onCycleMode = onCycleConsoleMode,
+            onCycleTarget = onCycleConsoleTarget,
+            onSwitchToBridge = onSwitchConsoleToBridge,
+            onDismissBlackout = onDismissConsoleBlackout,
+            onEnterVrGaming = onStartConsoleVr,
+            onClosePanel = {
+                consolePanelOpen = false
+                syncPanelVisibility()
+            },
+        ).apply {
+            visibility = GONE
+        }
+
         // Primary CTA Row
         val ctaRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -697,6 +735,7 @@ class KidHubOverlay(
                 ChaosPillar.LOOK -> lookPanelOpen = !lookPanelOpen
                 ChaosPillar.EXPERIENCE -> expPanelOpen = !expPanelOpen
                 ChaosPillar.CINEMA -> enjoyPanelOpen = !enjoyPanelOpen
+                ChaosPillar.CONSOLE -> consolePanelOpen = !consolePanelOpen
             }
             syncPanelVisibility()
             onToggleExplore()
@@ -713,6 +752,7 @@ class KidHubOverlay(
         bottomCol.addView(lookPanel, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         bottomCol.addView(expPanel, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         bottomCol.addView(enjoyPanel, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        bottomCol.addView(consolePanel, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         bottomCol.addView(ctaRow)
         addView(bottomCol, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
     }
@@ -773,11 +813,14 @@ class KidHubOverlay(
         lookPanel.visibility = if (currentPillar == ChaosPillar.LOOK && lookPanelOpen) VISIBLE else GONE
         expPanel.visibility = if (currentPillar == ChaosPillar.EXPERIENCE && expPanelOpen) VISIBLE else GONE
         enjoyPanel.visibility = if (currentPillar == ChaosPillar.CINEMA && enjoyPanelOpen) VISIBLE else GONE
+        consolePanel.visibility = if (currentPillar == ChaosPillar.CONSOLE && consolePanelOpen) VISIBLE else GONE
+        playVrBtn.visibility = if (currentPillar == ChaosPillar.CONSOLE && consolePanelOpen) GONE else VISIBLE
         exploreButton.visibility = VISIBLE
         exploreButton.text = when (currentPillar) {
             ChaosPillar.LOOK -> if (lookPanelOpen) "LOOK AROUND" else "SHOW WORLDS"
             ChaosPillar.EXPERIENCE -> if (expPanelOpen) "LOOK AROUND" else "SHOW RIDES"
             ChaosPillar.CINEMA -> if (enjoyPanelOpen) "LOOK AROUND" else "SHOW CINEMA"
+            ChaosPillar.CONSOLE -> if (consolePanelOpen) "LOOK AROUND" else "SHOW CONSOLE"
         }
     }
 
@@ -786,11 +829,13 @@ class KidHubOverlay(
         styleTab(lookTab, pillar == ChaosPillar.LOOK)
         styleTab(expTab, pillar == ChaosPillar.EXPERIENCE)
         styleTab(enjoyTab, pillar == ChaosPillar.CINEMA)
+        styleTab(consoleTab, pillar == ChaosPillar.CONSOLE)
         syncPanelVisibility()
         playVrBtn.text = when (pillar) {
             ChaosPillar.LOOK -> "PLAY IN VR"
             ChaosPillar.EXPERIENCE -> "RIDE IN VR"
             ChaosPillar.CINEMA -> "ENTER VR CINEMA"
+            ChaosPillar.CONSOLE -> context.getString(R.string.console_enter_vr_gaming)
         }
         refreshHeaderCard()
     }
@@ -817,7 +862,23 @@ class KidHubOverlay(
                 activeTitleView.text = cinemaTheme.title
                 activeTaglineView.text = cinemaTheme.tagline
             }
+            ChaosPillar.CONSOLE -> {
+                activeTitleView.text = "Console VR Gaming"
+                activeTaglineView.text = "PS5 / PXPlay • 4K SGSR • <= 82 dBA 7.1 HRTF"
+            }
         }
+    }
+
+    fun updateConsolePanel(
+        report: RemotePlayPreflightReport,
+        mode: RemotePlayImmersiveMode,
+        target: RemotePlayTargetApp,
+        companionPaired: Boolean,
+        fps: Float,
+        rttMs: Int,
+        blackoutDetected: Boolean,
+    ) {
+        consolePanel.updateState(report, mode, target, companionPaired, fps, rttMs, blackoutDetected)
     }
 
     fun updateExperiences(

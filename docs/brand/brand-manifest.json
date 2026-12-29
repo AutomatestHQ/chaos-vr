@@ -1,9 +1,9 @@
 {
   "adaptiveIconMetrics": {
     "canvasDp": 108,
-    "maxVertexRadiusDp": 24.65,
+    "maxVertexRadiusDp": 29.03,
     "minAirGapMoatDp": 3.38,
-    "safeZoneLimitDp": 25.0,
+    "safeZoneLimitDp": 31.0,
     "translateDp": [
       0,
       0
@@ -18,52 +18,52 @@
       "sha256": "a572a547252d1c1214217345f9523afa6624492b3cd7d6045d3b30937682f019"
     },
     "app/src/main/res/drawable/ic_launcher_foreground.xml": {
-      "bytes": 1435,
-      "sha256": "01249613cc89327c16853a15590cce52c0fad4c69816a3ac7d62785e6ed924a3"
+      "bytes": 1492,
+      "sha256": "11a7aaa5450316257e169f9d6ad81f44db5d4e17ed46380439f498faa65a8c01"
     },
     "app/src/main/res/drawable/ic_launcher_monochrome.xml": {
-      "bytes": 1023,
-      "sha256": "2ce3edcf83f12eb440471d517171dfc6dba912b56062e66379da466d130cc8ed"
+      "bytes": 1083,
+      "sha256": "6b1598cb71d626beed4478ff76986972ff82a3805892781cf408856ead35aa88"
     },
     "app/src/main/res/drawable/ic_stat_chaosvr.xml": {
       "bytes": 869,
       "sha256": "c44c0bd285be35338cb83ce8624718374d8144baac39130bf656a3ec575a8117"
     },
     "docs/brand/chaos-vr-lockup-dark.svg": {
-      "bytes": 1740,
-      "sha256": "9526c7c47adac46ee7bea9fc001e88c08d167996575ae5f641975e61dc497fd4"
+      "bytes": 1752,
+      "sha256": "6deafbe9382c6b28087bbd909d830de5547a2c5a16f6ed6aa6b950f31a8cd46b"
     },
     "docs/brand/chaos-vr-lockup-light.svg": {
-      "bytes": 1740,
-      "sha256": "198c78539eacc6210d317fb88957f75d99d47ca15d663d0373d00ad3116a047f"
+      "bytes": 1752,
+      "sha256": "80ac70513a6e8dd6251dc7a2bbb2494813d6a94ef03473ea592b63a2dc8b1e6a"
     },
     "docs/brand/chaos-vr-primary.svg": {
-      "bytes": 902,
-      "sha256": "7b21b86967d1c6bc4a085f8ae91d3ca08c619e7458db6b21905c95fb1aacbf64"
+      "bytes": 908,
+      "sha256": "5fdbca14a8c46573740dcc5b323670b7e6612e6fc6bce5ae916b380319a0e6bf"
     },
     "docs/brand/favicon.svg": {
-      "bytes": 1019,
-      "sha256": "aea88aec547172f760721ba4f19a89a4925ffb0fbcf6d00c2071c1515cdf8db8"
+      "bytes": 991,
+      "sha256": "f988cd92d9df3d71d6cf159e14b054c96ed30da6ec7b2e1abd3cd70932c0b7db"
     },
     "docs/brand/symbol-dark.svg": {
-      "bytes": 962,
-      "sha256": "a5029c083fc4852ebf979baaf313875dbd954ce579afd17d77627342cd5ad169"
+      "bytes": 968,
+      "sha256": "afa8633b72b47d822143432e00669f68a6923c7045e51b8578a7137c21953cd2"
     },
     "docs/brand/symbol-light.svg": {
-      "bytes": 963,
-      "sha256": "dc83e6c16efb8cef4bfba7deb0250a05b178ad57013fb8cb6c72e013cff1f13e"
+      "bytes": 969,
+      "sha256": "ae4e0ac5f427b5ba2c460cae0cd5bdee2be74cafc1e012fbfc87153439ecf9ba"
     },
     "docs/brand/symbol-monochrome-black.svg": {
-      "bytes": 800,
-      "sha256": "1371292d8938eb38b52854039ef0f5a963ec76bf9ffd1c9d7ae07f3dbf791869"
+      "bytes": 682,
+      "sha256": "585ffe9975b4637e541263150cecd6c24705858b9baf0c215b53fcc239d5a68d"
     },
     "docs/brand/symbol-monochrome-white.svg": {
-      "bytes": 800,
-      "sha256": "ad84ca27871c270cba9c58f721c13d245020e603916739c7229c290e480b5ce2"
+      "bytes": 682,
+      "sha256": "54d8d86d8dbe2812253130d805599e9d5dd7817071c02002dbdc8eee3e98977c"
     },
     "docs/brand/symbol-primary.svg": {
-      "bytes": 908,
-      "sha256": "72c293df17a8c514139c96ac4a5c7ebd66dc0a57a044388a88910b2911b1b8cb"
+      "bytes": 914,
+      "sha256": "58d9d1ebe7145bb6302d4790bd333519ae4b7e5ce6c50122608a4ee329e982ac"
     }
   },
   "fontSuite": "Caliber Duo v1.0.0 (caliber-duo-v1)",

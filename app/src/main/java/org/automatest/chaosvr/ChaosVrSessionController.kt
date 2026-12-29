@@ -312,6 +312,9 @@ class ChaosVrSessionController {
                     cinemaStereoMode = CinemaStereoMode.REALTIME_2D_TO_3D
                 }
             }
+            ChaosPillar.CONSOLE -> {
+                activeWorld = CINEMA_WORLD_SLUG
+            }
         }
         if (!isAutoWalkAllowed()) {
             autoWalkEnabled = false

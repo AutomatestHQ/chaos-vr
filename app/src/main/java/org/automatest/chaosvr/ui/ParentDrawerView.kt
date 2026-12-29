@@ -25,12 +25,14 @@ class ParentDrawerView(
     private val onParallaxDelta: (Float) -> Unit,
     private val onSelectCap: (Int) -> Unit,
     private val onToggleGazeRecenter: () -> Unit = {},
+    private val onToggleRemotePlayWhitelist: () -> Unit = {},
     private val onTriggerRest: () -> Unit,
     private val onCloseLock: () -> Unit,
 ) : FrameLayout(context) {
     private val density = context.resources.displayMetrics.density
     private val exitVrBtn: TextView
     private val gazeRecenterBtn: TextView
+    private val remotePlayWhitelistBtn: TextView
     private val ipdVal: TextView
     private val parallaxVal: TextView
     private val statusVal: TextView
@@ -170,6 +172,27 @@ class ParentDrawerView(
         }
         gazeRow.addView(gazeRecenterBtn)
 
+        val remotePlayRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, (6f * density).toInt())
+        }
+        remotePlayRow.addView(TextView(context).apply {
+            text = context.getString(R.string.console_parent_label)
+            textSize = 12.5f
+            setTextColor(Color.parseColor("#FFFFFF"))
+            minWidth = (150f * density).toInt()
+        })
+        remotePlayWhitelistBtn = makeBtn(
+            context.getString(R.string.console_parent_locked),
+            "#0F172A",
+            "#64748B",
+            "parent_remote_play_whitelist_btn",
+        ) {
+            onToggleRemotePlayWhitelist()
+        }
+        remotePlayRow.addView(remotePlayWhitelistBtn)
+
         // Actions row
         val actionsRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -202,6 +225,7 @@ class ParentDrawerView(
         card.addView(parallaxRow)
         card.addView(capRow)
         card.addView(gazeRow)
+        card.addView(remotePlayRow)
         card.addView(actionsRow)
 
         val scroll = ScrollView(context).apply {
@@ -221,6 +245,7 @@ class ParentDrawerView(
         sessionCapMin: Int,
         thermalLabel: String,
         gazeRecenterEnabled: Boolean = false,
+        remotePlayWhitelisted: Boolean = false,
     ) {
         exitVrBtn.visibility = if (inVrMode) VISIBLE else GONE
         ipdVal.text = String.format(Locale.US, "%.1f mm", ipdMm)
@@ -231,6 +256,16 @@ class ParentDrawerView(
             setColor(context.getColor(if (gazeRecenterEnabled) R.color.caliber_surface_raised else R.color.caliber_obsidian))
             cornerRadius = 16f * density
             setStroke(((if (gazeRecenterEnabled) 2f else 1f) * density).toInt(), Color.parseColor(if (gazeRecenterEnabled) "#4ADE32" else "#64748B"))
+        }
+        remotePlayWhitelistBtn.text = if (remotePlayWhitelisted) {
+            "${context.getString(R.string.console_parent_label)}: ${context.getString(R.string.console_parent_allowed)}"
+        } else {
+            "${context.getString(R.string.console_parent_label)}: ${context.getString(R.string.console_parent_locked)}"
+        }
+        remotePlayWhitelistBtn.background = GradientDrawable().apply {
+            setColor(context.getColor(if (remotePlayWhitelisted) R.color.caliber_surface_raised else R.color.caliber_obsidian))
+            cornerRadius = 16f * density
+            setStroke(((if (remotePlayWhitelisted) 2f else 1f) * density).toInt(), Color.parseColor(if (remotePlayWhitelisted) "#4ADE32" else "#64748B"))
         }
         capButtons.forEach { (minVal, btn) ->
             val active = minVal == sessionCapMin

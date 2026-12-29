@@ -34,6 +34,10 @@ val jacocoExcludes = listOf(
     "org/automatest/chaosvr/ui/CompanionPairDialog*.class",
     "org/automatest/chaosvr/ui/MediaThumbnailLoader*.class",
     "org/automatest/chaosvr/remoteplay/RemotePlayAndroidHost*.class",
+    "org/automatest/chaosvr/remoteplay/RemotePlayProjectionService*.class",
+    "org/automatest/chaosvr/remoteplay/RemotePlayAudioSink*.class",
+    "org/automatest/chaosvr/remoteplay/RemotePlayStreamPlayer*.class",
+    "org/automatest/chaosvr/ui/ConsolePanelView*.class",
 )
 
 subprojects {

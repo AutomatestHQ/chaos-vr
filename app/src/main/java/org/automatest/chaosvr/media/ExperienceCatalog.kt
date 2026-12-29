@@ -5,6 +5,7 @@ enum class ChaosPillar(val title: String) {
     LOOK("LOOK"),
     EXPERIENCE("EXPERIENCE"),
     CINEMA("CINEMA"),
+    CONSOLE("CONSOLE"),
 }
 
 data class VrExperienceItem(

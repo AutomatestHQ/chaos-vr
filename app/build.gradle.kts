@@ -66,11 +66,27 @@ android {
         }
     }
 
+    sourceSets {
+        getByName("main") {
+            assets.srcDir(layout.buildDirectory.dir("generated/shaders"))
+        }
+    }
+
     lint {
         abortOnError = true
         warningsAsErrors = false
         checkReleaseBuilds = false
     }
+}
+
+val copyRemotePlayShaders = tasks.register<Copy>("copyRemotePlayShaders") {
+    from(rootProject.file("native/shaders/sgsr_v1_oes_4k.frag"))
+    from(rootProject.file("native/shaders/panini_180_arena.frag"))
+    into(layout.buildDirectory.dir("generated/shaders/shaders"))
+}
+
+tasks.named("preBuild") {
+    dependsOn(copyRemotePlayShaders)
 }
 
 dependencies {

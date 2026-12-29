@@ -990,30 +990,32 @@ object CardooInputRouter {
             KEY_VOLUME_UP, KEY_MEDIA_NEXT -> when (pillar) {
                 ChaosPillar.LOOK -> CardooCommand.CycleHotbar
                 ChaosPillar.EXPERIENCE, ChaosPillar.CINEMA -> CardooCommand.NextItem
+                ChaosPillar.CONSOLE -> CardooCommand.None
             }
             KEY_VOLUME_DOWN, KEY_MEDIA_PREVIOUS -> when (pillar) {
                 ChaosPillar.LOOK -> CardooCommand.BuildOrWalkPulse
                 ChaosPillar.CINEMA -> CardooCommand.CycleStereoMode
                 ChaosPillar.EXPERIENCE -> CardooCommand.PrevItemOrSurround
+                ChaosPillar.CONSOLE -> CardooCommand.None
             }
             KEY_MEDIA_FAST_FORWARD, KEY_DPAD_RIGHT -> when (pillar) {
                 ChaosPillar.CINEMA, ChaosPillar.EXPERIENCE -> CardooCommand.SeekForward
-                ChaosPillar.LOOK -> CardooCommand.None
+                ChaosPillar.LOOK, ChaosPillar.CONSOLE -> CardooCommand.None
             }
             KEY_MEDIA_REWIND, KEY_DPAD_LEFT -> when (pillar) {
                 ChaosPillar.CINEMA, ChaosPillar.EXPERIENCE -> CardooCommand.SeekBackward
-                ChaosPillar.LOOK -> CardooCommand.None
+                ChaosPillar.LOOK, ChaosPillar.CONSOLE -> CardooCommand.None
             }
             KEY_MEDIA_PLAY, KEY_MEDIA_PAUSE, KEY_SPACE -> when (pillar) {
                 ChaosPillar.CINEMA, ChaosPillar.EXPERIENCE -> CardooCommand.TogglePlayPause
-                ChaosPillar.LOOK -> CardooCommand.None
+                ChaosPillar.LOOK, ChaosPillar.CONSOLE -> CardooCommand.None
             }
             else -> CardooCommand.None
         }
     }
 
     fun routeKeyLongPress(pillar: ChaosPillar, keyCode: Int): CardooCommand {
-        if (pillar == ChaosPillar.LOOK) return CardooCommand.None
+        if (pillar == ChaosPillar.LOOK || pillar == ChaosPillar.CONSOLE) return CardooCommand.None
         return when (keyCode) {
             KEY_VOLUME_UP, KEY_MEDIA_NEXT, KEY_MEDIA_FAST_FORWARD, KEY_DPAD_RIGHT -> CardooCommand.SeekForward
             KEY_VOLUME_DOWN, KEY_MEDIA_PREVIOUS, KEY_MEDIA_REWIND, KEY_DPAD_LEFT -> CardooCommand.SeekBackward

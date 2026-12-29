@@ -64,6 +64,51 @@ class ImuSensorDriver(context: Context) : SensorEventListener {
 
     fun hasSensor(): Boolean = gameRotationSensor != null
 
+    /**
+     * Writes the active head orientation quaternion (qx, qy, qz, qw) for head-tracked 7.1 HRTF audio.
+     */
+    fun currentHeadQuaternion(out: FloatArray = FloatArray(4)): FloatArray = synchronized(lock) {
+        if (hasSensorSample) {
+            computeActiveSensorBasisLocked(activeGlBasis)
+            val m00 = activeGlBasis[0]; val m10 = activeGlBasis[1]; val m20 = activeGlBasis[2]
+            val m01 = activeGlBasis[3]; val m11 = activeGlBasis[4]; val m21 = activeGlBasis[5]
+            val m02 = activeGlBasis[6]; val m12 = activeGlBasis[7]; val m22 = activeGlBasis[8]
+            val trace = m00 + m11 + m22
+            if (trace > 0f) {
+                val s = sqrt(trace + 1f) * 2f
+                out[3] = 0.25f * s
+                out[0] = (m21 - m12) / s
+                out[1] = (m02 - m20) / s
+                out[2] = (m10 - m01) / s
+            } else if (m00 > m11 && m00 > m22) {
+                val s = sqrt(1f + m00 - m11 - m22) * 2f
+                out[3] = (m21 - m12) / s
+                out[0] = 0.25f * s
+                out[1] = (m01 + m10) / s
+                out[2] = (m02 + m20) / s
+            } else if (m11 > m22) {
+                val s = sqrt(1f + m11 - m00 - m22) * 2f
+                out[3] = (m02 - m20) / s
+                out[0] = (m01 + m10) / s
+                out[1] = 0.25f * s
+                out[2] = (m12 + m21) / s
+            } else {
+                val s = sqrt(1f + m22 - m00 - m11) * 2f
+                out[3] = (m10 - m01) / s
+                out[0] = (m02 + m20) / s
+                out[1] = (m12 + m21) / s
+                out[2] = 0.25f * s
+            }
+        } else {
+            val halfYaw = (wrapDeg(touchYawDeg) * PI / 360.0).toFloat()
+            out[0] = 0f
+            out[1] = sin(halfYaw)
+            out[2] = 0f
+            out[3] = cos(halfYaw)
+        }
+        out
+    }
+
     fun setReclineMode(enabled: Boolean) {
         synchronized(lock) {
             reclineMode = enabled

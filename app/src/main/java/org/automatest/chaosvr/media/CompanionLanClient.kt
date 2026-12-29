@@ -240,6 +240,7 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
         rangeHeader: String?,
         nonce: String,
         connectTimeoutMs: Int,
+        readTimeoutMs: Int = DEFAULT_STREAM_READ_TIMEOUT_MS,
     ): HttpsURLConnection {
         val url = URL("$base$path")
         val conn = connectionFactory(url)
@@ -252,7 +253,7 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
         }
         conn.requestMethod = method
         conn.connectTimeout = connectTimeoutMs
-        conn.readTimeout = 25000
+        conn.readTimeout = readTimeoutMs
         conn.useCaches = false
         conn.instanceFollowRedirects = false
         conn.setRequestProperty("X-ChaosVR-Token", config.token)
@@ -284,9 +285,20 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
         pathOnly: String,
         method: String,
         rangeHeader: String?,
+        connectTimeoutMs: Int = DEFAULT_TUNNEL_CONNECT_TIMEOUT_MS,
+        readTimeoutMs: Int = DEFAULT_STREAM_READ_TIMEOUT_MS,
     ): Pair<HttpsURLConnection, Int> {
         val tunnelNonce = nextNonceHex()
-        val tConn = openSingleConnection(tunnelBase, path, true, method, rangeHeader, tunnelNonce, 12000)
+        val tConn = openSingleConnection(
+            tunnelBase,
+            path,
+            true,
+            method,
+            rangeHeader,
+            tunnelNonce,
+            connectTimeoutMs,
+            readTimeoutMs,
+        )
         try {
             val code = tConn.responseCode
             if (code in 200..399) {
@@ -307,19 +319,39 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
         path: String,
         method: String = "GET",
         rangeHeader: String? = null,
+        tunnelConnectTimeoutMs: Int = DEFAULT_TUNNEL_CONNECT_TIMEOUT_MS,
+        readTimeoutMs: Int = DEFAULT_STREAM_READ_TIMEOUT_MS,
     ): Pair<HttpsURLConnection, Boolean> {
         val tunnelBase = config.normalizedTunnelUrl()
         val pathOnly = path.substringBefore("?")
         if (tunnelBase == null) {
             val lanNonce = nextNonceHex()
-            val lanConn = openSingleConnection(config.baseUrl(), path, false, method, rangeHeader, lanNonce, 8000)
+            val lanConn = openSingleConnection(
+                config.baseUrl(),
+                path,
+                false,
+                method,
+                rangeHeader,
+                lanNonce,
+                DEFAULT_LAN_ONLY_CONNECT_TIMEOUT_MS,
+                readTimeoutMs,
+            )
             return lanConn to false
         }
 
         val (tryLanFirst, wasPreferTunnel) = claimTryLanFirst(clockMs())
         if (tryLanFirst) {
             val lanNonce = nextNonceHex()
-            val lanConn = openSingleConnection(config.baseUrl(), path, false, method, rangeHeader, lanNonce, 2500)
+            val lanConn = openSingleConnection(
+                config.baseUrl(),
+                path,
+                false,
+                method,
+                rangeHeader,
+                lanNonce,
+                DEFAULT_LAN_CONNECT_TIMEOUT_MS,
+                readTimeoutMs,
+            )
             var lanFailureTag: String? = null
             try {
                 lanConn.connect()
@@ -343,7 +375,15 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
                 lanFailureTag = redactedErrorTag(err)
             }
             val (tConn, tCode) = try {
-                openTunnelVerifiedOrThrow(tunnelBase, path, pathOnly, method, rangeHeader)
+                openTunnelVerifiedOrThrow(
+                    tunnelBase,
+                    path,
+                    pathOnly,
+                    method,
+                    rangeHeader,
+                    tunnelConnectTimeoutMs,
+                    readTimeoutMs,
+                )
             } catch (err: Throwable) {
                 if (isTlsSecurityFailure(err)) {
                     resetToLanPreferred()
@@ -361,7 +401,15 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
 
         var tunnelFailureTag: String? = null
         try {
-            val (tConn, code) = openTunnelVerifiedOrThrow(tunnelBase, path, pathOnly, method, rangeHeader)
+            val (tConn, code) = openTunnelVerifiedOrThrow(
+                tunnelBase,
+                path,
+                pathOnly,
+                method,
+                rangeHeader,
+                tunnelConnectTimeoutMs,
+                readTimeoutMs,
+            )
             if (code !in 500..599) {
                 return tConn to true
             }
@@ -377,7 +425,16 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
 
         // Bidirectional failover: Tunnel failed (transport error or 5xx) -> probe LAN immediately.
         val lanNonce = nextNonceHex()
-        val lanConn = openSingleConnection(config.baseUrl(), path, false, method, rangeHeader, lanNonce, 2500)
+        val lanConn = openSingleConnection(
+            config.baseUrl(),
+            path,
+            false,
+            method,
+            rangeHeader,
+            lanNonce,
+            DEFAULT_LAN_CONNECT_TIMEOUT_MS,
+            readTimeoutMs,
+        )
         try {
             lanConn.connect()
             val lanCode = lanConn.responseCode
@@ -449,9 +506,16 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
     fun fetchCatalog(maxRetries: Int = 2): CompanionCatalog {
         resetToLanPreferred()
         return withTransientRetry(maxRetries = maxRetries, sleepFn = sleepFn) { _ ->
-            val (conn, _) = openAuthenticatedConnection("/api/v1/catalog")
+            val (conn, usedTunnel) = openAuthenticatedConnection(
+                path = "/api/v1/catalog",
+                tunnelConnectTimeoutMs = DEFAULT_TUNNEL_CONNECT_TIMEOUT_MS,
+                readTimeoutMs = DEFAULT_TUNNEL_PROBE_READ_TIMEOUT_MS,
+            )
             try {
                 val code = conn.responseCode
+                if (code == 530 || (usedTunnel && code == 502)) {
+                    throw ExpiredTunnelHttpException(code)
+                }
                 if (code in 500..599) {
                     throw IOException("Transient companion catalog HTTP $code")
                 }
@@ -727,8 +791,16 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
         }
     }
 
+    internal class ExpiredTunnelHttpException(val statusCode: Int) :
+        IOException("Expired tunnel HTTP $statusCode")
+
     companion object {
         const val DEFAULT_LAN_RETRY_COOLDOWN_MS = 30_000L
+        const val DEFAULT_LAN_CONNECT_TIMEOUT_MS = 2_500
+        const val DEFAULT_LAN_ONLY_CONNECT_TIMEOUT_MS = 8_000
+        const val DEFAULT_TUNNEL_CONNECT_TIMEOUT_MS = 3_500
+        const val DEFAULT_TUNNEL_PROBE_READ_TIMEOUT_MS = 5_000
+        const val DEFAULT_STREAM_READ_TIMEOUT_MS = 25_000
         const val MAX_THUMB_BYTES = 512 * 1024
         const val MAX_SUBTITLE_BYTES = 2 * 1024 * 1024
         internal val DEFAULT_RETRY_BACKOFF_MS = longArrayOf(150L, 350L)
@@ -850,7 +922,11 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
                 try {
                     return block(attempt)
                 } catch (err: Throwable) {
-                    if (isTlsSecurityFailure(err) || attempt >= safeRetries) throw err
+                    if (isTlsSecurityFailure(err) ||
+                        err is ExpiredTunnelHttpException ||
+                        err is java.net.UnknownHostException ||
+                        attempt >= safeRetries
+                    ) throw err
                     val delayMs = DEFAULT_RETRY_BACKOFF_MS.getOrElse(attempt) { DEFAULT_RETRY_BACKOFF_MS.last() }
                     sleepFn(delayMs)
                     attempt++
