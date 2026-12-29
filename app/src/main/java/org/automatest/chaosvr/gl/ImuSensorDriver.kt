@@ -140,7 +140,9 @@ class ImuSensorDriver(context: Context) : SensorEventListener {
 
     private fun advanceLocomotion() {
         val nowNs = System.nanoTime()
-        val dt = ((nowNs - lastLocomotionNs) / 1_000_000_000f).coerceIn(0f, 0.08f)
+        val rawDt = (nowNs - lastLocomotionNs) / 1_000_000_000f
+        if (rawDt in 0f..0.0005f) return
+        val dt = rawDt.coerceIn(0f, 0.08f)
         lastLocomotionNs = nowNs
         val speedMps = when {
             coasterRideMode -> {

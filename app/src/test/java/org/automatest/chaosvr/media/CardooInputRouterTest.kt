@@ -406,10 +406,75 @@ class CardooInputRouterTest {
         assertEquals(0.5f, east!!.first, 1e-3f)
         assertEquals(0.5f, east.second, 1e-3f)
 
+        // Off-center yaw parity: facing +X (yaw +PI/2), looking +17 deg to the right (+Z side) hits u=0.75.
+        val rightAng = (17.0 * PI / 180.0).toFloat()
+        val offUv = FloatArray(2)
+        assertTrue(
+            CardooInputRouter.raycastCurvedDeckUv(
+                1f, 2f, 3f,
+                kotlin.math.cos(rightAng), 0f, kotlin.math.sin(rightAng),
+                1f, 2f, 3f, (PI * 0.5).toFloat(),
+                outUv = offUv,
+            ),
+        )
+        assertEquals(0.75f, offUv[0], 1e-2f)
+        assertEquals(0.5f, offUv[1], 1e-3f)
+
+        // Back-face rejection: camera standing outside behind the curved deck looking toward it hits back face -> rejected.
+        assertFalse(
+            CardooInputRouter.raycastCurvedDeckUv(
+                0f, 0f, -4.0f,
+                0f, 0f, 1f,
+                0f, 0f, 0f, 0f,
+                outUv = offUv,
+            ),
+        )
+
         // Ray behind deck or above deck misses cleanly.
         assertNull(CardooInputRouter.raycastCurvedDeckUv(0f, 0f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 0f))
         assertNull(CardooInputRouter.raycastCurvedDeckUv(0f, 0f, 0f, 0f, 1f, -0.5f, 0f, 0f, 0f, 0f))
         assertNull(CardooInputRouter.raycastCurvedDeckUv(0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f))
+    }
+
+    @Test
+    fun deckTileBoundsAreStrictlyInBoundsAndPairwiseNonOverlapping() {
+        for (tiles in listOf(CardooInputRouter.PAGE1_TILES, CardooInputRouter.PAGE2_STUB_TILES)) {
+            for (i in tiles.indices) {
+                val a = tiles[i]
+                assertTrue("left out of bounds: $a", a.leftPx >= 0f && a.leftPx < a.rightPx)
+                assertTrue("right out of bounds: $a", a.rightPx <= CardooInputRouter.DECK_TEX_WIDTH.toFloat())
+                assertTrue("top out of bounds: $a", a.topPx >= 84f && a.topPx < a.bottomPx)
+                assertTrue("bottom out of bounds: $a", a.bottomPx <= CardooInputRouter.DECK_TEX_HEIGHT.toFloat())
+                for (j in i + 1 until tiles.size) {
+                    val b = tiles[j]
+                    val overlapX = a.leftPx < b.rightPx && a.rightPx > b.leftPx
+                    val overlapY = a.topPx < b.bottomPx && a.bottomPx > b.topPx
+                    assertFalse("tiles overlap: $a vs $b", overlapX && overlapY)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun headShakeDetectorHandlesNoisy60HzStreamAndSingleJitterSampleDuringReversal() {
+        val det = CardooInputRouter.HeadShakeDismissDetector()
+        // Feed 16ms (60Hz) oscillating stream: 0 -> +26 -> -26 -> +26 -> -26 with occasional 0.2 deg reversal jitter.
+        var t = 1000L
+        var triggered = false
+        val targets = floatArrayOf(26f, -26f, 26f, -26f)
+        var yaw = 0f
+        for (tgt in targets) {
+            val steps = 10
+            val start = yaw
+            for (s in 1..steps) {
+                val next = start + (tgt - start) * (s.toFloat() / steps.toFloat())
+                val jitter = if (s == 1) (if (tgt > start) -0.2f else 0.2f) else 0f
+                yaw = next + jitter
+                t += 16L
+                if (det.update(true, yaw, t)) triggered = true
+            }
+        }
+        assertTrue("expected noisy 60Hz shake to trigger dismiss", triggered)
     }
 
     @Test
@@ -454,6 +519,33 @@ class CardooInputRouterTest {
             CardooInputRouter.CardooCommand.None,
             CardooInputRouter.routeKeyDown(ChaosPillar.LOOK, 999, deckOpen = true),
         )
+        // HEADSETHOOK open -> non-key close (clearPendingDoubleClick) -> reopen within 450ms stays ToggleDiegeticMenu.
+        deb.reset()
+        assertEquals(
+            CardooInputRouter.CardooCommand.ToggleDiegeticMenu,
+            deb.routeKeyDown(ChaosPillar.CINEMA, CardooInputRouter.KEY_HEADSETHOOK, 0, 2000L, deckOpen = false),
+        )
+        deb.clearPendingDoubleClick()
+        assertEquals(
+            CardooInputRouter.CardooCommand.ToggleDiegeticMenu,
+            deb.routeKeyDown(ChaosPillar.CINEMA, CardooInputRouter.KEY_HEADSETHOOK, 0, 2250L, deckOpen = false),
+        )
+
+        // Transitioning deckOpen true -> false also clears pending double-click state automatically.
+        deb.reset()
+        assertEquals(
+            CardooInputRouter.CardooCommand.ToggleDiegeticMenu,
+            deb.routeKeyDown(ChaosPillar.CINEMA, CardooInputRouter.KEY_HEADSETHOOK, 0, 3000L, deckOpen = false),
+        )
+        assertEquals(
+            CardooInputRouter.CardooCommand.DeckNextPage,
+            deb.routeKeyDown(ChaosPillar.CINEMA, CardooInputRouter.KEY_VOLUME_UP, 0, 3200L, deckOpen = true),
+        )
+        assertEquals(
+            CardooInputRouter.CardooCommand.ToggleDiegeticMenu,
+            deb.routeKeyDown(ChaosPillar.CINEMA, CardooInputRouter.KEY_HEADSETHOOK, 0, 3400L, deckOpen = false),
+        )
+
         // Toast duration constant matches 1.4s fade curve.
         assertEquals(1_400L, CardooInputRouter.DECK_TOAST_DURATION_MS)
         assertEquals(0f, CardooInputRouter.computeFeedbackCueAlpha(CardooInputRouter.DECK_TOAST_DURATION_MS, CardooInputRouter.DECK_TOAST_DURATION_MS), 1e-4f)

@@ -136,6 +136,7 @@ class MainActivity : Activity() {
     private var vrButtonDownMs = 0L
     private var lastVrTapUpMs = 0L
     private var vrWalkTriggered = false
+    private var lastSyncedDeckOpen = false
     private var resumePersistTicks = 0
     private var pendingScrubTargetMs: Long? = null
     private var pendingScrubUntilNs: Long = 0L
@@ -158,7 +159,7 @@ class MainActivity : Activity() {
             val heldMs = nowMs - vrButtonDownMs
             val unlocked = session.touchShield.onHoldTick(nowMs)
             // Keep VR 100% zero-HUD on brief taps/walks/recenter holds; show mono 5s Parent-Lock ring only past 1.85s.
-            if (session.isVrMode && heldMs >= 450L && heldMs < 650L && session.activePillar == ChaosPillar.LOOK && !vrWalkTriggered) {
+            if (session.isVrMode && !session.diegeticMenuOpen && heldMs >= 450L && heldMs < 650L && session.activePillar == ChaosPillar.LOOK && !vrWalkTriggered) {
                 vrWalkTriggered = true
                 imuDriver.walkForwardPulse(0.65f)
                 renderer.triggerWalkVignettePulse()
@@ -233,6 +234,7 @@ class MainActivity : Activity() {
                 if (isFinishing || isDestroyed || playbackEpoch.get() != stateEpoch) return@runOnUiThread
                 session.updateCinemaPlayback(playing, title, channels)
                 renderer.cinemaPlayingVideo = playing
+                syncDeckStateToRenderer()
                 syncKeepScreenOn()
                 if (playing && ::hubOverlay.isInitialized) {
                     hubOverlay.hideHint()
@@ -645,7 +647,7 @@ class MainActivity : Activity() {
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        if (!session.isVrMode || session.parentDrawerOpen) {
+        if (!session.isVrMode || session.parentDrawerOpen || session.restTimer.mode != RestMode.ACTIVE) {
             return super.onKeyDown(keyCode, event)
         }
         val repeat = event?.repeatCount ?: 0
@@ -680,7 +682,7 @@ class MainActivity : Activity() {
     }
 
     override fun onKeyLongPress(keyCode: Int, event: KeyEvent?): Boolean {
-        if (!session.isVrMode || session.parentDrawerOpen || session.diegeticMenuOpen) {
+        if (!session.isVrMode || session.parentDrawerOpen || session.diegeticMenuOpen || session.restTimer.mode != RestMode.ACTIVE) {
             return super.onKeyLongPress(keyCode, event)
         }
         val cmd = CardooInputRouter.routeKeyLongPress(session.activePillar, keyCode)
@@ -697,7 +699,7 @@ class MainActivity : Activity() {
             return true
         }
         if (pendingLongPressKeys.remove(keyCode)) {
-            if (event?.isCanceled == true || !session.isVrMode || session.parentDrawerOpen || session.diegeticMenuOpen) {
+            if (event?.isCanceled == true || !session.isVrMode || session.parentDrawerOpen || session.diegeticMenuOpen || session.restTimer.mode != RestMode.ACTIVE) {
                 return true
             }
             val cmd = cardooDebouncer.routeKeyDown(
@@ -886,9 +888,12 @@ class MainActivity : Activity() {
                         return true
                     }
                     if (CardooInputRouter.isHoldRecenter(heldMs) && ev.actionMasked == MotionEvent.ACTION_UP) {
+                        session.closeDiegeticMenu()
+                        syncDeckStateToRenderer()
                         imuDriver.recenter()
                         renderer.triggerFeedbackCue(CardooInputRouter.FeedbackCueKind.RECENTER)
                         audioEngine.playBeaconChime()
+                        renderer.showToast("RECENTERED")
                         return true
                     }
                     if (CardooInputRouter.isMediumHoldDiegeticToggle(heldMs) && ev.actionMasked == MotionEvent.ACTION_UP) {
@@ -940,10 +945,16 @@ class MainActivity : Activity() {
     }
 
     private fun dispatchCardooSingleTap() {
+        if (session.restTimer.mode != RestMode.ACTIVE) return
         if (session.diegeticMenuOpen) {
             val tile = renderer.gazedDeckTile
             if (tile >= 0) {
                 activateDeckTile(tile, viaDwell = false)
+            } else {
+                session.closeDiegeticMenu()
+                syncDeckStateToRenderer()
+                audioEngine.playDeckDismiss()
+                renderer.showToast("RESUMED")
             }
             return
         }
@@ -1000,6 +1011,7 @@ class MainActivity : Activity() {
     }
 
     private fun activateDeckTile(tileId: Int, viaDwell: Boolean) {
+        if (session.restTimer.mode != RestMode.ACTIVE) return
         fun playActionChime(fallback: () -> Unit) {
             if (viaDwell) audioEngine.playDwellLock() else fallback()
         }
@@ -1089,6 +1101,7 @@ class MainActivity : Activity() {
                 syncDeckStateToRenderer()
                 val msg = when {
                     on -> "AUTO-WALK: ON"
+                    session.activePillar == ChaosPillar.LOOK && session.cinemaPlaying -> "AUTO-WALK: PAUSE VIDEO"
                     !session.isAutoWalkAllowed() -> "AUTO-WALK: LOOK ONLY"
                     else -> "AUTO-WALK: OFF"
                 }
@@ -1144,6 +1157,7 @@ class MainActivity : Activity() {
     }
 
     private fun dispatchCardooDoubleTap() {
+        if (session.diegeticMenuOpen || session.restTimer.mode != RestMode.ACTIVE) return
         val action = session.onCardooDoubleTap(renderer.gazedVoxelHit)
         when {
             action == "BUILD_VOXEL" -> {
@@ -1939,12 +1953,18 @@ class MainActivity : Activity() {
     }
 
     private fun syncDeckStateToRenderer() {
+        val deckOpen = session.diegeticMenuOpen
+        if (lastSyncedDeckOpen && !deckOpen) {
+            cardooDebouncer.clearPendingDoubleClick()
+        }
+        lastSyncedDeckOpen = deckOpen
         if (::renderer.isInitialized) {
-            renderer.diegeticMenuOpen = session.diegeticMenuOpen
+            renderer.diegeticMenuOpen = deckOpen
             renderer.deckState = session.snapshotDeckRenderState()
         }
         if (::imuDriver.isInitialized) {
-            imuDriver.setAutoWalkEnabled(session.autoWalkEnabled && session.isAutoWalkAllowed())
+            // Pause auto-walk while Deck is open so user never walks through the anchored panel; resumes on close.
+            imuDriver.setAutoWalkEnabled(session.autoWalkEnabled && session.isAutoWalkAllowed() && !deckOpen)
         }
     }
 

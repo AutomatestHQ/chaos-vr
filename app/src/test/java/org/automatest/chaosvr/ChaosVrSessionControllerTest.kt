@@ -303,6 +303,11 @@ class ChaosVrSessionControllerTest {
         assertEquals(CardooInputRouter.DECK_PAGE_CONTROL, s2.deckPage)
 
         s2.setAutoWalkEnabled(true)
+        assertTrue(s2.autoWalkEnabled)
+        assertTrue(s2.handleParentCommand("world.switch", ChaosVrSessionController.CINEMA_WORLD_SLUG) is CommandReceipt.Accepted)
+        assertFalse(s2.autoWalkEnabled)
+        s2.selectWorld(StereoWorldScene.VOXEL_BASTION_SLUG)
+        assertTrue(s2.setAutoWalkEnabled(true))
         s2.enterVrMode()
         s2.exitVrMode()
         assertFalse(s2.autoWalkEnabled)

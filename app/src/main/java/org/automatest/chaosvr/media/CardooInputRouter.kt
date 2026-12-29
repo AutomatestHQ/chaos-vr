@@ -251,9 +251,44 @@ object CardooInputRouter {
         halfArcRad: Float = DECK_ARC_HALF_RAD,
         halfHeightM: Float = DECK_HEIGHT_M * 0.5f,
     ): Pair<Float, Float>? {
+        val out = FloatArray(2)
+        return if (raycastCurvedDeckUv(
+                rayOriginX, rayOriginY, rayOriginZ,
+                rayDirX, rayDirY, rayDirZ,
+                anchorX, anchorY, anchorZ, anchorYawRad,
+                radiusM, halfArcRad, halfHeightM, out,
+            )
+        ) {
+            out[0] to out[1]
+        } else {
+            null
+        }
+    }
+
+    /**
+     * Zero-allocation ray-cylinder intersection against the yaw-anchored curved Control Deck.
+     * Rejects back-face hits (`hx * dx + hz * dz <= 0`) so walking past the deck never allows
+     * mirrored rear selection. Writes (u, v) in [0, 1] into [outUv] and returns true on hit.
+     */
+    fun raycastCurvedDeckUv(
+        rayOriginX: Float,
+        rayOriginY: Float,
+        rayOriginZ: Float,
+        rayDirX: Float,
+        rayDirY: Float,
+        rayDirZ: Float,
+        anchorX: Float,
+        anchorY: Float,
+        anchorZ: Float,
+        anchorYawRad: Float,
+        radiusM: Float = DECK_RADIUS_M,
+        halfArcRad: Float = DECK_ARC_HALF_RAD,
+        halfHeightM: Float = DECK_HEIGHT_M * 0.5f,
+        outUv: FloatArray,
+    ): Boolean {
         val dirLen = sqrt(rayDirX * rayDirX + rayDirY * rayDirY + rayDirZ * rayDirZ)
         if (!dirLen.isFinite() || dirLen < 1e-5f || radiusM <= 0f || halfArcRad <= 0f || halfHeightM <= 0f) {
-            return null
+            return false
         }
         val dxW = rayDirX / dirLen
         val dy = rayDirY / dirLen
@@ -270,28 +305,30 @@ object CardooInputRouter {
         val dz = -dxW * sy + dzW * cy
 
         val a = dx * dx + dz * dz
-        if (a < 1e-6f) return null
+        if (a < 1e-6f) return false
         val b = 2f * (ox * dx + oz * dz)
         val c = ox * ox + oz * oz - radiusM * radiusM
         val disc = b * b - 4f * a * c
-        if (disc < 0f) return null
+        if (disc < 0f) return false
         val sqrtDisc = sqrt(disc)
         val t0 = (-b - sqrtDisc) / (2f * a)
         val t1 = (-b + sqrtDisc) / (2f * a)
         val t = when {
             t0 > 0.05f -> t0
             t1 > 0.05f -> t1
-            else -> return null
+            else -> return false
         }
         val hx = ox + dx * t
         val hy = oy + dy * t
         val hz = oz + dz * t
-        if (abs(hy) > halfHeightM) return null
+        // Front (concave interior) face only: outward radial normal dot ray direction must be > 0.
+        if (hx * dx + hz * dz <= 0f) return false
+        if (abs(hy) > halfHeightM) return false
         val angle = atan2(hx, -hz)
-        if (!angle.isFinite() || abs(angle) > halfArcRad) return null
-        val u = ((angle + halfArcRad) / (2f * halfArcRad)).coerceIn(0f, 1f)
-        val v = ((hy + halfHeightM) / (2f * halfHeightM)).coerceIn(0f, 1f)
-        return u to v
+        if (!angle.isFinite() || abs(angle) > halfArcRad) return false
+        outUv[0] = ((angle + halfArcRad) / (2f * halfArcRad)).coerceIn(0f, 1f)
+        outUv[1] = ((hy + halfHeightM) / (2f * halfHeightM)).coerceIn(0f, 1f)
+        return true
     }
 
     /**
@@ -426,12 +463,12 @@ object CardooInputRouter {
             }
 
             if (dy * dir >= 0f) {
-                // Continuing in active sweep direction.
+                // Continuing in active sweep direction; ignore sub-deadband jitter while reversing.
                 legAccumDeg += dy
-                if (abs(dy) >= HEAD_SHAKE_IDLE_DEADBAND_DEG * 0.5f) {
+                if (abs(dy) >= HEAD_SHAKE_IDLE_DEADBAND_DEG) {
                     extremeTimeMs = nowMs
+                    reboundDeg = 0f
                 }
-                reboundDeg = 0f
                 return false
             }
 
@@ -505,6 +542,12 @@ object CardooInputRouter {
         private var hasAccepted: Boolean = false
         private var lastHeadsetHookMs: Long = 0L
         private var hasHeadsetHook: Boolean = false
+        private var lastDeckOpen: Boolean = false
+
+        fun clearPendingDoubleClick() {
+            hasHeadsetHook = false
+            lastHeadsetHookMs = 0L
+        }
 
         fun routeKeyDown(
             pillar: ChaosPillar,
@@ -513,6 +556,10 @@ object CardooInputRouter {
             nowMs: Long,
             deckOpen: Boolean = false,
         ): CardooCommand {
+            if (deckOpen != lastDeckOpen) {
+                clearPendingDoubleClick()
+                lastDeckOpen = deckOpen
+            }
             if (repeatCount > 0) return CardooCommand.None
             if (!deckOpen && keyCode == KEY_HEADSETHOOK) {
                 if (hasHeadsetHook) {
@@ -521,8 +568,7 @@ object CardooInputRouter {
                         return CardooCommand.None
                     }
                     if (dtHook in contactBounceMs..doubleClickWindowMs) {
-                        hasHeadsetHook = false
-                        lastHeadsetHookMs = 0L
+                        clearPendingDoubleClick()
                         hasAccepted = true
                         lastAcceptedMs = nowMs
                         return CardooCommand.ToggleCinemaViewMode
@@ -543,8 +589,7 @@ object CardooInputRouter {
             val cmd = CardooInputRouter.routeKeyDown(pillar, keyCode, deckOpen)
             if (cmd != CardooCommand.None) {
                 if (deckOpen) {
-                    hasHeadsetHook = false
-                    lastHeadsetHookMs = 0L
+                    clearPendingDoubleClick()
                 }
                 hasAccepted = true
                 lastAcceptedMs = nowMs
@@ -555,8 +600,8 @@ object CardooInputRouter {
         fun reset() {
             lastAcceptedMs = 0L
             hasAccepted = false
-            lastHeadsetHookMs = 0L
-            hasHeadsetHook = false
+            clearPendingDoubleClick()
+            lastDeckOpen = false
         }
     }
 

@@ -162,13 +162,13 @@ class ChaosVrGlRenderer(
     }
     private val deckHeaderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#FFFFFF")
-        textSize = 28f
+        textSize = 34f
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         textAlign = Paint.Align.LEFT
     }
     private val deckHintPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#CBD5E1")
-        textSize = 20f
+        textSize = 34f
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         textAlign = Paint.Align.RIGHT
     }
@@ -180,7 +180,7 @@ class ChaosVrGlRenderer(
     }
     private val deckSubPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#CBD5E1")
-        textSize = 26f
+        textSize = 34f
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         textAlign = Paint.Align.CENTER
     }
@@ -194,10 +194,11 @@ class ChaosVrGlRenderer(
     private val toastAccentPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#4ADE32") }
     private val toastTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#FFFFFF")
-        textSize = 32f
+        textSize = 36f
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         textAlign = Paint.Align.CENTER
     }
+    private val deckHitUv = FloatArray(2)
     private val headViewTmp = FloatArray(16)
     private val headPos = FloatArray(3)
     private val headFwd = FloatArray(3)
@@ -633,7 +634,7 @@ class ChaosVrGlRenderer(
             drawSphericalExperience(eyeOffsetM, timeS, frameBlend)
             if (diegeticMenuOpen) drawControlDeck()
             if (showReticle) {
-                drawFloatingToast(aspect, fovDeg)
+                drawFloatingToast(aspect, fovDeg, eyeOffsetM)
                 drawEyeOverlay(gazeHot = diegeticMenuOpen && gazedDeckTile >= 0)
                 if (gazeRecenterProgress > 0.001f) drawGazeRecenterRing(gazeRecenterProgress, aspect)
                 val cueAlpha = computeFeedbackCueAlpha(System.nanoTime())
@@ -654,7 +655,7 @@ class ChaosVrGlRenderer(
             GLES30.glEnable(GLES30.GL_DEPTH_TEST)
             if (diegeticMenuOpen) drawControlDeck()
             if (showReticle) {
-                drawFloatingToast(aspect, fovDeg)
+                drawFloatingToast(aspect, fovDeg, eyeOffsetM)
                 drawEyeOverlay(gazeHot = diegeticMenuOpen && gazedDeckTile >= 0)
                 if (gazeRecenterProgress > 0.001f) drawGazeRecenterRing(gazeRecenterProgress, aspect)
                 val cueAlpha = computeFeedbackCueAlpha(System.nanoTime())
@@ -860,7 +861,7 @@ class ChaosVrGlRenderer(
 
         // 4. Optional VR vignette + subtle gaze reticle + floating 3D toast + transient cue per eye
         if (showReticle) {
-            drawFloatingToast(aspect, fovDeg)
+            drawFloatingToast(aspect, fovDeg, eyeOffsetM)
             drawEyeOverlay(gazeHot = gazingSpriteIndex >= 0 || gazedVoxelHit != null || (diegeticMenuOpen && gazedDeckTile >= 0))
             if (gazeRecenterProgress > 0.001f) drawGazeRecenterRing(gazeRecenterProgress, aspect)
             val cueAlpha = computeFeedbackCueAlpha(System.nanoTime())
@@ -1075,7 +1076,7 @@ class ChaosVrGlRenderer(
     }
 
     private fun setupDeckAndToastResources() {
-        releaseDeckResources()
+        releaseDeckResources(deleteGlHandles = false)
         val deckVerts = buildCurvedDeckMesh()
         deckVbo = uploadFloatArray(deckVerts)
         deckVertCount = deckVerts.size / 5
@@ -1137,11 +1138,13 @@ class ChaosVrGlRenderer(
         toastHasTexture = false
     }
 
-    private fun releaseDeckResources() {
-        if (deckVbo != 0) GLES30.glDeleteBuffers(1, intArrayOf(deckVbo), 0)
-        if (toastVbo != 0) GLES30.glDeleteBuffers(1, intArrayOf(toastVbo), 0)
-        if (deckTexId != 0) GLES30.glDeleteTextures(1, intArrayOf(deckTexId), 0)
-        if (toastTexId != 0) GLES30.glDeleteTextures(1, intArrayOf(toastTexId), 0)
+    private fun releaseDeckResources(deleteGlHandles: Boolean) {
+        if (deleteGlHandles) {
+            if (deckVbo != 0) GLES30.glDeleteBuffers(1, intArrayOf(deckVbo), 0)
+            if (toastVbo != 0) GLES30.glDeleteBuffers(1, intArrayOf(toastVbo), 0)
+            if (deckTexId != 0) GLES30.glDeleteTextures(1, intArrayOf(deckTexId), 0)
+            if (toastTexId != 0) GLES30.glDeleteTextures(1, intArrayOf(toastTexId), 0)
+        }
         deckVbo = 0
         toastVbo = 0
         deckTexId = 0
@@ -1154,6 +1157,9 @@ class ChaosVrGlRenderer(
         toastCanvas = null
         lastUploadedDeckState = null
         lastUploadedGazedTile = -2
+        deckDwellProgress = 0f
+        deckGazedRect[0] = -1f; deckGazedRect[1] = -1f
+        deckGazedRect[2] = -1f; deckGazedRect[3] = -1f
         toastHasTexture = false
     }
 
@@ -1211,6 +1217,11 @@ class ChaosVrGlRenderer(
                 deckAnchorYawRad = -(yawDeg * PI / 180.0).toFloat()
                 deckDwellTracker.reset()
                 headShakeDetector.reset()
+            } else if (activeWorldSlug == ProceduralCoasterScene.SLUG) {
+                // Keep Deck origin attached to moving coaster cart while holding horizontal yaw anchor.
+                deckAnchorX = headPos[0]
+                deckAnchorY = headPos[1] + CardooInputRouter.DECK_Y_OFFSET_M
+                deckAnchorZ = headPos[2]
             }
             if (headShakeDetector.update(true, yawDeg, nowMs)) {
                 deckDwellTracker.reset()
@@ -1220,7 +1231,7 @@ class ChaosVrGlRenderer(
                 return
             }
             val state = deckState
-            val hitUv = CardooInputRouter.raycastCurvedDeckUv(
+            val hit = CardooInputRouter.raycastCurvedDeckUv(
                 rayOriginX = headPos[0],
                 rayOriginY = headPos[1],
                 rayOriginZ = headPos[2],
@@ -1231,8 +1242,9 @@ class ChaosVrGlRenderer(
                 anchorY = deckAnchorY,
                 anchorZ = deckAnchorZ,
                 anchorYawRad = deckAnchorYawRad,
+                outUv = deckHitUv,
             )
-            val hitTile = hitUv?.let { (u, v) -> CardooInputRouter.hitTestDeckUv(u, v, state.page) } ?: -1
+            val hitTile = if (hit) CardooInputRouter.hitTestDeckUv(deckHitUv[0], deckHitUv[1], state.page) else -1
             val dwellSnap = deckDwellTracker.update(true, hitTile, nowMs)
             gazedDeckTile = dwellSnap.tileId
             deckDwellProgress = dwellSnap.progress
@@ -1318,14 +1330,16 @@ class ChaosVrGlRenderer(
         GLES30.glEnable(GLES30.GL_DEPTH_TEST)
     }
 
-    private fun drawFloatingToast(aspect: Float, fovDeg: Float) {
+    private fun drawFloatingToast(aspect: Float, fovDeg: Float, eyeOffsetM: Float) {
         if (!toastHasTexture || toastStartNs == 0L || toastVbo == 0 || toastTexId == 0 || deckProgram == 0) return
         val elapsedMs = (System.nanoTime() - toastStartNs) / 1_000_000L
         val alpha = CardooInputRouter.computeFeedbackCueAlpha(elapsedMs, CardooInputRouter.DECK_TOAST_DURATION_MS)
         if (alpha <= 0.005f) return
 
-        // Camera-space projection keeps toast anchored comfortably in lower FOV regardless of yaw/pitch.
+        // Proper stereo convergence at z=-2.0m; lift above Deck header while Deck is open to avoid Row 2 occlusion.
         Matrix.perspectiveM(headViewTmp, 0, fovDeg, aspect, 0.15f, 20f)
+        val toastYShift = if (diegeticMenuOpen) 0.96f else 0f
+        Matrix.translateM(headViewTmp, 0, -eyeOffsetM, toastYShift, 0f)
         GLES30.glDisable(GLES30.GL_DEPTH_TEST)
         GLES30.glUseProgram(deckProgram)
         GLES30.glUniformMatrix4fv(GLES30.glGetUniformLocation(deckProgram, "uMvp"), 1, false, headViewTmp, 0)
@@ -1355,18 +1369,39 @@ class ChaosVrGlRenderer(
         canvas.drawRoundRect(deckRect, 20f, 20f, deckBgPaint)
         canvas.drawRoundRect(deckRect, 20f, 20f, deckHeaderBorderPaint)
 
-        val pageLabel = if (state.page == CardooInputRouter.DECK_PAGE_LIBRARY) "PAGE 2 / 2 · LIBRARY" else "PAGE 1 / 2 · CONTROLS"
-        canvas.drawText("CHAOS VR  ·  $pageLabel", 30f, 54f, deckHeaderPaint)
-        canvas.drawText("GAZE 1.2s · TAP · SHAKE TO CLOSE", w - 30f, 50f, deckHintPaint)
+        val pageLabel = if (state.page == CardooInputRouter.DECK_PAGE_LIBRARY) "PAGE 2/2" else "PAGE 1/2"
+        val hdrLeft = "CHAOS VR · $pageLabel"
+        val hdrRight = "GAZE 1.2s · SHAKE"
+        deckHeaderPaint.textScaleX = 1f
+        val hdrLMax = w * 0.48f - 30f
+        val hdrLM = deckHeaderPaint.measureText(hdrLeft)
+        if (hdrLM > hdrLMax && hdrLM > 0f) deckHeaderPaint.textScaleX = (hdrLMax / hdrLM).coerceIn(0.65f, 1f)
+        canvas.drawText(hdrLeft, 30f, 56f, deckHeaderPaint)
+        deckHeaderPaint.textScaleX = 1f
+
+        deckHintPaint.textScaleX = 1f
+        val hdrRMax = w * 0.48f - 30f
+        val hdrRM = deckHintPaint.measureText(hdrRight)
+        if (hdrRM > hdrRMax && hdrRM > 0f) deckHintPaint.textScaleX = (hdrRMax / hdrRM).coerceIn(0.65f, 1f)
+        canvas.drawText(hdrRight, w - 30f, 56f, deckHintPaint)
+        deckHintPaint.textScaleX = 1f
 
         if (state.page == CardooInputRouter.DECK_PAGE_LIBRARY) {
             deckRect.set(24f, 96f, w - 24f, 376f)
             canvas.drawRoundRect(deckRect, 14f, 14f, deckTilePaint)
             canvas.drawRoundRect(deckRect, 14f, 14f, deckBorderPaint)
             deckTitlePaint.color = Color.parseColor("#FFFFFF")
+            deckTitlePaint.textSize = 34f
+            deckTitlePaint.textScaleX = 1f
             canvas.drawText("LIBRARY BROWSER", w * 0.5f, 212f, deckTitlePaint)
             deckSubPaint.color = Color.parseColor("#CBD5E1")
-            canvas.drawText("Coming in Cycle 4 — Vol- or PAGE 1 returns", w * 0.5f, 268f, deckSubPaint)
+            deckSubPaint.textSize = 34f
+            val subMsg = "Cycle 4 — Vol- or PAGE 1 returns"
+            val subMax = w - 88f
+            val subM = deckSubPaint.measureText(subMsg)
+            deckSubPaint.textScaleX = if (subM > subMax && subM > 0f) (subMax / subM).coerceIn(0.65f, 1f) else 1f
+            canvas.drawText(subMsg, w * 0.5f, 268f, deckSubPaint)
+            deckSubPaint.textScaleX = 1f
             drawTile(canvas, CardooInputRouter.PAGE2_STUB_TILES[0], "◂ PAGE 1", null, active = false, cta = false, danger = false, gazed = gazedTileId == CardooInputRouter.DECK_TILE_BACK_PAGE1)
             drawTile(canvas, CardooInputRouter.PAGE2_STUB_TILES[1], "✕ RESUME", null, active = false, cta = true, danger = false, gazed = gazedTileId == CardooInputRouter.DECK_TILE_P2_RESUME)
             return
@@ -1455,20 +1490,20 @@ class ChaosVrGlRenderer(
         if (line2 == null) {
             canvas.drawText(line1, cx, cy + deckTitlePaint.textSize * 0.34f, deckTitlePaint)
         } else {
-            canvas.drawText(line1, cx, cy - 4f, deckTitlePaint)
+            canvas.drawText(line1, cx, cy - 6f, deckTitlePaint)
             // Never place luminous #4ADE32 text on #3C8527 CTA fill.
             deckSubPaint.color = when {
                 cta -> Color.parseColor("#FFFFFF")
                 active -> Color.parseColor("#4ADE32")
                 else -> Color.parseColor("#CBD5E1")
             }
-            deckSubPaint.textSize = 24f
+            deckSubPaint.textSize = 34f
             deckSubPaint.textScaleX = 1f
             val measured2 = deckSubPaint.measureText(line2)
             if (measured2 > maxW && measured2 > 0f) {
-                deckSubPaint.textScaleX = (maxW / measured2).coerceIn(0.72f, 1f)
+                deckSubPaint.textScaleX = (maxW / measured2).coerceIn(0.62f, 1f)
             }
-            canvas.drawText(line2, cx, cy + 28f, deckSubPaint)
+            canvas.drawText(line2, cx, cy + 30f, deckSubPaint)
         }
         deckTitlePaint.textScaleX = 1f
         deckSubPaint.textScaleX = 1f
@@ -1483,7 +1518,15 @@ class ChaosVrGlRenderer(
         canvas.drawRoundRect(toastRect, 18f, 18f, toastStrokePaint)
         canvas.drawRoundRect(16f, 22f, 22f, h - 22f, 3f, 3f, toastAccentPaint)
         val clipped = if (text.length > 26) text.take(25) + "…" else text
-        canvas.drawText(clipped, w * 0.5f + 6f, h * 0.5f + 11f, toastTextPaint)
+        val maxW = w - 52f
+        toastTextPaint.textSize = 36f
+        toastTextPaint.textScaleX = 1f
+        val measured = toastTextPaint.measureText(clipped)
+        if (measured > maxW && measured > 0f) {
+            toastTextPaint.textScaleX = (maxW / measured).coerceIn(0.55f, 1f)
+        }
+        canvas.drawText(clipped, w * 0.5f + 6f, h * 0.5f + 12f, toastTextPaint)
+        toastTextPaint.textScaleX = 1f
     }
 
     private fun buildCurvedDeckMesh(): FloatArray {

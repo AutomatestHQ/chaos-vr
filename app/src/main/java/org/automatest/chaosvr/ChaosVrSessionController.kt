@@ -258,7 +258,12 @@ class ChaosVrSessionController {
             when (command) {
                 "comfort.set_ipd" -> setKidIpdMm(arg.toFloat())
                 "comfort.set_parallax" -> setParallaxDeg(arg.toFloat())
-                "world.switch" -> activeWorld = arg
+                "world.switch" -> {
+                    activeWorld = arg
+                    if (!isAutoWalkAllowed()) {
+                        autoWalkEnabled = false
+                    }
+                }
                 "safety.trigger_rest" -> triggerRestBreak()
                 "safety.end_session" -> restTimer.parentEndSession()
             }
