@@ -36,10 +36,15 @@ def _generate_synthetic_video(
     video_codec: str = "libvpx-vp9",
     rotate_deg: int = 0,
     subtitle_srt: Path | None = None,
+    top_left_red_marker: bool = False,
 ) -> None:
+    if top_left_red_marker:
+        vsrc = f"color=c=blue:s={width}x{height}:r=10:d=0.4,drawbox=x=0:y=0:w={width // 3}:h={height // 2}:c=red:t=fill"
+    else:
+        vsrc = f"testsrc2=size={width}x{height}:rate=10:duration=0.4"
     cmd = [
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-        "-f", "lavfi", "-i", f"testsrc2=size={width}x{height}:rate=10:duration=0.4",
+        "-f", "lavfi", "-i", vsrc,
         "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.4",
     ]
     if subtitle_srt is not None:
@@ -58,10 +63,12 @@ def _generate_synthetic_video(
     if proc.returncode != 0:
         raise RuntimeError(f"ffmpeg fixture generation failed for {out_path.name}: {proc.stderr}")
     if rotate_deg in (90, 180, 270):
+        # FFmpeg Display Matrix rotation is CCW-positive (-90 = rotate 90 deg CW to display upright).
+        display_rot = -rotate_deg
         rot_proc = subprocess.run(
             [
                 "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                "-display_rotation", str(rotate_deg),
+                "-display_rotation", str(display_rot),
                 "-i", str(target_out),
                 "-c", "copy",
                 str(out_path),
@@ -170,6 +177,7 @@ class UniversalMediaE2EMatrixTest(unittest.TestCase):
                         video_codec="libvpx-vp9" if name.endswith(".mkv") else "mpeg4",
                         rotate_deg=rot,
                         subtitle_srt=src_srt if embed_sub else None,
+                        top_left_red_marker=(rot == 90),
                     )
                 else:
                     target.write_bytes(b"SYNTHETIC-MEDIA-PAYLOAD-" + name.encode("utf-8") * 16)
@@ -226,6 +234,15 @@ class UniversalMediaE2EMatrixTest(unittest.TestCase):
                 self.assertFalse(any(t.get("filename") == "01_alpha.hsbs.en.srt" for t in alpha_subs))
                 with self.assertRaises(FileNotFoundError):
                     media_transcoder.extract_subtitle_webvtt(movies_dir / "01_alpha.hsbs.mkv", sidecar_path=trap_link)
+
+                # Real POSIX FIFO sidecar must fail closed immediately without blocking (O_NONBLOCK + S_ISREG).
+                if hasattr(os, "mkfifo"):
+                    fifo_sc = movies_dir / "01_alpha.hsbs.de.srt"
+                    os.mkfifo(fifo_sc)
+                    t_fifo = time.monotonic()
+                    with self.assertRaises(FileNotFoundError):
+                        media_transcoder.extract_subtitle_webvtt(movies_dir / "01_alpha.hsbs.mkv", sidecar_path=fifo_sc)
+                    self.assertLess(time.monotonic() - t_fifo, 1.0)
 
                 if hasattr(os, "O_NONBLOCK") and hasattr(os, "O_NOFOLLOW"):
                     seen_flags: list[int] = []
@@ -299,7 +316,8 @@ class UniversalMediaE2EMatrixTest(unittest.TestCase):
                         self.assertEqual(resp.status, 200)
                         self.assertIn("مرحبا بكم في السينما", resp.read().decode("utf-8"))
 
-                    # Rotated 90 deg single-eye JPEG thumbnail succeeds cleanly.
+                    # Rotated 90 deg CW (-display_rotation -90) thumbnail & transcode pixel orientation:
+                    # Top-left red marker in raw landscape frame MUST move to top-right (CW upright, NOT bottom-left!).
                     thumb_path = by_name["05_portrait_rot90.mp4"]["thumb_path"]
                     hdrs, _ = _signed_headers(thumb_path)
                     with urllib.request.urlopen(
@@ -309,6 +327,39 @@ class UniversalMediaE2EMatrixTest(unittest.TestCase):
                         self.assertEqual(resp.status, 200)
                         jpg = resp.read()
                     self.assertTrue(jpg.startswith(b"\xff\xd8"))
+
+                    # Live transcode of -90 Display Matrix portrait video strips stale Display Matrix (rotation_deg==0)
+                    # and rotates red marker from top-left -> top-right (upright 90 deg CW)!
+                    tx_path = by_name["05_portrait_rot90.mp4"]["stream_transcode_path"]
+                    hdrs, _ = _signed_headers(tx_path.split("?", 1)[0])
+                    with urllib.request.urlopen(
+                        urllib.request.Request(f"{base}{tx_path}", headers=hdrs),
+                        context=ctx, timeout=25,
+                    ) as resp:
+                        self.assertEqual(resp.status, 200)
+                        tx_mp4 = resp.read()
+                    tx_file = root / "transcoded_rot90.mp4"
+                    tx_file.write_bytes(tx_mp4)
+                    media_transcoder.clear_probe_cache()
+                    tx_probe = media_transcoder.probe_media_streams(tx_file)
+                    self.assertEqual(tx_probe["rotation_deg"], 0, "Transcoded MP4 must strip stale Display Matrix")
+                    self.assertEqual(tx_probe["width"], 180)
+                    self.assertEqual(tx_probe["height"], 320)
+                    ppm_path = root / "tx_frame.ppm"
+                    subprocess.run(
+                        ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(tx_file), "-frames:v", "1", str(ppm_path)],
+                        check=True, capture_output=True, timeout=15,
+                    )
+                    ppm_parts = ppm_path.read_bytes().split(b"\n", 3)
+                    pw, ph = map(int, ppm_parts[1].split())
+                    pbuf = ppm_parts[3]
+                    def _px(x: int, y: int) -> tuple[int, int, int]:
+                        o = (y * pw + x) * 3
+                        return (pbuf[o], pbuf[o + 1], pbuf[o + 2])
+                    tr = _px(pw - 15, 15)
+                    bl = _px(15, ph - 15)
+                    self.assertGreater(tr[0], 180, f"Expected red marker at top-right after 90 CW, got TR={tr} BL={bl}")
+                    self.assertGreater(bl[2], 180, f"Expected blue at bottom-left after 90 CW, got TR={tr} BL={bl}")
 
                 # 4. Real hanging subprocess subtitle extraction hits timeout -> HTTP 504 + reaped child.
                 if sys.platform != "win32":

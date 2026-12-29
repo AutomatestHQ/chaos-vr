@@ -149,6 +149,7 @@ data class CompanionMediaItem(
     val downloadPath: String,
     val sha256: String,
     val thumbPath: String = "",
+    val videoCodec: String = "",
     val rotationDeg: Int = 0,
     val hdrFormat: String = "",
     val recommendedMode: String = "direct",
@@ -1007,6 +1008,7 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
                     downloadPath = downloadPath,
                     sha256 = obj["sha256"]?.toString().orEmpty(),
                     thumbPath = obj["thumb_path"]?.toString().orEmpty(),
+                    videoCodec = obj["video_codec"]?.toString().orEmpty(),
                     rotationDeg = UniversalMediaFormatRegistry.normalizeRotationDeg(
                         (obj["rotation_deg"] as? Number)?.toInt() ?: 0,
                     ),

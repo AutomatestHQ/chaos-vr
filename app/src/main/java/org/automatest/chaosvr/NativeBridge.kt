@@ -145,6 +145,12 @@ object NativeBridge {
         }
     }
 
+    fun resetRemotePlayHrtfSession() {
+        if (loaded) {
+            nativeResetRemotePlayHrtfSession()
+        }
+    }
+
     @JvmStatic
     private external fun nativeGetVersion(): String
 
@@ -205,4 +211,7 @@ object NativeBridge {
 
     @JvmStatic
     private external fun nativeResetHrtfSession()
+
+    @JvmStatic
+    private external fun nativeResetRemotePlayHrtfSession()
 }

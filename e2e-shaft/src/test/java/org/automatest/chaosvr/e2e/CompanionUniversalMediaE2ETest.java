@@ -2,6 +2,7 @@
 package org.automatest.chaosvr.e2e;
 
 import org.testng.Assert;
+import org.testng.SkipException;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
@@ -104,7 +105,7 @@ public class CompanionUniversalMediaE2ETest {
                         if rot:
                             subprocess.run(
                                 ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                                 "-display_rotation", str(rot), "-i", str(tmp_out), "-c", "copy", str(out)],
+                                 "-display_rotation", str(-rot), "-i", str(tmp_out), "-c", "copy", str(out)],
                                 check=True, capture_output=True, timeout=30,
                             )
                             tmp_out.unlink(missing_ok=True)
@@ -163,6 +164,17 @@ public class CompanionUniversalMediaE2ETest {
         );
         String readyLine = reader.readLine();
         Assert.assertNotNull(readyLine, "Companion server failed to emit readiness JSON");
+        // Drain remaining server stdout/stderr on a daemon thread so the pipe buffer never blocks.
+        Thread drainThread = new Thread(() -> {
+            try {
+                while (reader.readLine() != null) {
+                    // discard diagnostic output
+                }
+            } catch (IOException ignored) {
+            }
+        }, "companion-stdout-drain");
+        drainThread.setDaemon(true);
+        drainThread.start();
         int port = Integer.parseInt(extractJsonNumber(readyLine, "port"));
         token = extractJsonString(readyLine, "token");
         spkiPinHex = extractJsonString(readyLine, "spki");
@@ -330,12 +342,7 @@ public class CompanionUniversalMediaE2ETest {
     public void verifiesRealNativeHrtf82DbaLimiterBinaryWhenBuilt() throws Exception {
         Path nativeHrtfTest = repoRoot.resolve("build-host/test_w4_media_hrtf");
         if (!Files.isExecutable(nativeHrtfTest)) {
-            // Host CTest job builds and runs test_w4_media_hrtf; verify source limiter constants exist.
-            Path limiterHeader = repoRoot.resolve("native/include/chaosvr/acoustic_limiter.h");
-            Assert.assertTrue(Files.isRegularFile(limiterHeader), "Missing acoustic_limiter.h");
-            String headerText = Files.readString(limiterHeader, StandardCharsets.UTF_8);
-            Assert.assertTrue(headerText.contains("82.0"), "acoustic_limiter.h must define 82.0 dBA cap");
-            return;
+            throw new SkipException("Host native binary build-host/test_w4_media_hrtf not built; verified by native-host-ctest");
         }
         Process proc = new ProcessBuilder(nativeHrtfTest.toString())
                 .redirectErrorStream(true)

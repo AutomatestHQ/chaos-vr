@@ -150,12 +150,19 @@ class UniversalMediaMatrixE2ETest {
         assertEquals(0.4f, flatUv.first, 1e-6f)
         assertEquals(0.6f, flatUv.second, 1e-6f)
 
-        // 4. Fallback chain DIRECT -> REMUX -> TRANSCODE -> null and HDR forces TRANSCODE.
+        // 4. Fallback chain DIRECT -> REMUX -> TRANSCODE -> null and HDR/DolbyVision forces TRANSCODE.
         assertEquals(PlaybackStreamMode.REMUX, MediaPlaybackPolicy.fallbackModeAfterError(PlaybackStreamMode.DIRECT, 0))
         assertEquals(PlaybackStreamMode.TRANSCODE, MediaPlaybackPolicy.fallbackModeAfterError(PlaybackStreamMode.REMUX, 1))
         assertEquals(null, MediaPlaybackPolicy.fallbackModeAfterError(PlaybackStreamMode.TRANSCODE, 2))
         val hdrPolicy = MediaPlaybackPolicy.resolveHdrPolicy(35, "hdr10")
         assertEquals(PlaybackStreamMode.TRANSCODE, MediaPlaybackPolicy.initialStreamMode("direct", hdrPolicy))
+        val doviCat = CompanionLanClient.parseCatalogJson(
+            """{"movies":[{"id":"dv1","filename":"dv.mp4","title":"DV","kind":"movies","extension":"mp4","size_bytes":100,"video_codec":"dvh1","hdr_format":"","recommended_mode":"direct","stream_path":"/api/v1/media/movies/dv.mp4","download_path":"/api/v1/media/movies/dv.mp4"}],"experiences":[]}""",
+        )
+        assertEquals("dvh1", doviCat.movies[0].videoCodec)
+        val doviPolicy = MediaPlaybackPolicy.resolveHdrPolicy(35, doviCat.movies[0].hdrFormat, doviCat.movies[0].videoCodec)
+        assertTrue(doviPolicy.requireCompanionToneMap)
+        assertEquals(PlaybackStreamMode.TRANSCODE, MediaPlaybackPolicy.initialStreamMode(doviCat.movies[0].recommendedMode, doviPolicy))
     }
 
     @Test

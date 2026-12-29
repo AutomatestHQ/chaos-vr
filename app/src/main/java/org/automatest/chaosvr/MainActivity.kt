@@ -127,10 +127,13 @@ class MainActivity : Activity() {
             ioExecutor = catalogPool,
             uiExecutor = Executor { runnable -> runOnUiThread(runnable) },
             onPersistRotatedConfig = { updatedCfg ->
-                saveCompanionConfig(updatedCfg)
-                companionClient = companionCatalogCoordinator.activeClient
+                if (!isFinishing && !isDestroyed) {
+                    saveCompanionConfig(updatedCfg)
+                    companionClient = companionCatalogCoordinator.activeClient
+                }
             },
             onStateChanged = { snap ->
+                if (isFinishing || isDestroyed) return@CompanionCatalogCoordinator
                 companionClient = companionCatalogCoordinator.activeClient
                 companionStatusText = snap.statusText
                 session.setCompanionState(snap.config, snap.catalog)

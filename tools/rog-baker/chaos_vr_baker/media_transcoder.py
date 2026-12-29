@@ -8,7 +8,7 @@ import json
 import math
 import os
 import re
-import select
+import selectors
 import shutil
 import stat
 import subprocess
@@ -92,6 +92,10 @@ _SUBTITLE_TIMEOUT_S = 30.0
 MAX_START_S = 604800.0
 MAX_PROBE_CACHE_ENTRIES = 256
 _MAX_AUDIO_TRACK_INDEX = 63
+
+
+class SubtitleTimeoutError(RuntimeError):
+    """Raised when embedded subtitle extraction exceeds _SUBTITLE_TIMEOUT_S."""
 
 _URI_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 _ASS_OVERRIDE_RE = re.compile(r"\{[^{}]*\}")
@@ -246,7 +250,11 @@ def _extract_rotation_deg(vstream: dict[str, object], side_data: list[dict[str, 
     for item in side_data:
         rot = item.get("rotation")
         if rot is not None:
-            return normalize_rotation_deg(rot)  # type: ignore[arg-type]
+            # FFmpeg Display Matrix rotation is CCW-positive (-90 = rotate 90 deg CW to display upright).
+            try:
+                return normalize_rotation_deg(-float(rot))  # type: ignore[arg-type]
+            except (ValueError, TypeError, OverflowError):
+                return 0
     tags = vstream.get("tags")
     if isinstance(tags, dict):
         for key, val in tags.items():
@@ -567,7 +575,8 @@ def build_stream_ffmpeg_argv(
         argv += ["-ss", f"{safe_start:.3f}"]
 
     if mode == "transcode" and rot_deg in (90, 180, 270):
-        argv += ["-noautorotate"]
+        # Clear source Display Matrix so FFmpeg does not propagate stale rotation side data after transpose.
+        argv += ["-noautorotate", "-display_rotation", "0"]
     argv += ["-i", safe_in, "-map", "0:v:0", "-map", audio_map]
 
     audio_bitrate = "384k" if audio_ch >= 6 else "192k"
@@ -820,6 +829,7 @@ def extract_subtitle_webvtt(
     read_failed = False
     completed_read = False
     deadline = time.monotonic() + _SUBTITLE_TIMEOUT_S
+    selector: selectors.BaseSelector | None = None
     try:
         if proc.stdout is not None:
             read_fn = getattr(proc.stdout, "read1", proc.stdout.read)
@@ -831,20 +841,22 @@ def extract_subtitle_webvtt(
                     raw_fd = None
                 if isinstance(raw_fd, int) and not isinstance(raw_fd, bool) and raw_fd >= 0:
                     stdout_fd = raw_fd
+                    selector = selectors.DefaultSelector()
+                    selector.register(stdout_fd, selectors.EVENT_READ)
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     timed_out = True
                     break
-                if stdout_fd is not None:
+                if selector is not None:
                     try:
-                        ready, _, _ = select.select([stdout_fd], [], [], remaining)
+                        events = selector.select(timeout=remaining)
                     except InterruptedError:
                         continue
                     except (OSError, ValueError):
                         read_failed = True
                         break
-                    if not ready:
+                    if not events:
                         timed_out = True
                         break
                 want = min(65536, (MAX_SUBTITLE_BYTES + 1) - len(buf))
@@ -857,6 +869,11 @@ def extract_subtitle_webvtt(
                     break
         completed_read = not exceeded and not timed_out and not read_failed
     finally:
+        if selector is not None:
+            try:
+                selector.close()
+            except OSError:
+                pass
         if proc.stdout is not None:
             try:
                 proc.stdout.close()
@@ -896,7 +913,7 @@ def extract_subtitle_webvtt(
     if exceeded:
         raise ValueError("subtitle exceeds size limit")
     if timed_out:
-        raise RuntimeError("Embedded subtitle extraction timed out")
+        raise SubtitleTimeoutError("Embedded subtitle extraction timed out")
     if read_failed or proc.returncode != 0:
         raise RuntimeError("Embedded subtitle extraction failed")
     if buf.count(b"-->") > MAX_SUBTITLE_CUES:

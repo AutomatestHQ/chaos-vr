@@ -377,7 +377,7 @@ class CinemaMoviePlayer(
         keepSubtitles: Boolean = false,
         preservePositionMs: Long? = null,
     ): Boolean {
-        val hdrPolicy = MediaPlaybackPolicy.resolveHdrPolicy(Build.VERSION.SDK_INT, item.hdrFormat)
+        val hdrPolicy = MediaPlaybackPolicy.resolveHdrPolicy(Build.VERSION.SDK_INT, item.hdrFormat, item.videoCodec)
         cachedHdrPolicy = hdrPolicy
         val resolvedMode = initialMode ?: MediaPlaybackPolicy.initialStreamMode(item.recommendedMode, hdrPolicy)
         // FFmpeg transcode bakes rotation upright into output pixels; never double-rotate in GLSL.
