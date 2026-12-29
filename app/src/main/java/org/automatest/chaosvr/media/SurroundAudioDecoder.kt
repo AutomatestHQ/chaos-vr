@@ -33,6 +33,7 @@ class SurroundAudioDecoder(
     private var workerThread: Thread? = null
     @Volatile private var activeChannelCount: Int = 0
     private val seekTargetUs = AtomicLong(-1L)
+    private val sessionGen = AtomicLong(0L)
 
     fun channelCount(): Int = activeChannelCount
 
@@ -103,6 +104,12 @@ class SurroundAudioDecoder(
             }
             val sampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
             val channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+            if (channels !in HrtfAcousticAudioProcessor.SUPPORTED_CHANNEL_COUNTS ||
+                sampleRate !in HrtfAcousticAudioProcessor.MIN_SAMPLE_RATE_HZ..HrtfAcousticAudioProcessor.MAX_SAMPLE_RATE_HZ
+            ) {
+                extractor.release()
+                return false
+            }
             activeChannelCount = channels
             extractor.selectTrack(audioTrackIndex)
             if (initialSeekMs > 0L) {
@@ -115,10 +122,11 @@ class SurroundAudioDecoder(
             createdCodec.configure(format, null, null, 0)
             createdCodec.start()
 
+            val myGen = sessionGen.incrementAndGet()
             running.set(true)
             paused.set(false)
             workerThread = Thread({
-                decodeLoop(extractor, createdCodec, sampleRate, channels)
+                decodeLoop(extractor, createdCodec, sampleRate, channels, myGen)
             }, "chaosvr-hrtf-audio").apply { start() }
             true
         } catch (_: Throwable) {
@@ -148,13 +156,14 @@ class SurroundAudioDecoder(
     }
 
     fun stop() {
+        sessionGen.incrementAndGet()
         running.set(false)
         paused.set(false)
         seekTargetUs.set(-1L)
         workerThread?.let { t ->
             t.interrupt()
             try {
-                t.join(400L)
+                t.join(1_500L)
             } catch (_: InterruptedException) {
             }
         }
@@ -167,6 +176,7 @@ class SurroundAudioDecoder(
         codec: MediaCodec,
         sampleRate: Int,
         channels: Int,
+        myGen: Long,
     ) {
         val minBuf = AudioTrack.getMinBufferSize(
             sampleRate,
@@ -200,10 +210,15 @@ class SurroundAudioDecoder(
         val headQuat = FloatArray(4)
         var inputDone = false
         var trackPaused = false
-        NativeBridge.resetHrtfSession()
+        var curChannels = channels
+        var curSampleRate = sampleRate
+        var curPcmEncoding = AudioFormat.ENCODING_PCM_16BIT
+        if (sessionGen.get() == myGen) {
+            NativeBridge.resetHrtfSession()
+        }
 
         try {
-            while (running.get()) {
+            while (running.get() && sessionGen.get() == myGen) {
                 if (paused.get()) {
                     if (!trackPaused) {
                         try {
@@ -253,24 +268,63 @@ class SurroundAudioDecoder(
                     }
                 }
                 val outIdx = codec.dequeueOutputBuffer(info, 10_000L)
-                if (outIdx >= 0) {
+                if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    val outFmt = codec.outputFormat
+                    if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                        curChannels = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                    }
+                    if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                        curSampleRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                    }
+                    curPcmEncoding = if (outFmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                        outFmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
+                    } else {
+                        AudioFormat.ENCODING_PCM_16BIT
+                    }
+                    if (curChannels !in HrtfAcousticAudioProcessor.SUPPORTED_CHANNEL_COUNTS ||
+                        curSampleRate !in HrtfAcousticAudioProcessor.MIN_SAMPLE_RATE_HZ..HrtfAcousticAudioProcessor.MAX_SAMPLE_RATE_HZ ||
+                        curSampleRate != sampleRate ||
+                        (curPcmEncoding != AudioFormat.ENCODING_PCM_16BIT &&
+                            curPcmEncoding != AudioFormat.ENCODING_PCM_FLOAT)
+                    ) {
+                        if (sessionGen.get() == myGen) {
+                            running.set(false)
+                        }
+                        break
+                    }
+                    if (sessionGen.get() == myGen) {
+                        activeChannelCount = curChannels
+                    }
+                } else if (outIdx >= 0) {
                     val outBuf = codec.getOutputBuffer(outIdx)
                     if (outBuf != null && info.size > 0 && audioTrack != null) {
                         val pcmBytes = ByteArray(info.size)
                         outBuf.position(info.offset)
                         outBuf.get(pcmBytes, 0, info.size)
-                        val sampleCount = pcmBytes.size / 2
-                        val floats = FloatArray(sampleCount)
-                        for (i in 0 until sampleCount) {
-                            val lo = pcmBytes[i * 2].toInt() and 0xFF
-                            val hi = pcmBytes[i * 2 + 1].toInt() shl 8
-                            floats[i] = ((hi or lo).toShort()).toFloat() / 32768f
+                        val floats = if (curPcmEncoding == AudioFormat.ENCODING_PCM_FLOAT) {
+                            val sampleCount = pcmBytes.size / 4
+                            FloatArray(sampleCount) { i ->
+                                val o = i * 4
+                                val bits = (pcmBytes[o].toInt() and 0xFF) or
+                                    ((pcmBytes[o + 1].toInt() and 0xFF) shl 8) or
+                                    ((pcmBytes[o + 2].toInt() and 0xFF) shl 16) or
+                                    (pcmBytes[o + 3].toInt() shl 24)
+                                val f = Float.fromBits(bits)
+                                if (f.isFinite()) f.coerceIn(-1f, 1f) else 0f
+                            }
+                        } else {
+                            val sampleCount = pcmBytes.size / 2
+                            FloatArray(sampleCount) { i ->
+                                val lo = pcmBytes[i * 2].toInt() and 0xFF
+                                val hi = pcmBytes[i * 2 + 1].toInt() shl 8
+                                ((hi or lo).toShort()).toFloat() / 32768f
+                            }
                         }
                         imuDriver.getHeadQuaternion(headQuat)
                         val safeStereo = NativeBridge.mixHrtfSurround(
-                            channelCount = channels,
+                            channelCount = curChannels,
                             interleavedPcm = floats,
-                            sampleRateHz = sampleRate,
+                            sampleRateHz = curSampleRate,
                             qx = headQuat[0],
                             qy = headQuat[1],
                             qz = headQuat[2],
@@ -278,7 +332,16 @@ class SurroundAudioDecoder(
                             roomPreset = roomPresetIndex,
                         )
                         val pcm16 = ShortArray(safeStereo.size) { i ->
-                            (safeStereo[i].coerceIn(-1f, 1f) * 32767f).toInt().toShort()
+                            val s = safeStereo[i]
+                            val clamped = if (s.isFinite()) {
+                                s.coerceIn(
+                                    -HrtfAcousticAudioProcessor.MAX_SAFE_PEAK_82DBA,
+                                    HrtfAcousticAudioProcessor.MAX_SAFE_PEAK_82DBA,
+                                )
+                            } else {
+                                0f
+                            }
+                            (clamped * 32767f).toInt().toShort()
                         }
                         var written = 0
                         while (written < pcm16.size && running.get() && !paused.get()) {

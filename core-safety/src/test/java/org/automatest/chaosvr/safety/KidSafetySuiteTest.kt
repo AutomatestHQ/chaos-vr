@@ -82,5 +82,20 @@ class KidSafetySuiteTest {
         val fullScale = FloatArray(4800) { i -> sin(2.0 * PI * 1000.0 * (i / 2) / 48000.0).toFloat() }
         val limited = bus.submitStereoPcm(fullScale, 48_000)
         assertTrue(bus.estimateSplDba(limited) <= 82.001)
+
+        // Non-finite samples and constructor inputs must NEVER bypass the <= 82.0 dBA ceiling.
+        val nanBus = AcousticSafetyBus(sensitivityDbPerMw = Double.NaN, maxSplDba = Double.POSITIVE_INFINITY)
+        val poisoned = FloatArray(480) { 1.0f }
+        poisoned[0] = Float.NaN
+        poisoned[1] = Float.POSITIVE_INFINITY
+        poisoned[2] = Float.NEGATIVE_INFINITY
+        val safePoisoned = nanBus.submitStereoPcm(poisoned, 48_000)
+        assertEquals(poisoned.size, safePoisoned.size)
+        for (s in safePoisoned) {
+            assertTrue("Non-finite output sample leaked: $s", s.isFinite())
+            assertTrue("Sample exceeded 82 dBA brickwall: $s", kotlin.math.abs(s) <= 0.1259f)
+        }
+        assertTrue(nanBus.estimateSplDba(safePoisoned) <= 82.001)
+        assertEquals(0.0, nanBus.estimateSplDba(floatArrayOf(Float.NaN, Float.POSITIVE_INFINITY)), 1e-9)
     }
 }

@@ -271,18 +271,19 @@ object MediaPlaybackPolicy {
         if (videoWidth <= 0 || videoHeight <= 0) {
             return ScreenAspectFit(1f, 1f, rot, 0, 0)
         }
-        // Account for packed Full-SBS / Full-OU dimensions before rotation & aspect fitting.
-        val eyeW = when (stereoMode) {
+        // Rotate to display orientation first, then halve packed Full-SBS / Full-OU dimensions
+        // to match ChaosVrGlRenderer's display-space eye split before buffer UV rotation.
+        val (rotW, rotH) = UniversalMediaFormatRegistry.effectiveDisplaySize(videoWidth, videoHeight, rot)
+        val effW = when (stereoMode) {
             CinemaStereoMode.FULL_SBS, CinemaStereoMode.VR180_SBS, CinemaStereoMode.VR360_SBS ->
-                (videoWidth / 2).coerceAtLeast(1)
-            else -> videoWidth
+                (rotW / 2).coerceAtLeast(1)
+            else -> rotW
         }
-        val eyeH = when (stereoMode) {
+        val effH = when (stereoMode) {
             CinemaStereoMode.FULL_OU, CinemaStereoMode.VR360_OU ->
-                (videoHeight / 2).coerceAtLeast(1)
-            else -> videoHeight
+                (rotH / 2).coerceAtLeast(1)
+            else -> rotH
         }
-        val (effW, effH) = UniversalMediaFormatRegistry.effectiveDisplaySize(eyeW, eyeH, rot)
         val safeScreen = if (screenAspect.isFinite() && screenAspect > 0f) screenAspect else DEFAULT_SCREEN_ASPECT
         val videoAspect = (effW.toFloat() / effH.toFloat().coerceAtLeast(1f)).coerceIn(MIN_ASPECT, MAX_ASPECT)
         val scaleX: Float
@@ -337,5 +338,94 @@ object MediaPlaybackPolicy {
             }
         }.trim()
         return sanitized
+    }
+
+    const val MAX_COMFORT_PARALLAX_NORM: Float = 0.018f
+
+    /**
+     * Pure-JVM mirror of ChaosVrGlRenderer's CINEMA_SCREEN_FRAG UV rotation and stereo
+     * disparity pipeline. Guarantees that SBS/OU eye splits and 2D->3D DIBR shifts happen in
+     * display space BEFORE buffer-space rotation, enforcing zero vertical retinal disparity
+     * across 0/90/180/270 deg rotated videos and strict <= 1.5 deg comfort parallax bounds.
+     */
+    fun applyRotationDegUv(u: Float, v: Float, rotationDeg: Int): Pair<Float, Float> {
+        val su = u.coerceIn(0f, 1f)
+        val sv = v.coerceIn(0f, 1f)
+        return when (UniversalMediaFormatRegistry.normalizeRotationDeg(rotationDeg)) {
+            90 -> (1f - sv) to su
+            180 -> (1f - su) to (1f - sv)
+            270 -> sv to (1f - su)
+            else -> su to sv
+        }
+    }
+
+    fun invertRotationDegUv(bufU: Float, bufV: Float, rotationDeg: Int): Pair<Float, Float> {
+        val rot = UniversalMediaFormatRegistry.normalizeRotationDeg(rotationDeg)
+        return applyRotationDegUv(bufU, bufV, (360 - rot) % 360)
+    }
+
+    fun mapStereoEyeBufferUv(
+        fitU: Float,
+        fitV: Float,
+        stereoMode: CinemaStereoMode,
+        eyeSign: Float,
+        rotationDeg: Int,
+        parallaxNorm: Float = 0.012f,
+        depthProxy: Float = 0.75f,
+    ): Pair<Float, Float> {
+        val u = fitU.coerceIn(0f, 1f)
+        val v = fitV.coerceIn(0f, 1f)
+        val clampedParallax = if (parallaxNorm.isFinite()) {
+            parallaxNorm.coerceIn(0f, MAX_COMFORT_PARALLAX_NORM)
+        } else {
+            0f
+        }
+        val clampedDepth = if (depthProxy.isFinite()) depthProxy.coerceIn(0f, 1f) else 0.5f
+        val eyeUv: Pair<Float, Float> = when (stereoMode) {
+            CinemaStereoMode.FULL_SBS,
+            CinemaStereoMode.HALF_SBS,
+            CinemaStereoMode.VR180_SBS,
+            CinemaStereoMode.VR360_SBS,
+            -> if (eyeSign > 0.5f) (0.5f + u * 0.5f) to v else (u * 0.5f) to v
+            CinemaStereoMode.FULL_OU,
+            CinemaStereoMode.HALF_OU,
+            CinemaStereoMode.VR360_OU,
+            -> if (eyeSign > 0.5f) u to (v * 0.5f) else u to (0.5f + v * 0.5f)
+            CinemaStereoMode.REALTIME_2D_TO_3D -> {
+                if (kotlin.math.abs(eyeSign) > 0.5f) {
+                    val shift = eyeSign * clampedParallax * (clampedDepth - 0.35f)
+                    (u - shift).coerceIn(0f, 1f) to v
+                } else {
+                    u to v
+                }
+            }
+            CinemaStereoMode.ANAGLYPH_RC,
+            CinemaStereoMode.VR360_MONO,
+            CinemaStereoMode.FLAT_2D,
+            -> u to v
+        }
+        return applyRotationDegUv(eyeUv.first, eyeUv.second, rotationDeg)
+    }
+
+    /**
+     * Computes left-minus-right display-space disparity after round-tripping through buffer-space
+     * rotation for a rotated 2D->3D frame. Vertical disparity (second) must always be 0.0f.
+     */
+    fun computeRotatedDibrDisplayDisparity(
+        fitU: Float,
+        fitV: Float,
+        rotationDeg: Int,
+        parallaxNorm: Float = 0.012f,
+        depthProxy: Float = 0.75f,
+    ): Pair<Float, Float> {
+        val leftBuf = mapStereoEyeBufferUv(
+            fitU, fitV, CinemaStereoMode.REALTIME_2D_TO_3D, -1f, rotationDeg, parallaxNorm, depthProxy,
+        )
+        val rightBuf = mapStereoEyeBufferUv(
+            fitU, fitV, CinemaStereoMode.REALTIME_2D_TO_3D, +1f, rotationDeg, parallaxNorm, depthProxy,
+        )
+        val leftDisp = invertRotationDegUv(leftBuf.first, leftBuf.second, rotationDeg)
+        val rightDisp = invertRotationDegUv(rightBuf.first, rightBuf.second, rotationDeg)
+        return (leftDisp.first - rightDisp.first) to (leftDisp.second - rightDisp.second)
     }
 }

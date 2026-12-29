@@ -96,9 +96,21 @@ class UniversalMediaAndTranscoderTest(unittest.TestCase):
         self.assertEqual(parsed["video_codec"], "hevc")
         self.assertEqual(parsed["bit_depth"], 10)
         self.assertEqual(parsed["hdr_format"], "dolby_vision")
-        self.assertEqual(parsed["rotation_deg"], 270)
+        # FFmpeg Display Matrix rotation is CCW-positive: -90 means rotate 90 deg CW to display upright.
+        self.assertEqual(parsed["rotation_deg"], 90)
         self.assertEqual(parsed["effective_width"], 4320)
         self.assertEqual(parsed["effective_height"], 7680)
+        # Positive +90 Display Matrix rotation maps to 270 deg CW; legacy tags.rotate stays CW-positive.
+        ccw90_payload = {
+            "streams": [{"index": 0, "codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080,
+                         "side_data_list": [{"side_data_type": "Display Matrix", "rotation": 90}]}],
+        }
+        self.assertEqual(media_transcoder.parse_ffprobe_json(ccw90_payload, Path("/tmp/ccw.mp4"))["rotation_deg"], 270)
+        tag90_payload = {
+            "streams": [{"index": 0, "codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080,
+                         "tags": {"rotate": "90"}}],
+        }
+        self.assertEqual(media_transcoder.parse_ffprobe_json(tag90_payload, Path("/tmp/tag.mp4"))["rotation_deg"], 90)
         self.assertEqual(parsed["fps"], 59.94)
         self.assertEqual(parsed["stereo_mode_meta"], "side_by_side_left")
         self.assertEqual(parsed["audio_tracks"][0]["codec"], "truehd")

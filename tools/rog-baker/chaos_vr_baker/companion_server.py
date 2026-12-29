@@ -29,6 +29,7 @@ from .media_transcoder import (
     HDR_TONEMAP_FILTER,
     MAX_START_S,
     SUPPORTED_VIDEO_EXTS,
+    SubtitleTimeoutError,
     build_stream_ffmpeg_argv,
     extract_subtitle_webvtt,
     find_subtitle_sidecars,
@@ -1460,6 +1461,9 @@ def _make_handler(state: CompanionState) -> type[BaseHTTPRequestHandler]:
                 return
             except ValueError as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            except SubtitleTimeoutError:
+                self._send_json(HTTPStatus.GATEWAY_TIMEOUT, {"error": "subtitle_timeout"})
                 return
             except RuntimeError as exc:
                 if "timed out" in str(exc).lower():

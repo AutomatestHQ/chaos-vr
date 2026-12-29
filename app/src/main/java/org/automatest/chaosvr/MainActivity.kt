@@ -43,6 +43,7 @@ import org.automatest.chaosvr.media.CinemaMoviePlayer
 import org.automatest.chaosvr.media.CinemaPreferencesState
 import org.automatest.chaosvr.media.CinemaRuntimeBridge
 import org.automatest.chaosvr.media.CompanionCatalog
+import org.automatest.chaosvr.media.CompanionCatalogCoordinator
 import org.automatest.chaosvr.media.CompanionLanClient
 import org.automatest.chaosvr.media.CompanionMediaItem
 import org.automatest.chaosvr.media.CompanionPairingConfig
@@ -79,6 +80,7 @@ import org.automatest.chaosvr.worlds.BastionSlot
 import org.automatest.chaosvr.worlds.VoxelSandboxGrid
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicLong
@@ -90,6 +92,7 @@ class MainActivity : Activity() {
     }
     private val handler = Handler(Looper.getMainLooper())
     private val ioPool = Executors.newFixedThreadPool(2)
+    private val catalogPool = Executors.newSingleThreadExecutor()
     private val statPool = Executors.newSingleThreadExecutor()
 
     private lateinit var glView: GLSurfaceView
@@ -118,9 +121,32 @@ class MainActivity : Activity() {
     private var cachedLocalMovies: List<LocalMovieItem> = emptyList()
     private var cachedLocalExperiences: List<LocalMovieItem> = emptyList()
     private var companionClient: CompanionLanClient? = null
-    private var companionStatusText: String = "Companion: Not paired — tap PAIR"
-    @Volatile private var companionCatalogFailed = false
-    @Volatile private var catalogFetchInFlight = false
+    private var companionStatusText: String = CompanionCatalogCoordinator.DEFAULT_UNPAIRED_STATUS
+    private val companionCatalogCoordinator: CompanionCatalogCoordinator by lazy {
+        CompanionCatalogCoordinator(
+            ioExecutor = catalogPool,
+            uiExecutor = Executor { runnable -> runOnUiThread(runnable) },
+            onPersistRotatedConfig = { updatedCfg ->
+                if (!isFinishing && !isDestroyed) {
+                    saveCompanionConfig(updatedCfg)
+                    companionClient = companionCatalogCoordinator.activeClient
+                }
+            },
+            onStateChanged = { snap ->
+                if (isFinishing || isDestroyed) return@CompanionCatalogCoordinator
+                companionClient = companionCatalogCoordinator.activeClient
+                companionStatusText = snap.statusText
+                session.setCompanionState(snap.config, snap.catalog)
+                if (session.diegeticMenuOpen) syncDeckStateToRenderer()
+                if (snap.hideHint && ::hubOverlay.isInitialized) {
+                    hubOverlay.hideHint()
+                }
+                if (::hubOverlay.isInitialized) {
+                    syncHubData()
+                }
+            },
+        )
+    }
     private val remotePlayHost by lazy {
         RemotePlayAndroidHost(this).apply {
             onProjectionStopped = {
@@ -152,7 +178,6 @@ class MainActivity : Activity() {
     private var lastControllerVid = 0
     private var lastControllerPid = 0
     private var pendingProjectionStart = false
-    private val catalogFetchEpoch = AtomicLong(0L)
     private val downloadProgress = ConcurrentHashMap<String, DownloadProgressSnapshot>()
     private val downloadErrors = ConcurrentHashMap<String, String>()
     private val activeDownloads = ConcurrentHashMap<String, Long>()
@@ -353,6 +378,9 @@ class MainActivity : Activity() {
                 runOnUiThread {
                     if (isFinishing || isDestroyed || playbackEpoch.get() != fbEpoch) return@runOnUiThread
                     if (::renderer.isInitialized) {
+                        if (mode == PlaybackStreamMode.TRANSCODE) {
+                            renderer.cinemaMetadataRotationDeg = 0
+                        }
                         renderer.showToast("STREAM: ${mode.queryValue.uppercase()}")
                         if (::hubOverlay.isInitialized) {
                             hubOverlay.showHint("Switching $title to ${mode.queryValue.uppercase()} stream...")
@@ -486,13 +514,8 @@ class MainActivity : Activity() {
                 session.selectPillar(pillar)
                 renderer.requestWorldSwitch(session.activeWorld)
                 syncCinemaParamsToRenderer()
-                if (pillar == ChaosPillar.CINEMA &&
-                    companionClient != null &&
-                    (companionCatalogFailed ||
-                        (session.companionCatalog.movies.isEmpty() &&
-                            session.companionCatalog.experiences.isEmpty()))
-                ) {
-                    fetchCompanionCatalogAsync(force = true)
+                if (pillar == ChaosPillar.CINEMA) {
+                    companionCatalogCoordinator.onCinemaTabOpened()
                 }
                 syncOverlays()
                 audioEngine.playWorldSwitch()
@@ -772,7 +795,7 @@ class MainActivity : Activity() {
             session.companionCatalog.movies.isEmpty() &&
             session.companionCatalog.experiences.isEmpty()
         ) {
-            fetchCompanionCatalogAsync()
+            companionCatalogCoordinator.requestFetch(force = false)
         }
         imuDriver.start()
         glView.onResume()
@@ -826,6 +849,7 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         stopRemotePlayRuntime()
         statPool.shutdownNow()
+        catalogPool.shutdownNow()
         ioPool.shutdownNow()
         if (::thumbnailLoader.isInitialized) {
             thumbnailLoader.shutdown()
@@ -2390,7 +2414,7 @@ class MainActivity : Activity() {
 
     private fun refreshOrPairCompanion() {
         if (companionClient != null) {
-            fetchCompanionCatalogAsync(force = true)
+            companionCatalogCoordinator.onManualRefresh()
         } else {
             showCompanionPairingDialog()
         }
@@ -2403,55 +2427,12 @@ class MainActivity : Activity() {
             existing = currentCfg,
             onPaired = { cfg ->
                 saveCompanionConfig(cfg)
-                companionClient = CompanionLanClient(cfg)
-                fetchCompanionCatalogAsync(force = true)
+                val client = CompanionLanClient(cfg)
+                companionClient = client
+                companionCatalogCoordinator.onPaired(client)
             },
             onClear = ::clearCompanionConfig,
         )
-    }
-
-    private fun fetchCompanionCatalogAsync(force: Boolean = false) {
-        val client = companionClient ?: return
-        if (!force && catalogFetchInFlight) return
-        val epoch = catalogFetchEpoch.incrementAndGet()
-        catalogFetchInFlight = true
-        val cfg = client.config
-        companionStatusText = "Companion: Connecting to ${cfg.displayEndpointLabel(null)}..."
-        syncHubData()
-        ioPool.execute {
-            try {
-                val result = client.fetchCatalogWithBeaconRecovery()
-                val activeClient = result.updatedClient ?: client
-                val activeCfg = result.updatedConfig ?: cfg
-                val cat = result.catalog
-                runOnUiThread {
-                    if (companionClient !== client || epoch != catalogFetchEpoch.get()) return@runOnUiThread
-                    catalogFetchInFlight = false
-                    if (result.updatedConfig != null && result.updatedClient != null) {
-                        saveCompanionConfig(activeCfg)
-                        companionClient = activeClient
-                    }
-                    session.setCompanionState(activeCfg, cat)
-                    companionCatalogFailed = false
-                    if (session.diegeticMenuOpen) syncDeckStateToRenderer()
-                    val mode = activeClient.activeTransportLabel()
-                    val endpoint = activeCfg.displayEndpointLabel(mode)
-                    companionStatusText = "Companion: $mode • $endpoint (${cat.movies.size} movies, ${cat.experiences.size} rides)"
-                    hubOverlay.hideHint()
-                    syncHubData()
-                }
-            } catch (err: Throwable) {
-                runOnUiThread {
-                    if (companionClient !== client || epoch != catalogFetchEpoch.get()) return@runOnUiThread
-                    catalogFetchInFlight = false
-                    companionCatalogFailed = true
-                    session.setCompanionState(cfg, CompanionCatalog(emptyList(), emptyList()))
-                    if (session.diegeticMenuOpen) syncDeckStateToRenderer()
-                    companionStatusText = "Companion: Offline • ${cfg.displayEndpointLabel(null)} [${err.javaClass.simpleName}]"
-                    syncHubData()
-                }
-            }
-        }
     }
 
     private fun loadSavedCompanionConfig() {
@@ -2471,8 +2452,9 @@ class MainActivity : Activity() {
                 .commit()
         }
         session.setCompanionState(cfg, session.companionCatalog)
-        companionClient = CompanionLanClient(cfg)
-        fetchCompanionCatalogAsync()
+        val client = CompanionLanClient(cfg)
+        companionClient = client
+        companionCatalogCoordinator.onStartup(client)
     }
 
     private fun loadOwnerSealedCompanionAsset(): CompanionPairingConfig? = try {
@@ -2509,16 +2491,10 @@ class MainActivity : Activity() {
             .remove(CompanionPairingConfig.PREF_KEY_PAIRING_URI)
             .putBoolean(CompanionPairingConfig.PREF_KEY_MANUAL_UNPAIRED, true)
             .commit()
-        catalogFetchEpoch.incrementAndGet()
-        catalogFetchInFlight = false
         downloadEpoch.incrementAndGet()
-        companionClient = null
         downloadProgress.clear()
         downloadErrors.clear()
-        session.setCompanionState(null, CompanionCatalog(emptyList(), emptyList()))
-        if (session.diegeticMenuOpen) syncDeckStateToRenderer()
-        companionStatusText = "Companion: Not paired — tap PAIR"
-        syncHubData()
+        companionCatalogCoordinator.onCleared()
     }
 
     private fun loadCinemaPreferences() {

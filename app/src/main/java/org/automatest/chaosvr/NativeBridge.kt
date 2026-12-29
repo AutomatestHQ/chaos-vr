@@ -38,9 +38,13 @@ object NativeBridge {
     fun worldTriangleBudget(slug: String): Int =
         if (loaded) nativeWorldTriangleBudget(slug) else (fallbackBudgets[slug] ?: 120_000)
 
+    val SUPPORTED_HRTF_CHANNELS: Set<Int> = setOf(1, 2, 6, 8)
+    const val MAX_SAFE_PEAK_82DBA: Double = 0.12589254
+
     /**
      * Head-tracked HRTF surround downmix routed unconditionally through the <= 82.0 dBA
-     * AcousticSafetyLimiter sink. Falls back cleanly on host JVM unit tests.
+     * AcousticSafetyLimiter sink. Fails closed on unsupported channel layouts and falls back
+     * cleanly on host JVM unit tests.
      */
     fun mixHrtfSurround(
         channelCount: Int,
@@ -52,7 +56,10 @@ object NativeBridge {
         qw: Float,
         roomPreset: Int,
     ): FloatArray {
-        if (loaded && channelCount in setOf(1, 2, 6, 8) && interleavedPcm.size >= channelCount) {
+        if (channelCount !in SUPPORTED_HRTF_CHANNELS || interleavedPcm.size < channelCount) {
+            return FloatArray(0)
+        }
+        if (loaded) {
             return nativeMixHrtfSurround(channelCount, interleavedPcm, sampleRateHz, qx, qy, qz, qw, roomPreset)
         }
         return mixHrtfFallback(channelCount, interleavedPcm, qx, qy, qz, qw, roomPreset)
@@ -67,19 +74,24 @@ object NativeBridge {
         qw: Float,
         roomPreset: Int,
     ): FloatArray {
-        if (channelCount <= 0 || interleavedPcm.size < channelCount) return FloatArray(0)
+        if (channelCount !in SUPPORTED_HRTF_CHANNELS || interleavedPcm.size < channelCount) return FloatArray(0)
         val frames = interleavedPcm.size / channelCount
         val anglesDeg = when (channelCount) {
             1 -> floatArrayOf(0f)
             2 -> floatArrayOf(-30f, 30f)
             6 -> floatArrayOf(-30f, 30f, 0f, 0f, -110f, 110f)
-            8 -> floatArrayOf(-30f, 30f, 0f, 0f, -95f, 95f, -140f, 140f)
-            else -> FloatArray(channelCount) { if (it % 2 == 0) -30f else 30f }
+            else -> floatArrayOf(-30f, 30f, 0f, 0f, -95f, 95f, -140f, 140f)
         }
         val lfeIdx = if (channelCount == 6 || channelCount == 8) 3 else -1
-        val siny = 2.0f * (qw * qy - qz * qx)
-        val cosy = 1.0f - 2.0f * (qy * qy + qx * qx)
-        val yaw = kotlin.math.atan2(siny.toDouble(), cosy.toDouble()).toFloat()
+        val quatOk = qx.isFinite() && qy.isFinite() && qz.isFinite() && qw.isFinite()
+        val sqx = if (quatOk) qx else 0f
+        val sqy = if (quatOk) qy else 0f
+        val sqz = if (quatOk) qz else 0f
+        val sqw = if (quatOk) qw else 1f
+        val siny = 2.0f * (sqw * sqy - sqz * sqx)
+        val cosy = 1.0f - 2.0f * (sqy * sqy + sqx * sqx)
+        val rawYaw = kotlin.math.atan2(siny.toDouble(), cosy.toDouble()).toFloat()
+        val yaw = if (rawYaw.isFinite()) rawYaw else 0f
         val refl = when (roomPreset) {
             0 -> 0.02f
             2 -> 0.14f
@@ -105,22 +117,24 @@ object NativeBridge {
             var r = 0f
             val base = i * channelCount
             for (c in 0 until channelCount) {
-                val s = interleavedPcm[base + c]
+                val raw = interleavedPcm[base + c]
+                val s = if (raw.isFinite()) raw else 0f
                 l += s * gainL[c]
                 r += s * gainR[c]
             }
-            val ml = l + r * refl
-            val mr = r + l * refl
+            val ml = (l + r * refl).let { if (it.isFinite()) it else 0f }
+            val mr = (r + l * refl).let { if (it.isFinite()) it else 0f }
             out[i * 2] = ml
             out[i * 2 + 1] = mr
-            sumSq += (ml * ml + mr * mr).toDouble()
+            sumSq += (ml.toDouble() * ml.toDouble() + mr.toDouble() * mr.toDouble())
         }
         // Hard <= 82.0 dBA cap assuming 100 dB/mW sensitivity (-18 dB max RMS).
-        val maxAllowed = 0.12589254
-        val rms = kotlin.math.sqrt(sumSq / out.size.coerceAtLeast(1))
+        val maxAllowed = MAX_SAFE_PEAK_82DBA
+        val rms = if (sumSq.isFinite()) kotlin.math.sqrt(sumSq / out.size.coerceAtLeast(1)) else 1.0
         val scale = if (rms > maxAllowed && rms > 1e-9) (maxAllowed / rms).toFloat() else 1f
         for (i in out.indices) {
-            out[i] = (out[i] * scale).toDouble().coerceIn(-maxAllowed, maxAllowed).toFloat()
+            val scaled = (out[i] * scale).toDouble()
+            out[i] = if (scaled.isFinite()) scaled.coerceIn(-maxAllowed, maxAllowed).toFloat() else 0f
         }
         return out
     }
@@ -128,6 +142,12 @@ object NativeBridge {
     fun resetHrtfSession() {
         if (loaded) {
             nativeResetHrtfSession()
+        }
+    }
+
+    fun resetRemotePlayHrtfSession() {
+        if (loaded) {
+            nativeResetRemotePlayHrtfSession()
         }
     }
 
@@ -159,14 +179,18 @@ object NativeBridge {
         inputChannels: Int, interleavedPcm: FloatArray, sampleRateHz: Int,
         qx: Float, qy: Float, qz: Float, qw: Float, roomPreset: Int,
     ): FloatArray {
-        if (loaded && inputChannels in setOf(1, 2, 6, 8) && interleavedPcm.size >= inputChannels) {
+        if (inputChannels !in SUPPORTED_HRTF_CHANNELS || interleavedPcm.size < inputChannels) {
+            return FloatArray(0)
+        }
+        if (loaded) {
             return nativeMixRemotePlaySurround71(inputChannels, interleavedPcm, sampleRateHz, qx, qy, qz, qw, roomPreset)
         }
-        if (inputChannels == 2 && interleavedPcm.size >= 2) {
+        if (inputChannels == 2) {
             val frames = interleavedPcm.size / 2
             val up = FloatArray(frames * 8)
             for (i in 0 until frames) {
-                val l = interleavedPcm[i * 2]; val r = interleavedPcm[i * 2 + 1]
+                val l = interleavedPcm[i * 2].let { if (it.isFinite()) it else 0f }
+                val r = interleavedPcm[i * 2 + 1].let { if (it.isFinite()) it else 0f }
                 val m = (l + r) * 0.70710677f; val s = (l - r) * 0.70710677f; val b = i * 8
                 up[b] = (0.76f * l - 0.18f * m).coerceIn(-1f, 1f)
                 up[b + 1] = (0.76f * r - 0.18f * m).coerceIn(-1f, 1f)
@@ -187,4 +211,7 @@ object NativeBridge {
 
     @JvmStatic
     private external fun nativeResetHrtfSession()
+
+    @JvmStatic
+    private external fun nativeResetRemotePlayHrtfSession()
 }

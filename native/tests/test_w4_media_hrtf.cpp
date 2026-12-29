@@ -99,10 +99,31 @@ int main() {
     CVR_CHECK(switched_energy < 1e-6f);
     CVR_CHECK(std::fabs(session.currentLimiterGain() - 1.0) < 1e-6);
 
-    // 6. Unsupported channel layouts (e.g. 3ch, 5ch) rejected cleanly without misinterpretation.
-    std::vector<float> bad_ch(30, 0.2f);
-    CVR_CHECK(session.mixBlock(3, bad_ch, 48000, Quat{}, 1).empty());
-    CVR_CHECK(session.mixBlock(5, bad_ch, 48000, Quat{}, 1).empty());
+    // 6. Unsupported channel layouts (0, 3, 4, 5, 7, 9) rejected cleanly without misinterpretation.
+    std::vector<float> bad_ch(36, 0.2f);
+    for (int unsupported : {0, 3, 4, 5, 7, 9}) {
+        CVR_CHECK(session.mixBlock(unsupported, bad_ch, 48000, Quat{}, 1).empty());
+    }
+
+    // 6b. All supported channel layouts (1, 2, 6, 8) across all 3 room presets strictly enforce <= 82.0 dBA.
+    AcousticSafetyLimiter verifier_limiter;
+    for (int ch : {1, 2, 6, 8}) {
+        for (int preset : {0, 1, 2}) {
+            session.reset();
+            std::vector<float> full_scale(256 * ch, 1.0f);
+            const std::vector<float> safe_out = session.mixBlock(ch, full_scale, 48000, Quat{}, preset);
+            CVR_CHECK(safe_out.size() == 256 * 2);
+            std::vector<StereoFrame> frames_out(256);
+            for (size_t i = 0; i < 256; ++i) {
+                CVR_CHECK(std::isfinite(safe_out[i * 2]));
+                CVR_CHECK(std::isfinite(safe_out[i * 2 + 1]));
+                CVR_CHECK(std::fabs(safe_out[i * 2]) <= 0.126f);
+                CVR_CHECK(std::fabs(safe_out[i * 2 + 1]) <= 0.126f);
+                frames_out[i] = StereoFrame{safe_out[i * 2], safe_out[i * 2 + 1]};
+            }
+            CVR_CHECK(verifier_limiter.estimateSplDba(frames_out) <= AcousticSafetyLimiter::kMaxSplDba + 0.05);
+        }
+    }
 
     // 7. NaN/Inf PCM samples and non-finite head quaternion must NEVER poison persistent DSP state
     //    or bypass the mandatory 82 dBA brickwall ceiling.
