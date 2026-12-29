@@ -64,8 +64,10 @@ class DadCopilotSecurityTest {
         )
         tm.checkClientTrusted(arrayOf(curCert), "ECDHE_ECDSA")
         tm.checkClientTrusted(arrayOf(nxtCert), "ECDHE_ECDSA")
+        tm.checkServerTrusted(arrayOf(curCert), "ECDHE_ECDSA")
         assertEquals(0, tm.acceptedIssuers.size)
 
+        assertThrowsCert { tm.checkClientTrusted(null, "ECDHE_ECDSA") }
         assertThrowsCert { tm.checkClientTrusted(arrayOf(evilCert), "ECDHE_ECDSA") }
         assertThrowsCert { tm.checkClientTrusted(arrayOf(caCert), "ECDHE_ECDSA") }
         assertThrowsCert { tm.checkClientTrusted(arrayOf(curCert, nxtCert), "ECDHE_ECDSA") }
@@ -93,11 +95,19 @@ class DadCopilotSecurityTest {
     @Test
     fun rejectsOutOfRangeAllowlistCommands() {
         assertTrue(DadCopilotCommandRouter.dispatch("comfort.set_ipd", "54.0") is CommandReceipt.Accepted)
+        assertTrue(DadCopilotCommandRouter.dispatch("comfort.set_ipd", "bad") is CommandReceipt.Rejected)
         assertTrue(DadCopilotCommandRouter.dispatch("comfort.set_ipd", "75") is CommandReceipt.Rejected)
         assertTrue(DadCopilotCommandRouter.dispatch("comfort.set_parallax", "1.0") is CommandReceipt.Accepted)
+        assertTrue(DadCopilotCommandRouter.dispatch("comfort.set_parallax", "bad") is CommandReceipt.Rejected)
         assertTrue(DadCopilotCommandRouter.dispatch("comfort.set_parallax", "2.5") is CommandReceipt.Rejected)
         assertTrue(DadCopilotCommandRouter.dispatch("audio.set_volume_cap", "80") is CommandReceipt.Accepted)
+        assertTrue(DadCopilotCommandRouter.dispatch("audio.set_volume_cap", "bad") is CommandReceipt.Rejected)
         assertTrue(DadCopilotCommandRouter.dispatch("audio.set_volume_cap", "95") is CommandReceipt.Rejected)
+        assertTrue(DadCopilotCommandRouter.dispatch("media.transport", "play") is CommandReceipt.Accepted)
+        assertTrue(DadCopilotCommandRouter.dispatch("media.transport", "rewind-fast") is CommandReceipt.Rejected)
+        assertTrue(DadCopilotCommandRouter.dispatch("world.switch", "voxel-bastion") is CommandReceipt.Accepted)
+        assertTrue(DadCopilotCommandRouter.dispatch("world.switch", "unknown") is CommandReceipt.Rejected)
+        assertTrue(DadCopilotCommandRouter.dispatch("telemetry.get_status") is CommandReceipt.Accepted)
         assertTrue(DadCopilotCommandRouter.dispatch("shell.exec", "id") is CommandReceipt.Rejected)
     }
 

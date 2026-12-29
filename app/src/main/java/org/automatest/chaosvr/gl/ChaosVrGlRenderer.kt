@@ -60,7 +60,7 @@ class ChaosVrGlRenderer(
     var onSpriteDissolved: ((totalDissolved: Int) -> Unit)? = null
     var onCinemaSurfaceReady: ((Surface) -> Unit)? = null
     var onGazeRecenterTriggered: (() -> Unit)? = null
-    var onDeckTileActivated: ((tileId: Int) -> Unit)? = null
+    var onDeckTileActivated: ((tileId: Int, expectedTargetKey: String?) -> Unit)? = null
     var onDeckOpenedByNadir: (() -> Unit)? = null
     var onDeckDismissedByHeadShake: (() -> Unit)? = null
 
@@ -1271,7 +1271,9 @@ class ChaosVrGlRenderer(
                 outUv = deckHitUv,
             )
             val hitTile = if (hit) CardooInputRouter.hitTestDeckState(deckHitUv[0], deckHitUv[1], state) else -1
-            val dwellSnap = deckDwellTracker.update(true, hitTile, nowMs)
+            val dwellKey = CardooInputRouter.dwellTargetKey(hitTile, state)
+            val activeHitTile = if (dwellKey != null) hitTile else -1
+            val dwellSnap = deckDwellTracker.update(true, activeHitTile, nowMs, dwellKey)
             gazedDeckTile = dwellSnap.tileId
             deckDwellProgress = dwellSnap.progress
             if (state != lastUploadedDeckState || gazedDeckTile != lastUploadedGazedTile) {
@@ -1293,7 +1295,7 @@ class ChaosVrGlRenderer(
                 }
             }
             if (dwellSnap.firedTileId >= 0) {
-                onDeckTileActivated?.invoke(dwellSnap.firedTileId)
+                onDeckTileActivated?.invoke(dwellSnap.firedTileId, dwellKey)
             }
         } else {
             wasDeckOpen = false

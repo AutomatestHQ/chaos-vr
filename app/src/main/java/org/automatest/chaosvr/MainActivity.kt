@@ -314,9 +314,13 @@ class MainActivity : Activity() {
                     }
                 }
             }
-            onDeckTileActivated = { tileId ->
+            onDeckTileActivated = { tileId, expectedTargetKey ->
                 runOnUiThread {
                     if (!isFinishing && !isDestroyed && session.diegeticMenuOpen) {
+                        if (expectedTargetKey != null) {
+                            val currentKey = CardooInputRouter.dwellTargetKey(tileId, session.snapshotDeckRenderState())
+                            if (currentKey != expectedTargetKey) return@runOnUiThread
+                        }
                         activateDeckTile(tileId, viaDwell = true)
                     }
                 }

@@ -13,13 +13,31 @@ class KidSafetySuiteTest {
         val shield = VisorTouchShield()
         shield.onPointerDown(0.01f, 0.5f, 1, 0L)
         assertEquals(ShieldState.SHIELDED, shield.state)
+        assertEquals(0f, shield.holdProgress(0L), 1e-4f)
+        assertEquals(5, shield.remainingHoldSeconds(0L))
 
         shield.onPointerDown(0.5f, 0.5f, 1, 100L)
+        assertEquals(0.5f, shield.holdProgress(2_600L), 1e-3f)
+        assertEquals(3, shield.remainingHoldSeconds(2_600L))
+        assertTrue(!shield.onHoldTick(4_900L))
         shield.onPointerUp(4_900L)
+        assertEquals(ShieldState.ABORT_FLASH, shield.state)
+        // Releasing outside HOLDING is a no-op.
+        shield.onPointerUp(5_000L)
         assertEquals(ShieldState.ABORT_FLASH, shield.state)
 
         shield.onPointerDown(0.5f, 0.5f, 1, 5_000L)
-        shield.onPointerUp(10_000L)
+        assertTrue(shield.onHoldTick(10_000L))
+        assertEquals(ShieldState.UNLOCKED, shield.state)
+        assertEquals(1f, shield.holdProgress(10_000L), 1e-4f)
+        assertEquals(0, shield.remainingHoldSeconds(10_000L))
+
+        shield.lock()
+        assertEquals(ShieldState.SHIELDED, shield.state)
+        shield.onPointerDown(0.5f, 0.5f, 3, 10_500L)
+        assertEquals(ShieldState.UNLOCKED, shield.state)
+        shield.lock()
+        shield.remoteUnlock()
         assertEquals(ShieldState.UNLOCKED, shield.state)
     }
 
@@ -32,12 +50,25 @@ class KidSafetySuiteTest {
 
         timer.tickActive(1_200L)
         assertEquals(RestMode.REST_BREAK_20S, timer.mode)
+        assertEquals(20L, timer.remainingRestSeconds())
         timer.tickRest(19L)
         assertEquals(RestMode.REST_BREAK_20S, timer.mode)
+        assertEquals(1L, timer.remainingRestSeconds())
         timer.tickRest(1L)
         assertEquals(RestMode.ACTIVE, timer.mode)
 
+        timer.parentTriggerRest()
+        assertEquals(RestMode.REST_BREAK_20S, timer.mode)
+        timer.tickRest(20L)
+        assertEquals(RestMode.ACTIVE, timer.mode)
+        timer.setSessionCapMinutes(20)
+        assertEquals(20, timer.sessionCapMinutes)
+        timer.parentEndSession()
+        assertEquals(RestMode.SESSION_CAP_REACHED, timer.mode)
+
         val bus = AcousticSafetyBus()
+        assertEquals(0, bus.submitStereoPcm(FloatArray(0), 48_000).size)
+        assertEquals(0.0, bus.estimateSplDba(FloatArray(0)), 1e-9)
         val fullScale = FloatArray(4800) { i -> sin(2.0 * PI * 1000.0 * (i / 2) / 48000.0).toFloat() }
         val limited = bus.submitStereoPcm(fullScale, 48_000)
         assertTrue(bus.estimateSplDba(limited) <= 82.001)
