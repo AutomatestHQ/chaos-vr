@@ -150,7 +150,7 @@ class RestTimerPolicy(
 }
 
 class AcousticSafetyBus(
-    private val sensitivityDbPerMw: Double = DEFAULT_SENSITIVITY_DB_PER_MW,
+    sensitivityDbPerMw: Double = DEFAULT_SENSITIVITY_DB_PER_MW,
     maxSplDba: Double = MAX_SPL_DBA,
 ) : MandatoryAcousticSink {
     companion object {
@@ -158,20 +158,32 @@ class AcousticSafetyBus(
         const val DEFAULT_SENSITIVITY_DB_PER_MW = 100.0
     }
 
-    private val clampedCap = maxSplDba.coerceIn(50.0, MAX_SPL_DBA)
+    private val safeSensitivity = if (sensitivityDbPerMw.isFinite()) {
+        sensitivityDbPerMw.coerceIn(70.0, 125.0)
+    } else {
+        DEFAULT_SENSITIVITY_DB_PER_MW
+    }
+    private val clampedCap = if (maxSplDba.isFinite()) {
+        maxSplDba.coerceIn(50.0, MAX_SPL_DBA)
+    } else {
+        MAX_SPL_DBA
+    }
 
     override fun submitStereoPcm(interleavedStereo: FloatArray, sampleRateHz: Int): FloatArray {
         if (interleavedStereo.isEmpty()) return interleavedStereo
-        val attenuationDb = (sensitivityDbPerMw - clampedCap).coerceAtLeast(0.0)
+        val attenuationDb = (safeSensitivity - clampedCap).coerceAtLeast(0.0)
         val maxAllowed = 10.0.pow(-attenuationDb / 20.0)
         var sumSq = 0.0
         for (s in interleavedStereo) {
-            sumSq += s.toDouble() * s.toDouble()
+            val finite = if (s.isFinite()) s.toDouble() else 0.0
+            sumSq += finite * finite
         }
-        val rms = sqrt(sumSq / interleavedStereo.size)
+        val rms = if (sumSq.isFinite()) sqrt(sumSq / interleavedStereo.size) else 1.0
         val gain = if (rms > maxAllowed && rms > 1e-9) maxAllowed / rms else 1.0
         return FloatArray(interleavedStereo.size) { i ->
-            (interleavedStereo[i] * gain).coerceIn(-maxAllowed, maxAllowed).toFloat()
+            val raw = interleavedStereo[i]
+            val scaled = if (raw.isFinite()) raw.toDouble() * gain else 0.0
+            if (scaled.isFinite()) scaled.coerceIn(-maxAllowed, maxAllowed).toFloat() else 0f
         }
     }
 
@@ -179,9 +191,10 @@ class AcousticSafetyBus(
         if (interleavedStereo.isEmpty()) return 0.0
         var sumSq = 0.0
         for (s in interleavedStereo) {
-            sumSq += s.toDouble() * s.toDouble()
+            val finite = if (s.isFinite()) s.toDouble() else 0.0
+            sumSq += finite * finite
         }
-        val rms = sqrt(sumSq / interleavedStereo.size)
-        return if (rms <= 1e-9) 0.0 else (sensitivityDbPerMw + 20.0 * log10(rms)).coerceAtLeast(0.0)
+        val rms = if (sumSq.isFinite()) sqrt(sumSq / interleavedStereo.size) else 0.0
+        return if (rms <= 1e-9) 0.0 else (safeSensitivity + 20.0 * log10(rms)).coerceAtLeast(0.0)
     }
 }

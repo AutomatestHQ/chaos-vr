@@ -103,6 +103,10 @@ class SurroundAudioDecoder(
             }
             val sampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
             val channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+            if (channels !in HrtfAcousticAudioProcessor.SUPPORTED_CHANNEL_COUNTS) {
+                extractor.release()
+                return false
+            }
             activeChannelCount = channels
             extractor.selectTrack(audioTrackIndex)
             if (initialSeekMs > 0L) {

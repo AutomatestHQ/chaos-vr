@@ -3,26 +3,35 @@ package org.automatest.chaosvr.media
 
 import androidx.annotation.OptIn
 import androidx.media3.common.C
+import androidx.media3.common.Format
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.audio.BaseAudioProcessor
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.audio.AudioOffloadSupport
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.audio.ForwardingAudioSink
 import org.automatest.chaosvr.NativeBridge
 import org.automatest.chaosvr.gl.ImuSensorDriver
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 /**
- * Media3 AudioProcessor routing decoded PCM (16/24/32-bit int & float, 1..8 channels) through
+ * Media3 AudioProcessor routing decoded PCM (16/24/32-bit int & float, 1/2/6/8 channels) through
  * NativeBridge.mixHrtfSurround() with live IMU head pose and mandatory <= 82.0 dBA cap
  * directly on ExoPlayer's unified media clock (eliminates VFR/MKV A/V drift).
  *
- * Fails closed (throws UnhandledAudioFormatException) on unsupported/passthrough encodings so
- * audio can never bypass the acoustic limiter, and preserves sub-frame carry bytes across buffers.
+ * Fails closed (throws UnhandledAudioFormatException) on unsupported/passthrough encodings,
+ * unsupported channel counts, or invalid sample rates so audio can never bypass the acoustic
+ * limiter, and preserves sub-frame carry bytes across buffers.
  */
 @OptIn(UnstableApi::class)
 class HrtfAcousticAudioProcessor(
-    private val imuDriver: ImuSensorDriver,
+    private val headQuaternionProvider: (FloatArray) -> Unit,
 ) : BaseAudioProcessor() {
+    constructor(imuDriver: ImuSensorDriver) : this(imuDriver::getHeadQuaternion)
+
     @Volatile var roomPresetIndex: Int = 1
     @Volatile var activeInputChannels: Int = 0
         private set
@@ -44,14 +53,17 @@ class HrtfAcousticAudioProcessor(
             C.ENCODING_PCM_32BIT, C.ENCODING_PCM_FLOAT -> 4
             else -> throw AudioProcessor.UnhandledAudioFormatException(inputAudioFormat)
         }
-        if (inputAudioFormat.channelCount !in setOf(1, 2, 6, 8)) {
+        if (inputAudioFormat.channelCount !in SUPPORTED_CHANNEL_COUNTS) {
+            throw AudioProcessor.UnhandledAudioFormatException(inputAudioFormat)
+        }
+        if (inputAudioFormat.sampleRate !in MIN_SAMPLE_RATE_HZ..MAX_SAMPLE_RATE_HZ) {
             throw AudioProcessor.UnhandledAudioFormatException(inputAudioFormat)
         }
         inputChannels = inputAudioFormat.channelCount
         inputEncoding = enc
         bytesPerSample = bps
         activeInputChannels = inputChannels
-        sampleRateHz = inputAudioFormat.sampleRate.coerceAtLeast(8_000)
+        sampleRateHz = inputAudioFormat.sampleRate
         val frameBytes = inputChannels * bytesPerSample
         if (carryBytes.size < frameBytes) {
             carryBytes = ByteArray(frameBytes)
@@ -97,7 +109,7 @@ class HrtfAcousticAudioProcessor(
         val floats = if (floatScratch.size == floatCount) floatScratch else FloatArray(floatCount)
         decodeToNormalizedFloats(raw, floatCount, inputEncoding, floats)
 
-        imuDriver.getHeadQuaternion(headQuat)
+        headQuaternionProvider(headQuat)
         val safeStereo = NativeBridge.mixHrtfSurround(
             channelCount = ch,
             interleavedPcm = floats,
@@ -108,10 +120,16 @@ class HrtfAcousticAudioProcessor(
             qw = headQuat[3],
             roomPreset = roomPresetIndex,
         )
+        if (safeStereo.isEmpty()) return
 
         val out = replaceOutputBuffer(safeStereo.size * 2).order(ByteOrder.LITTLE_ENDIAN)
         for (sample in safeStereo) {
-            out.putShort((sample.coerceIn(-1f, 1f) * 32767f).toInt().toShort())
+            val clamped = if (sample.isFinite()) {
+                sample.coerceIn(-MAX_SAFE_PEAK_82DBA, MAX_SAFE_PEAK_82DBA)
+            } else {
+                0f
+            }
+            out.putShort((clamped * 32767f).toInt().toShort())
         }
         out.flip()
     }
@@ -175,6 +193,74 @@ class HrtfAcousticAudioProcessor(
         carryLen = 0
         if (hadActive) {
             NativeBridge.resetHrtfSession()
+        }
+    }
+
+    companion object {
+        val SUPPORTED_CHANNEL_COUNTS: Set<Int> = NativeBridge.SUPPORTED_HRTF_CHANNELS
+        val SUPPORTED_PCM_ENCODINGS: Set<Int> = setOf(
+            C.ENCODING_PCM_16BIT,
+            C.ENCODING_PCM_24BIT,
+            C.ENCODING_PCM_32BIT,
+            C.ENCODING_PCM_FLOAT,
+        )
+        const val MIN_SAMPLE_RATE_HZ: Int = 8_000
+        const val MAX_SAMPLE_RATE_HZ: Int = 192_000
+        const val MAX_SAFE_PEAK_82DBA: Float = 0.12589254f
+    }
+}
+
+/**
+ * Non-bypassable AudioSink guard wrapping ExoPlayer's DefaultAudioSink:
+ *  - Rejects ALL compressed/passthrough formats with SINK_FORMAT_UNSUPPORTED
+ *  - Rejects unsupported PCM encodings, channel counts, or invalid sample rates
+ *  - Forces AudioOffloadSupport.DEFAULT_UNSUPPORTED and OFFLOAD_MODE_DISABLED
+ * so every audio sample is guaranteed to decode to PCM and traverse HrtfAcousticAudioProcessor (<= 82.0 dBA).
+ */
+@OptIn(UnstableApi::class)
+class AcousticSafetyAudioSink(
+    delegate: AudioSink,
+) : ForwardingAudioSink(delegate) {
+    override fun supportsFormat(format: Format): Boolean =
+        isSafePcmFormat(format, requireExplicitSampleRate = false) && super.supportsFormat(format)
+
+    override fun getFormatSupport(format: Format): Int =
+        if (isSafePcmFormat(format, requireExplicitSampleRate = false)) {
+            super.getFormatSupport(format)
+        } else {
+            AudioSink.SINK_FORMAT_UNSUPPORTED
+        }
+
+    override fun getFormatOffloadSupport(format: Format): AudioOffloadSupport =
+        AudioOffloadSupport.DEFAULT_UNSUPPORTED
+
+    override fun setOffloadMode(offloadMode: Int) {
+        super.setOffloadMode(DefaultAudioSink.OFFLOAD_MODE_DISABLED)
+    }
+
+    @Throws(AudioSink.ConfigurationException::class)
+    override fun configure(inputFormat: Format, specifiedBufferSize: Int, outputChannels: IntArray?) {
+        if (!isSafePcmFormat(inputFormat, requireExplicitSampleRate = true)) {
+            throw AudioSink.ConfigurationException(
+                "FAIL-CLOSED: acoustic safety sink rejected unsupported or compressed audio format",
+                inputFormat,
+            )
+        }
+        super.configure(inputFormat, specifiedBufferSize, outputChannels)
+    }
+
+    companion object {
+        fun isSafePcmFormat(format: Format, requireExplicitSampleRate: Boolean = true): Boolean {
+            if (format.sampleMimeType != MimeTypes.AUDIO_RAW) return false
+            if (format.pcmEncoding !in HrtfAcousticAudioProcessor.SUPPORTED_PCM_ENCODINGS) return false
+            if (format.channelCount !in HrtfAcousticAudioProcessor.SUPPORTED_CHANNEL_COUNTS) return false
+            val rate = format.sampleRate
+            return if (requireExplicitSampleRate) {
+                rate in HrtfAcousticAudioProcessor.MIN_SAMPLE_RATE_HZ..HrtfAcousticAudioProcessor.MAX_SAMPLE_RATE_HZ
+            } else {
+                rate == Format.NO_VALUE ||
+                    rate in HrtfAcousticAudioProcessor.MIN_SAMPLE_RATE_HZ..HrtfAcousticAudioProcessor.MAX_SAMPLE_RATE_HZ
+            }
         }
     }
 }

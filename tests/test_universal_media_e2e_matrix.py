@@ -1,0 +1,417 @@
+# SPDX-License-Identifier: MIT
+"""Live end-to-end media matrix, subtitle timeout/symlink hardening & tunnel-rotation failover tests (#97)."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import secrets
+import shutil
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest import mock
+
+BAKER_ROOT = Path(__file__).resolve().parents[1] / "tools" / "rog-baker"
+if str(BAKER_ROOT) not in sys.path:
+    sys.path.insert(0, str(BAKER_ROOT))
+
+from chaos_vr_baker import companion_server, media_transcoder, rendezvous_beacon
+
+
+def _generate_synthetic_video(
+    out_path: Path,
+    *,
+    width: int,
+    height: int,
+    video_codec: str = "libvpx-vp9",
+    rotate_deg: int = 0,
+    subtitle_srt: Path | None = None,
+) -> None:
+    cmd = [
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "lavfi", "-i", f"testsrc2=size={width}x{height}:rate=10:duration=0.4",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.4",
+    ]
+    if subtitle_srt is not None:
+        cmd += ["-i", str(subtitle_srt)]
+    cmd += ["-map", "0:v:0", "-map", "1:a:0"]
+    if subtitle_srt is not None:
+        cmd += ["-map", "2:s:0", "-c:s", "srt"]
+    if video_codec == "libvpx-vp9":
+        cmd += ["-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8", "-b:v", "200k"]
+    else:
+        cmd += ["-c:v", video_codec, "-b:v", "200k"]
+    cmd += ["-c:a", "aac", "-ac", "2", "-b:a", "96k"]
+    target_out = out_path.with_suffix(".unrot" + out_path.suffix) if rotate_deg in (90, 180, 270) else out_path
+    cmd += [str(target_out)]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"ffmpeg fixture generation failed for {out_path.name}: {proc.stderr}")
+    if rotate_deg in (90, 180, 270):
+        rot_proc = subprocess.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-display_rotation", str(rotate_deg),
+                "-i", str(target_out),
+                "-c", "copy",
+                str(out_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        target_out.unlink(missing_ok=True)
+        if rot_proc.returncode != 0:
+            raise RuntimeError(f"ffmpeg rotation tag failed for {out_path.name}: {rot_proc.stderr}")
+
+
+class _LocalHttpsRelayServer:
+    """In-process TLSv1.3 mock ntfy relay for live CVRB1 beacon publish & poll failover tests."""
+
+    def __init__(self, cert_path: Path, key_path: Path) -> None:
+        self.messages: dict[str, list[str]] = {}
+        self._lock = threading.Lock()
+        outer = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_POST(self) -> None:
+                topic = self.path.strip("/").split("/", 1)[0]
+                length = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(length).decode("utf-8").strip()
+                with outer._lock:
+                    outer.messages.setdefault(topic, []).append(body)
+                resp = json.dumps({"event": "message", "topic": topic, "message": body}).encode("utf-8")
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+
+            def do_GET(self) -> None:
+                topic = self.path.strip("/").split("/", 1)[0]
+                with outer._lock:
+                    lines = [
+                        json.dumps({"event": "message", "topic": topic, "message": msg})
+                        for msg in outer.messages.get(topic, [])
+                    ]
+                raw = ("\n".join(lines) + ("\n" if lines else "")).encode("utf-8")
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "application/x-ndjson")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+        ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
+        self.httpd.socket = ctx.wrap_socket(self.httpd.socket, server_side=True)
+        self.port = int(self.httpd.server_address[1])
+        self._thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self._thread.start()
+
+    @property
+    def base_url(self) -> str:
+        return f"https://127.0.0.1:{self.port}"
+
+    def shutdown(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+class UniversalMediaE2EMatrixTest(unittest.TestCase):
+    def test_live_companion_media_matrix_mkv_sbs_ou_rotated_subtitles_and_504(self) -> None:
+        has_ffmpeg = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cert_dir = root / "tls"
+            movies_dir = root / "movies"
+            exp_dir = root / "experiences"
+            thumbs_dir = root / "thumbs"
+            movies_dir.mkdir()
+            exp_dir.mkdir()
+
+            src_srt = root / "embedded.srt"
+            src_srt.write_text(
+                "1\n00:00:00,050 --> 00:00:00,350\nHello VR Cinema\n",
+                encoding="utf-8",
+            )
+
+            matrix_specs = [
+                ("01_alpha.hsbs.mkv", "HALF_SBS", 320, 180, 0, True),
+                ("02_beta.sbs.mkv", "FULL_SBS", 640, 180, 0, False),
+                ("03_gamma.hou.mp4", "HALF_OU", 320, 180, 0, False),
+                ("04_delta.over-under.mkv", "FULL_OU", 320, 360, 0, False),
+                ("05_portrait_rot90.mp4", "REALTIME_2D_TO_3D", 320, 180, 90, False),
+            ]
+            for name, _mode, w, h, rot, embed_sub in matrix_specs:
+                target = movies_dir / name
+                if has_ffmpeg:
+                    _generate_synthetic_video(
+                        target,
+                        width=w,
+                        height=h,
+                        video_codec="libvpx-vp9" if name.endswith(".mkv") else "mpeg4",
+                        rotate_deg=rot,
+                        subtitle_srt=src_srt if embed_sub else None,
+                    )
+                else:
+                    target.write_bytes(b"SYNTHETIC-MEDIA-PAYLOAD-" + name.encode("utf-8") * 16)
+
+            # Sidecar subtitles (RTL Arabic SRT + symlink trap for O_NOFOLLOW verification).
+            ar_srt = movies_dir / "01_alpha.hsbs.ar.srt"
+            ar_srt.write_text(
+                "1\n00:00:00,100 --> 00:00:00,350\nمرحبا بكم في السينما\n",
+                encoding="utf-8",
+            )
+            trap_link = movies_dir / "01_alpha.hsbs.en.srt"
+            trap_link.symlink_to(ar_srt)
+
+            media_transcoder.clear_probe_cache()
+            cert_path, _, spki_pin = companion_server.ensure_pinned_tls_cert(cert_dir, san_ips=["127.0.0.1"])
+            srv = companion_server.CompanionServer(
+                movies_dir, exp_dir, host="127.0.0.1", port=0, cert_dir=cert_dir, thumbs_dir=thumbs_dir,
+            )
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                ctx = ssl.create_default_context(cafile=str(cert_path))
+                ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+                base = f"https://127.0.0.1:{srv.port}"
+
+                def _signed_headers(path_only: str) -> tuple[dict[str, str], str]:
+                    nonce = secrets.token_hex(16)
+                    return {
+                        "X-ChaosVR-Token": srv.token,
+                        "X-ChaosVR-Nonce": nonce,
+                    }, nonce
+
+                # 1. Fetch catalog & verify server HMAC proof + every matrix format entry.
+                hdrs, nonce = _signed_headers("/api/v1/catalog")
+                with urllib.request.urlopen(
+                    urllib.request.Request(f"{base}/api/v1/catalog", headers=hdrs),
+                    context=ctx, timeout=10,
+                ) as resp:
+                    self.assertEqual(resp.status, 200)
+                    expected_proof = companion_server.compute_server_proof(srv.token, spki_pin, nonce, "/api/v1/catalog")
+                    self.assertEqual(resp.headers.get("X-ChaosVR-Server-Proof"), expected_proof)
+                    self.assertEqual(resp.headers.get("X-ChaosVR-SPKI"), spki_pin)
+                    catalog = json.loads(resp.read().decode("utf-8"))
+
+                by_name = {item["filename"]: item for item in catalog["movies"]}
+                self.assertEqual(set(by_name.keys()), {spec[0] for spec in matrix_specs})
+                for name, expected_mode, _w, _h, rot, _embed in matrix_specs:
+                    self.assertEqual(by_name[name]["stereo_mode"], expected_mode)
+                    if has_ffmpeg and rot:
+                        self.assertEqual(by_name[name]["rotation_deg"], rot)
+
+                # Symlink sidecar must be excluded from catalog listing and rejected via O_NONBLOCK|O_NOFOLLOW.
+                alpha_subs = by_name["01_alpha.hsbs.mkv"]["subtitle_tracks"]
+                self.assertFalse(any(t.get("filename") == "01_alpha.hsbs.en.srt" for t in alpha_subs))
+                with self.assertRaises(FileNotFoundError):
+                    media_transcoder.extract_subtitle_webvtt(movies_dir / "01_alpha.hsbs.mkv", sidecar_path=trap_link)
+
+                if hasattr(os, "O_NONBLOCK") and hasattr(os, "O_NOFOLLOW"):
+                    seen_flags: list[int] = []
+                    real_open = os.open
+
+                    def _spy_open(p: str, flags: int, *args: object, **kwargs: object) -> int:
+                        seen_flags.append(flags)
+                        return real_open(p, flags, *args, **kwargs)  # type: ignore[arg-type]
+
+                    with mock.patch("chaos_vr_baker.media_transcoder.os.open", side_effect=_spy_open):
+                        sidecar_vtt = media_transcoder.extract_subtitle_webvtt(
+                            movies_dir / "01_alpha.hsbs.mkv", sidecar_path=ar_srt,
+                        )
+                    self.assertIn("WEBVTT", sidecar_vtt)
+                    self.assertIn("مرحبا بكم في السينما", sidecar_vtt)
+                    self.assertTrue(
+                        any((f & os.O_NONBLOCK) and (f & os.O_NOFOLLOW) for f in seen_flags),
+                        "Sidecar open must set both O_NONBLOCK and O_NOFOLLOW",
+                    )
+
+                # 2. Byte-range 206 direct stream + SHA-256 offline download match.
+                mkv_path = by_name["01_alpha.hsbs.mkv"]["stream_path"]
+                hdrs, _ = _signed_headers(mkv_path)
+                with urllib.request.urlopen(
+                    urllib.request.Request(f"{base}{mkv_path}", headers={**hdrs, "Range": "bytes=0-31"}),
+                    context=ctx, timeout=10,
+                ) as resp:
+                    self.assertEqual(resp.status, 206)
+                    self.assertEqual(len(resp.read()), 32)
+
+                with urllib.request.urlopen(
+                    urllib.request.Request(f"{base}{mkv_path}", headers=hdrs),
+                    context=ctx, timeout=10,
+                ) as resp:
+                    full_bytes = resp.read()
+                self.assertEqual(hashlib.sha256(full_bytes).hexdigest(), by_name["01_alpha.hsbs.mkv"]["sha256"])
+
+                # 3. Live FFmpeg remux fragmented-MP4 & embedded/sidecar WebVTT extraction + thumbnail crop.
+                if has_ffmpeg:
+                    remux_path = by_name["01_alpha.hsbs.mkv"]["stream_remux_path"]
+                    hdrs, _ = _signed_headers(remux_path.split("?", 1)[0])
+                    with urllib.request.urlopen(
+                        urllib.request.Request(f"{base}{remux_path}", headers=hdrs),
+                        context=ctx, timeout=20,
+                    ) as resp:
+                        self.assertEqual(resp.status, 200)
+                        self.assertEqual(resp.headers.get("Content-Type"), "video/mp4")
+                        mp4_bytes = resp.read()
+                    self.assertIn(b"ftyp", mp4_bytes[:64])
+                    self.assertIn(b"moof", mp4_bytes)
+
+                    # Embedded subtitle extraction from live MKV over TLSv1.3.
+                    emb_sub = next(t for t in alpha_subs if t.get("source") == "embedded")
+                    hdrs, _ = _signed_headers(emb_sub["fetch_path"])
+                    with urllib.request.urlopen(
+                        urllib.request.Request(f"{base}{emb_sub['fetch_path']}", headers=hdrs),
+                        context=ctx, timeout=15,
+                    ) as resp:
+                        self.assertEqual(resp.status, 200)
+                        vtt_body = resp.read().decode("utf-8")
+                    self.assertIn("WEBVTT", vtt_body)
+                    self.assertIn("Hello VR Cinema", vtt_body)
+
+                    # Sidecar Arabic WebVTT over TLSv1.3.
+                    sc_sub = next(t for t in alpha_subs if t.get("source") == "sidecar")
+                    hdrs, _ = _signed_headers(sc_sub["fetch_path"])
+                    with urllib.request.urlopen(
+                        urllib.request.Request(f"{base}{sc_sub['fetch_path']}", headers=hdrs),
+                        context=ctx, timeout=15,
+                    ) as resp:
+                        self.assertEqual(resp.status, 200)
+                        self.assertIn("مرحبا بكم في السينما", resp.read().decode("utf-8"))
+
+                    # Rotated 90 deg single-eye JPEG thumbnail succeeds cleanly.
+                    thumb_path = by_name["05_portrait_rot90.mp4"]["thumb_path"]
+                    hdrs, _ = _signed_headers(thumb_path)
+                    with urllib.request.urlopen(
+                        urllib.request.Request(f"{base}{thumb_path}", headers=hdrs),
+                        context=ctx, timeout=20,
+                    ) as resp:
+                        self.assertEqual(resp.status, 200)
+                        jpg = resp.read()
+                    self.assertTrue(jpg.startswith(b"\xff\xd8"))
+
+                # 4. Real hanging subprocess subtitle extraction hits timeout -> HTTP 504 + reaped child.
+                if sys.platform != "win32":
+                    real_popen = subprocess.Popen
+                    spawned: list[subprocess.Popen[bytes]] = []
+
+                    def _hanging_popen(*_args: object, **_kwargs: object) -> subprocess.Popen[bytes]:
+                        p = real_popen(
+                            [sys.executable, "-c", "import signal; signal.pause()"],
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL,
+                        )
+                        spawned.append(p)
+                        return p
+
+                    hdrs, _ = _signed_headers("/api/v1/subtitle/movies/01_alpha.hsbs.mkv/0")
+                    with mock.patch.object(media_transcoder, "_SUBTITLE_TIMEOUT_S", 0.2), \
+                         mock.patch("chaos_vr_baker.media_transcoder.shutil.which", return_value="/usr/bin/ffmpeg"), \
+                         mock.patch("chaos_vr_baker.media_transcoder.subprocess.Popen", side_effect=_hanging_popen):
+                        with self.assertRaises(urllib.error.HTTPError) as err_504:
+                            urllib.request.urlopen(
+                                urllib.request.Request(f"{base}/api/v1/subtitle/movies/01_alpha.hsbs.mkv/0", headers=hdrs),
+                                context=ctx, timeout=10,
+                            )
+                    self.assertEqual(err_504.exception.code, 504)
+                    self.assertEqual(len(spawned), 1)
+                    self.assertIsNotNone(spawned[0].poll())
+            finally:
+                srv.shutdown()
+
+    def test_live_tunnel_rotation_cvrb1_beacon_failover_end_to_end(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cert_dir = root / "tls"
+            movies_dir = root / "movies"
+            exp_dir = root / "experiences"
+            movies_dir.mkdir()
+            exp_dir.mkdir()
+            (movies_dir / "rotated_demo.hsbs.mkv").write_bytes(b"MKV-FAILOVER-DEMO" * 32)
+
+            cert_path, key_path, spki_pin = companion_server.ensure_pinned_tls_cert(cert_dir, san_ips=["127.0.0.1"])
+            relay = _LocalHttpsRelayServer(cert_path, key_path)
+            srv = companion_server.CompanionServer(movies_dir, exp_dir, host="127.0.0.1", port=0, cert_dir=cert_dir)
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                ctx = ssl.create_default_context(cafile=str(cert_path))
+                ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+                opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx))
+
+                # 1. Publish initial (soon-to-be-stale) tunnel URL, then rotate to live local server URL.
+                stale_url = "https://localhost:18443"
+                rotated_url = f"https://127.0.0.1:{srv.port}"
+                now_ms = int(time.time() * 1000)
+
+                ok1, _ = rendezvous_beacon.publish_beacon(
+                    srv.token, spki_pin, stale_url,
+                    host="127.0.0.1", port=srv.port,
+                    relay_url=relay.base_url, opener=opener, ts_ms=now_ms - 5_000,
+                )
+                self.assertTrue(ok1)
+
+                ok2, _ = rendezvous_beacon.publish_beacon(
+                    srv.token, spki_pin, rotated_url,
+                    host="127.0.0.1", port=srv.port,
+                    relay_url=relay.base_url, opener=opener, ts_ms=now_ms,
+                )
+                self.assertTrue(ok2)
+
+                # 2. Client polls relay NDJSON, decrypts CVRB1 beacons, selects newest alternate URL.
+                topic = rendezvous_beacon.derive_beacon_topic(srv.token, spki_pin)
+                with opener.open(f"{relay.base_url}/{topic}/json?poll=1&since=72h", timeout=5) as resp:
+                    ndjson = resp.read().decode("utf-8")
+
+                decrypted: list[dict[str, object]] = []
+                for line in ndjson.splitlines():
+                    obj = json.loads(line)
+                    payload = rendezvous_beacon.decrypt_beacon(obj["message"], srv.token, spki_pin, now_ms=now_ms + 1000)
+                    if payload is not None:
+                        decrypted.append(payload)
+
+                alternates = [p for p in decrypted if p["url"] != stale_url]
+                self.assertEqual(len(alternates), 1)
+                recovered_url = str(alternates[0]["url"])
+                self.assertEqual(recovered_url, rotated_url)
+
+                # 3. Client fetches catalog immediately from recovered URL with verified HMAC proof.
+                nonce = secrets.token_hex(16)
+                req = urllib.request.Request(
+                    f"{recovered_url}/api/v1/catalog",
+                    headers={"X-ChaosVR-Token": srv.token, "X-ChaosVR-Nonce": nonce},
+                )
+                with urllib.request.urlopen(req, context=ctx, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    proof = companion_server.compute_server_proof(srv.token, spki_pin, nonce, "/api/v1/catalog")
+                    self.assertEqual(resp.headers.get("X-ChaosVR-Server-Proof"), proof)
+                    cat = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(len(cat["movies"]), 1)
+                self.assertEqual(cat["movies"][0]["filename"], "rotated_demo.hsbs.mkv")
+            finally:
+                srv.shutdown()
+                relay.shutdown()
+
+
+if __name__ == "__main__":
+    unittest.main()

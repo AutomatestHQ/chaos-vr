@@ -11,9 +11,7 @@ import android.view.Surface
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
-import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
-import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
@@ -26,7 +24,6 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.audio.AudioOffloadSupport
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
-import androidx.media3.exoplayer.audio.ForwardingAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import org.automatest.chaosvr.gl.ImuSensorDriver
 import java.io.File
@@ -540,20 +537,7 @@ class CinemaMoviePlayer(
                     .setAudioOffloadSupportProvider { _, _ -> AudioOffloadSupport.DEFAULT_UNSUPPORTED }
                     .build()
                 // Block compressed passthrough & offload so all audio decodes to PCM through hrtfProcessor (<= 82 dBA cap).
-                return object : ForwardingAudioSink(baseSink) {
-                    override fun supportsFormat(format: Format): Boolean =
-                        format.sampleMimeType == MimeTypes.AUDIO_RAW && super.supportsFormat(format)
-
-                    override fun getFormatSupport(format: Format): Int =
-                        if (format.sampleMimeType == MimeTypes.AUDIO_RAW) {
-                            super.getFormatSupport(format)
-                        } else {
-                            AudioSink.SINK_FORMAT_UNSUPPORTED
-                        }
-
-                    override fun getFormatOffloadSupport(format: Format): AudioOffloadSupport =
-                        AudioOffloadSupport.DEFAULT_UNSUPPORTED
-                }
+                return AcousticSafetyAudioSink(baseSink)
             }
         }.setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF)
 

@@ -513,7 +513,7 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
             )
             try {
                 val code = conn.responseCode
-                if (code == 530 || (usedTunnel && code == 502)) {
+                if (code == 530 || (usedTunnel && code in EXPIRED_TUNNEL_HTTP_CODES)) {
                     throw ExpiredTunnelHttpException(code)
                 }
                 if (code in 500..599) {
@@ -803,6 +803,7 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
         const val DEFAULT_STREAM_READ_TIMEOUT_MS = 25_000
         const val MAX_THUMB_BYTES = 512 * 1024
         const val MAX_SUBTITLE_BYTES = 2 * 1024 * 1024
+        val EXPIRED_TUNNEL_HTTP_CODES: Set<Int> = setOf(502, 521, 522, 523, 524, 530)
         internal val DEFAULT_RETRY_BACKOFF_MS = longArrayOf(150L, 350L)
 
         fun isValidRemoteThumbPath(thumbPath: String): Boolean {
