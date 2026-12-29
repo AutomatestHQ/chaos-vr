@@ -546,7 +546,7 @@ class KidHubOverlay(
             gravity = Gravity.CENTER_VERTICAL
         }
         viewModeBtn = makePill("VIEW: CINEMA HALL", "#162033", "#64748B", "#FFFFFF", "cinema_view_mode_btn") { onToggleCinemaViewMode() }
-        reclineBtn = makePill("RECLINE: OFF", "#162033", "#64748B", "#FFFFFF", "cinema_recline_btn") { onToggleRecline() }
+        reclineBtn = makePill("RECLINE: OFF", "#162033", "#64748B", "#CBD5E1", "cinema_recline_btn") { onToggleRecline() }
         stereoBtn = makePill("3D: 2D->3D", "#162033", "#64748B", "#FFFFFF", "cinema_stereo_mode_btn") { onCycleStereoMode() }
         sgsrBtn = makePill("SUPER-RES: ON", "#1E293B", "#64748B", "#4ADE32", "cinema_sgsr_btn") { onToggleSgsr() }
         interpBtn = makePill("SMOOTH FPS: ON", "#1E293B", "#64748B", "#4ADE32", "cinema_interp_btn") { onToggleInterp() }
@@ -1220,7 +1220,7 @@ class KidHubOverlay(
         viewModeBtn.background = roundCard(
             Color.parseColor(if (immersiveFullscreen) "#1E293B" else "#162033"),
             "#64748B",
-            18f,
+            20f,
             1f,
         )
         styleToggle(reclineBtn, "RECLINE", reclineOn)
@@ -1449,7 +1449,7 @@ class KidHubOverlay(
         view.background = roundCard(
             Color.parseColor(if (on) "#1E293B" else "#162033"),
             "#64748B",
-            18f,
+            20f,
             1f,
         )
     }

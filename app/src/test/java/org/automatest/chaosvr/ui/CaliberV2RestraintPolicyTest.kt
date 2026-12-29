@@ -17,15 +17,85 @@ import kotlin.math.pow
  */
 class CaliberV2RestraintPolicyTest {
     private val allowedChromeSizes = setOf("14f", "12.5f", "11f")
-    private val textSizeRegex = Regex("""textSize\s*=\s*([0-9]+(?:\.[0-9]+)?f)""")
-    private val blockCommentRegex = Regex("""/\*[\s\S]*?\*/""")
-    private val lineCommentRegex = Regex("""//.*$""", RegexOption.MULTILINE)
-    private val emeraldHexRegex = Regex("""#3C8527""", RegexOption.IGNORE_CASE)
-    private val emeraldRgbRegex = Regex("""(?:Color\.rgb|Color\.argb)\s*\([^)]*60\s*,\s*133\s*,\s*39\s*\)""")
+    private val textSizeAssignRegex = Regex("""textSize\s*=\s*([^\s,\)]+)""")
+    private val setTextSizeRegex = Regex("""setTextSize\s*\(""")
+    private val emeraldHexRegex = Regex("""#3C8527|0x(?:FF)?3C8527""", RegexOption.IGNORE_CASE)
+    private val emeraldRgbRegex = Regex(
+        """(?:Color\.rgb|Color\.argb)\s*\([^)]*(?:60|0x3C)\s*,\s*(?:133|0x85)\s*,\s*(?:39|0x27)\s*\)""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val xmlCommentRegex = Regex("""<!--[\s\S]*?-->""")
 
-    private fun readUiCode(name: String): String {
-        val raw = File("src/main/java/org/automatest/chaosvr/ui/$name").readText()
-        return raw.replace(blockCommentRegex, "").replace(lineCommentRegex, "")
+    /**
+     * Single-pass Kotlin comment stripper preserving string literals (escaped & raw triple-quoted)
+     * and supporting nested block comments.
+     */
+    private fun stripKotlinComments(src: String): String {
+        val out = StringBuilder(src.length)
+        var i = 0
+        val n = src.length
+        while (i < n) {
+            when {
+                src.startsWith("\"\"\"", i) -> {
+                    out.append("\"\"\"")
+                    i += 3
+                    while (i < n && !src.startsWith("\"\"\"", i)) {
+                        out.append(src[i++])
+                    }
+                    if (i < n) {
+                        out.append("\"\"\"")
+                        i += 3
+                    }
+                }
+                src[i] == '"' -> {
+                    out.append(src[i++])
+                    while (i < n) {
+                        val c = src[i++]
+                        out.append(c)
+                        if (c == '\\' && i < n) {
+                            out.append(src[i++])
+                        } else if (c == '"') {
+                            break
+                        }
+                    }
+                }
+                src.startsWith("//", i) -> {
+                    i += 2
+                    while (i < n && src[i] != '\n') i++
+                }
+                src.startsWith("/*", i) -> {
+                    i += 2
+                    var depth = 1
+                    while (i < n && depth > 0) {
+                        when {
+                            src.startsWith("/*", i) -> {
+                                depth++
+                                i += 2
+                            }
+                            src.startsWith("*/", i) -> {
+                                depth--
+                                i += 2
+                            }
+                            else -> i++
+                        }
+                    }
+                }
+                else -> out.append(src[i++])
+            }
+        }
+        return out.toString()
+    }
+
+    private fun readUiCode(name: String): String =
+        stripKotlinComments(File("src/main/java/org/automatest/chaosvr/ui/$name").readText())
+
+    private fun sliceBetween(src: String, start: String, end: String, label: String): String {
+        val sIdx = src.indexOf(start)
+        assertTrue("Missing start delimiter for $label: $start", sIdx >= 0)
+        val contentStart = sIdx + start.length
+        val eIdx = src.indexOf(end, contentStart)
+        assertTrue("Missing end delimiter for $label: $end", eIdx >= 0)
+        return src.substring(contentStart, eIdx)
     }
 
     private fun relLuminance(hex: String): Double {
@@ -46,12 +116,28 @@ class CaliberV2RestraintPolicyTest {
     }
 
     @Test
+    fun commentStripperHandlesStringsAndNestedComments() {
+        val sample = """
+            val url = "https://example.com/a/*b*/"
+            val raw = ${"\"\"\""}// keep /* keep */${"\"\"\""}
+            // /* ignored line comment
+            /* outer /* nested */ still comment */ val kept = 1
+        """.trimIndent()
+        val stripped = stripKotlinComments(sample)
+        assertTrue(stripped.contains("https://example.com/a/*b*/"))
+        assertTrue(stripped.contains("// keep /* keep */"))
+        assertTrue(stripped.contains("val kept = 1"))
+        assertFalse(stripped.contains("ignored line comment"))
+        assertFalse(stripped.contains("still comment"))
+    }
+
+    @Test
     fun allTargetChromeTypographySnapsToThreeSizeScale() {
         val files = listOf("KidHubOverlay.kt", "ParentDrawerView.kt", "BastionHudView.kt")
         for (file in files) {
             val src = readUiCode(file)
-            assertFalse("Unexpected setTextSize() bypass in $file", src.contains("setTextSize("))
-            val matches = textSizeRegex.findAll(src).map { it.groupValues[1] }.toList()
+            assertFalse("Unexpected setTextSize() bypass in $file", setTextSizeRegex.containsMatchIn(src))
+            val matches = textSizeAssignRegex.findAll(src).map { it.groupValues[1].lowercase() }.toList()
             assertTrue("Expected textSize declarations in $file", matches.isNotEmpty())
             val invalid = matches.filter { it !in allowedChromeSizes }
             assertEquals("Off-scale textSize in $file: $invalid", emptyList<String>(), invalid)
@@ -78,63 +164,96 @@ class CaliberV2RestraintPolicyTest {
         assertEquals(1, emeraldHexRegex.findAll(parent).count())
         assertEquals(1, emeraldHexRegex.findAll(bastion).count())
 
-        val playVrBlock = hub.substringAfter("playVrBtn = TextView(context).apply {").substringBefore("setOnClickListener")
+        val playVrBlock = sliceBetween(hub, "playVrBtn = TextView(context).apply {", "setOnClickListener", "playVrBtn")
         assertTrue(playVrBlock.contains("#3C8527", ignoreCase = true))
         assertTrue(playVrBlock.contains("setTextColor(Color.parseColor(\"#FFFFFF\"))", ignoreCase = true))
         assertFalse(playVrBlock.contains("setTextColor(Color.parseColor(\"#4ADE32\"))", ignoreCase = true))
 
-        val restBtnBlock = parent.substringAfter("val restBtn = makeBtn(").substringBefore("}")
+        val restBtnBlock = sliceBetween(parent, "val restBtn = makeBtn(", "val closeBtn =", "restBtn")
         assertTrue(restBtnBlock.contains("#3C8527", ignoreCase = true))
-        val makeBtnBlock = parent.substringAfter("private fun makeBtn(").substringBefore("setOnClickListener")
+        val makeBtnBlock = sliceBetween(parent, "private fun makeBtn(", "setOnClickListener", "makeBtn")
         assertTrue(makeBtnBlock.contains("setTextColor(Color.parseColor(\"#FFFFFF\"))", ignoreCase = true))
         assertFalse(makeBtnBlock.contains("#4ADE32", ignoreCase = true))
 
-        val actionBtnBlock = bastion.substringAfter("val actionBtn = TextView(context).apply {").substringBefore("setOnTouchListener")
+        val actionBtnBlock = sliceBetween(bastion, "val actionBtn = TextView(context).apply {", "setOnTouchListener", "actionBtn")
         assertTrue(actionBtnBlock.contains("#3C8527", ignoreCase = true))
         assertTrue(actionBtnBlock.contains("setTextColor(Color.parseColor(\"#FFFFFF\"))", ignoreCase = true))
         assertFalse(actionBtnBlock.contains("setTextColor(Color.parseColor(\"#4ADE32\"))", ignoreCase = true))
 
-        // makeSmallBtn never gets emerald text
-        val smallBtnBlock = hub.substringAfter("private fun makeSmallBtn(").substringBefore("setOnClickListener")
+        // makeSmallBtn never gets emerald text and retains neutral #64748B interactive border
+        val smallBtnBlock = sliceBetween(hub, "private fun makeSmallBtn(", "setOnClickListener", "makeSmallBtn")
         assertTrue(smallBtnBlock.contains("setTextColor(Color.parseColor(\"#FFFFFF\"))", ignoreCase = true))
         assertTrue(smallBtnBlock.contains("\"#64748B\""))
 
-        // Decorative hairlines on container cards/banners; no neon wrapper boxes on non-interactive localCard / ParentDrawer card
-        assertTrue(hub.contains("\"#293548\""))
-        assertTrue(hub.contains("\"#334155\""))
-        val localCardLine = hub.lines().first { it.contains("background = roundCard(Color.parseColor(\"#162033\"), \"#334155\", 10f, 1f)") }
-        assertFalse(localCardLine.contains("#4ADE32", ignoreCase = true))
-        assertFalse(parent.contains("setStroke((2.5f * density).toInt(), Color.parseColor(\"#4ADE32\"))", ignoreCase = true))
-        assertTrue(parent.contains("\"#334155\""))
-        assertFalse(parent.contains("makeBtn(\"LOCK & CLOSE\", \"#0F172A\", \"#FFFFFF\"", ignoreCase = true))
-        assertTrue(bastion.contains("\"#293548\""))
+        // Per-container decorative 1dp hairlines (zero neon wrapper boxes)
+        val brandStackBlock = sliceBetween(hub, "val brandStack = LinearLayout(context).apply {", "val appTitle =", "brandStack")
+        assertTrue(brandStackBlock.contains("\"#293548\""))
+        assertFalse(brandStackBlock.contains("#4ADE32", ignoreCase = true))
+
+        val hintBannerBlock = sliceBetween(hub, "hintBanner = TextView(context).apply {", "hintDismissBtn =", "hintBanner")
+        assertTrue(hintBannerBlock.contains("\"#334155\""))
+        assertFalse(hintBannerBlock.contains("#4ADE32", ignoreCase = true))
+
+        val activeDlBannerBlock = sliceBetween(hub, "activeDownloadsBanner = TextView(context).apply {", "val activeDownloadsDismissBtn =", "activeDownloadsBanner")
+        assertTrue(activeDlBannerBlock.contains("\"#334155\""))
+        assertFalse(activeDlBannerBlock.contains("#4ADE32", ignoreCase = true))
+
+        val compStatusExpBlock = sliceBetween(hub, "companionStatusExp = TextView(context).apply {", "val expRefresh =", "companionStatusExp")
+        assertTrue(compStatusExpBlock.contains("\"#293548\""))
+        assertFalse(compStatusExpBlock.contains("#4ADE32", ignoreCase = true))
+
+        val enjoyCardBlock = sliceBetween(hub, "val enjoyCard = LinearLayout(context).apply {", "val enjoyHeader =", "enjoyCard")
+        assertTrue(enjoyCardBlock.contains("\"#293548\""))
+        assertFalse(enjoyCardBlock.contains("#4ADE32", ignoreCase = true))
+
+        val timelinePillBlock = sliceBetween(hub, "val timelinePill = LinearLayout(context).apply {", "val transportRow =", "timelinePill")
+        assertTrue(timelinePillBlock.contains("\"#293548\""))
+        assertFalse(timelinePillBlock.contains("#4ADE32", ignoreCase = true))
+
+        val localCardBlock = sliceBetween(hub, "val localCard = LinearLayout(context).apply {", "val thumbView =", "localCard")
+        assertTrue(localCardBlock.contains("\"#334155\""))
+        assertFalse(localCardBlock.contains("#4ADE32", ignoreCase = true))
+        assertFalse(hub.contains("localCard.background ="))
+
+        val parentCardBlock = sliceBetween(parent, "val card = LinearLayout(context).apply {", "val headerRow =", "parentCard")
+        assertTrue(parentCardBlock.contains("\"#334155\""))
+        assertFalse(parentCardBlock.contains("#4ADE32", ignoreCase = true))
+
+        val statsCardBlock = sliceBetween(bastion, "val statsCard = LinearLayout(context).apply {", "statsView =", "statsCard")
+        assertTrue(statsCardBlock.contains("\"#293548\""))
+        assertFalse(statsCardBlock.contains("#4ADE32", ignoreCase = true))
 
         // Interactive SC 1.4.11 neutral #64748B border preserved on controls
-        assertTrue(hub.substringAfter("private fun styleTab(").substringBefore("private fun styleToggle(").contains("\"#64748B\""))
-        assertTrue(hub.substringAfter("private fun styleToggle(").substringBefore("private fun makeCloseBtn(").contains("\"#64748B\""))
-        assertTrue(hub.substringAfter("viewModeBtn.background =").substringBefore("styleToggle(").contains("\"#64748B\""))
-        assertTrue(parent.substringAfter("val closeXBtn =").substringBefore("setOnClickListener").contains("\"#64748B\""))
-        assertTrue(parent.substringAfter("exitVrBtn =").substringBefore("val restBtn").contains("\"#64748B\""))
-        assertTrue(parent.substringAfter("val closeBtn =").substringBefore("actionsRow.addView").contains("\"#64748B\""))
-        assertTrue(parent.substringAfter("gazeRecenterBtn.background =").substringBefore("capButtons.forEach").contains("\"#64748B\""))
-        assertTrue(parent.substringAfter("capButtons.forEach").substringBefore("private fun makeControlRow").contains("\"#64748B\""))
-        assertTrue(hub.substringAfter("private fun makeCloseBtn(").substringBefore("setOnClickListener").contains("strokeHex"))
-        assertTrue(hub.contains("makeCloseBtn(\"hint_dismiss_btn\", \"#64748B\")"))
-        assertTrue(hub.contains("makeCloseBtn(\"active_downloads_dismiss_btn\", \"#64748B\")"))
-        assertTrue(hub.contains("makeCloseBtn(\"look_panel_close_btn\", \"#64748B\")"))
-        assertTrue(hub.contains("makeCloseBtn(\"exp_panel_close_btn\", \"#64748B\")"))
-        assertTrue(hub.contains("makeCloseBtn(\"enjoy_panel_close_btn\", \"#64748B\")"))
-        assertTrue(bastion.substringAfter("val unlockBtn =").substringBefore("setOnTouchListener").contains("\"#64748B\""))
-        assertTrue(bastion.substringAfter("private fun highlightSlot(").substringBefore("private fun makeSlotBtn").contains("\"#64748B\""))
+        assertTrue(sliceBetween(hub, "private fun styleTab(", "private fun styleToggle(", "styleTab").contains("\"#64748B\""))
+        assertTrue(sliceBetween(hub, "private fun styleToggle(", "private fun makeCloseBtn(", "styleToggle").contains("\"#64748B\""))
+        assertTrue(sliceBetween(hub, "viewModeBtn.background =", "styleToggle(", "viewModeBtn").contains("\"#64748B\""))
+        assertTrue(sliceBetween(hub, "private fun makeCloseBtn(", "setOnClickListener", "makeCloseBtn").contains("strokeHex, 20f, 1f)"))
+        for (id in listOf("hint_dismiss_btn", "active_downloads_dismiss_btn", "look_panel_close_btn", "exp_panel_close_btn", "enjoy_panel_close_btn")) {
+            assertTrue("Missing #64748B on $id", hub.contains("makeCloseBtn(\"$id\", \"#64748B\")"))
+        }
+        assertTrue(sliceBetween(hub, "reclineBtn = makePill(", "stereoBtn =", "reclineBtn").contains("\"#CBD5E1\""))
+        assertTrue(sliceBetween(parent, "val closeXBtn =", "setOnClickListener", "closeXBtn").contains("\"#64748B\""))
+        assertTrue(sliceBetween(parent, "exitVrBtn =", "val restBtn =", "exitVrBtn").contains("\"#64748B\""))
+        val closeBtnBlock = sliceBetween(parent, "val closeBtn =", "actionsRow.addView", "closeBtn")
+        assertTrue(closeBtnBlock.contains("\"#64748B\""))
+        assertFalse(closeBtnBlock.contains("\"#FFFFFF\"", ignoreCase = true))
+        assertTrue(sliceBetween(parent, "gazeRecenterBtn.background =", "capButtons.forEach", "gazeRecenterBtn").contains("\"#64748B\""))
+        assertTrue(sliceBetween(parent, "capButtons.forEach", "private fun makeControlRow", "capButtons").contains("\"#64748B\""))
+        assertTrue(sliceBetween(bastion, "val unlockBtn =", "setOnTouchListener", "unlockBtn").contains("\"#64748B\""))
+        assertTrue(sliceBetween(bastion, "private fun highlightSlot(", "private fun makeSlotBtn", "highlightSlot").contains("\"#64748B\""))
 
-        // Experience card badges stay single-line ellipsized so 11sp never inflates card height
-        val badgeCount = Regex("""val badgeView = TextView\(context\)\.apply \{[^}]*maxLines = 1[^}]*TruncateAt\.END[^}]*\}""", RegexOption.DOT_MATCHES_ALL)
-            .findAll(hub).count()
-        assertEquals(2, badgeCount)
+        // Experience card badges stay single-line ellipsized regardless of property order
+        val badgeBlocks = Regex("""val badgeView = TextView\(context\)\.apply \{([^}]*)\}""").findAll(hub).map { it.groupValues[1] }.toList()
+        assertEquals(2, badgeBlocks.size)
+        for (block in badgeBlocks) {
+            assertTrue("badgeView missing maxLines = 1", block.contains("maxLines = 1"))
+            assertTrue("badgeView missing TruncateAt.END", block.contains("TruncateAt.END"))
+        }
 
-        // Progress bar tracks use calm #334155 (>= 5:1 against #4ADE32 fill)
-        assertTrue(hub.contains("ColorStateList.valueOf(Color.parseColor(\"#334155\"))"))
-        assertTrue(bastion.contains("ColorStateList.valueOf(Color.parseColor(\"#334155\"))"))
+        // Progress bar tracks use calm #334155 (>= 5:1 against #4ADE32 fill) on all 3 progress bars
+        val trackTintRegex = Regex("""ColorStateList\.valueOf\(Color\.parseColor\("#334155"\)\)""")
+        assertEquals(2, trackTintRegex.findAll(hub).count())
+        assertEquals(1, trackTintRegex.findAll(bastion).count())
 
         // #4ADE32 text must never sit on #3C8527 (2.58:1 fail)
         assertTrue(contrast("#4ADE32", "#3C8527") < 3.0)
@@ -142,7 +261,10 @@ class CaliberV2RestraintPolicyTest {
 
     @Test
     fun colorsXmlAndContrastThresholdsMeetCaliberV2() {
-        val colorsXml = File("src/main/res/values/colors.xml").readText().uppercase()
+        val colorsXml = File("src/main/res/values/colors.xml")
+            .readText()
+            .replace(xmlCommentRegex, "")
+            .uppercase()
         for (req in listOf("#0F172A", "#162033", "#1E293B", "#293548", "#334155", "#64748B", "#FFFFFF", "#3C8527", "#4ADE32")) {
             assertTrue("Missing $req in colors.xml", colorsXml.contains(req))
         }
