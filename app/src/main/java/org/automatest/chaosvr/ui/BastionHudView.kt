@@ -2,6 +2,7 @@
 package org.automatest.chaosvr.ui
 
 import android.content.Context
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -47,16 +48,16 @@ class BastionHudView(
             orientation = LinearLayout.VERTICAL
             setPadding((14f * density).toInt(), (8f * density).toInt(), (14f * density).toInt(), (8f * density).toInt())
             background = GradientDrawable().apply {
-                setColor(Color.argb(190, 15, 23, 42))
+                setColor(Color.argb(220, 22, 32, 51))
                 cornerRadius = 16f * density
-                setStroke((1.5f * density).toInt(), Color.parseColor("#64748B"))
+                setStroke((1f * density).toInt(), Color.parseColor("#293548"))
             }
         }
 
         statsView = TextView(context).apply {
             text = "Walls: 0  Beacons: 0  Shards: 0"
             contentDescription = "bastion_stats_text"
-            textSize = 13f
+            textSize = 12.5f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#FFFFFF"))
         }
@@ -64,6 +65,8 @@ class BastionHudView(
         dawnBar = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
             progress = 0
+            progressTintList = ColorStateList.valueOf(Color.parseColor("#4ADE32"))
+            progressBackgroundTintList = ColorStateList.valueOf(Color.parseColor("#334155"))
             layoutParams = LinearLayout.LayoutParams((190f * density).toInt(), (8f * density).toInt()).apply {
                 topMargin = (5f * density).toInt()
             }
@@ -75,14 +78,14 @@ class BastionHudView(
         val unlockBtn = TextView(context).apply {
             text = "PARENTS / EXIT"
             contentDescription = "vr_parent_unlock_btn"
-            textSize = 12f
+            textSize = 12.5f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#FFFFFF"))
             setPadding((16f * density).toInt(), (10f * density).toInt(), (16f * density).toInt(), (10f * density).toInt())
             background = GradientDrawable().apply {
-                setColor(Color.argb(200, 15, 23, 42))
+                setColor(Color.argb(220, 22, 32, 51))
                 cornerRadius = 18f * density
-                setStroke((2f * density).toInt(), Color.parseColor("#64748B"))
+                setStroke((1f * density).toInt(), Color.parseColor("#64748B"))
             }
             setOnTouchListener { _, event ->
                 when (event.actionMasked) {
@@ -135,7 +138,7 @@ class BastionHudView(
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#3C8527"))
                 cornerRadius = 24f * density
-                setStroke((2.5f * density).toInt(), Color.parseColor("#4ADE32"))
+                setStroke((2f * density).toInt(), Color.parseColor("#4ADE32"))
             }
             setOnTouchListener { _, event ->
                 when (event.actionMasked) {
@@ -185,9 +188,9 @@ class BastionHudView(
         slotViews.forEach { (slot, view) ->
             val active = slot == selected
             view.background = GradientDrawable().apply {
-                setColor(if (active) Color.parseColor("#3C8527") else Color.argb(200, 15, 23, 42))
+                setColor(if (active) Color.parseColor("#1E293B") else Color.argb(220, 22, 32, 51))
                 cornerRadius = 16f * density
-                setStroke((if (active) 2.6f else 1.5f).let { (it * density).toInt() }, Color.parseColor(if (active) "#4ADE32" else "#64748B"))
+                setStroke((if (active) 2f else 1f).let { (it * density).toInt() }, Color.parseColor(if (active) "#4ADE32" else "#64748B"))
             }
         }
     }
@@ -195,7 +198,7 @@ class BastionHudView(
     private fun makeSlotBtn(label: String, a11yId: String, slot: BastionSlot): TextView = TextView(context).apply {
         text = label
         contentDescription = a11yId
-        textSize = 12f
+        textSize = 12.5f
         typeface = Typeface.DEFAULT_BOLD
         gravity = Gravity.CENTER
         setTextColor(Color.parseColor("#FFFFFF"))

@@ -49,7 +49,7 @@ class ParentDrawerView(
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#162033"))
                 cornerRadius = 24f * density
-                setStroke((2.5f * density).toInt(), Color.parseColor("#4ADE32"))
+                setStroke((1f * density).toInt(), Color.parseColor("#334155"))
             }
         }
 
@@ -59,7 +59,7 @@ class ParentDrawerView(
         }
         val header = TextView(context).apply {
             text = "Parent Controls"
-            textSize = 20f
+            textSize = 14f
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             setTextColor(Color.parseColor("#FFFFFF"))
@@ -67,7 +67,7 @@ class ParentDrawerView(
         val closeXBtn = TextView(context).apply {
             text = "✕"
             contentDescription = "parent_close_x_btn"
-            textSize = 18f
+            textSize = 14f
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             setTextColor(Color.parseColor("#FFFFFF"))
@@ -77,7 +77,7 @@ class ParentDrawerView(
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#0F172A"))
                 cornerRadius = 24f * density
-                setStroke((2f * density).toInt(), Color.parseColor("#64748B"))
+                setStroke((1f * density).toInt(), Color.parseColor("#64748B"))
             }
             setOnClickListener { onCloseLock() }
         }
@@ -87,7 +87,7 @@ class ParentDrawerView(
 
         statusVal = TextView(context).apply {
             text = "Thermal: NOMINAL • Dad Co-Pilot: Offline Ready"
-            textSize = 12f
+            textSize = 11f
             setTextColor(Color.parseColor("#CBD5E1"))
             setPadding(0, (2f * density).toInt(), 0, (6f * density).toInt())
         }
@@ -96,7 +96,7 @@ class ParentDrawerView(
         ipdVal = TextView(context).apply {
             text = "54.0 mm"
             contentDescription = "ipd_value_text"
-            textSize = 15f
+            textSize = 14f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#4ADE32"))
             gravity = Gravity.CENTER
@@ -115,7 +115,7 @@ class ParentDrawerView(
         parallaxVal = TextView(context).apply {
             text = "1.0°"
             contentDescription = "parallax_value_text"
-            textSize = 15f
+            textSize = 14f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#4ADE32"))
             gravity = Gravity.CENTER
@@ -138,7 +138,7 @@ class ParentDrawerView(
         }
         capRow.addView(TextView(context).apply {
             text = "Session Cap"
-            textSize = 14f
+            textSize = 12.5f
             setTextColor(Color.parseColor("#FFFFFF"))
             minWidth = (120f * density).toInt()
         })
@@ -160,7 +160,7 @@ class ParentDrawerView(
         }
         gazeRow.addView(TextView(context).apply {
             text = "Look-Down Recenter"
-            textSize = 14f
+            textSize = 12.5f
             setTextColor(Color.parseColor("#FFFFFF"))
             minWidth = (150f * density).toInt()
         })
@@ -175,13 +175,13 @@ class ParentDrawerView(
             gravity = Gravity.CENTER
         }
 
-        exitVrBtn = makeBtn("EXIT VR TO HUB", "#00335C", "#64748B", "parent_exit_vr_btn") {
+        exitVrBtn = makeBtn("EXIT VR TO HUB", "#1E293B", "#64748B", "parent_exit_vr_btn") {
             onExitVr()
         }
-        val restBtn = makeBtn("EYE BREAK (20s)", "#3C8527", "#4ADE32", "parent_rest_btn") {
+        val restBtn = makeBtn("EYE BREAK (20s)", "#3C8527", "#4ADE32", "parent_rest_btn", strokeDp = 2f) {
             onTriggerRest()
         }
-        val closeBtn = makeBtn("LOCK & CLOSE", "#0F172A", "#FFFFFF", "parent_close_btn") {
+        val closeBtn = makeBtn("LOCK & CLOSE", "#0F172A", "#64748B", "parent_close_btn") {
             onCloseLock()
         }
 
@@ -227,16 +227,16 @@ class ParentDrawerView(
         statusVal.text = "Thermal: $thermalLabel • Dad Co-Pilot: Offline Ready"
         gazeRecenterBtn.text = if (gazeRecenterEnabled) "ON (2s)" else "OFF"
         gazeRecenterBtn.background = GradientDrawable().apply {
-            setColor(Color.parseColor(if (gazeRecenterEnabled) "#3C8527" else "#0F172A"))
+            setColor(Color.parseColor(if (gazeRecenterEnabled) "#1E293B" else "#0F172A"))
             cornerRadius = 16f * density
-            setStroke((2f * density).toInt(), Color.parseColor(if (gazeRecenterEnabled) "#4ADE32" else "#64748B"))
+            setStroke(((if (gazeRecenterEnabled) 2f else 1f) * density).toInt(), Color.parseColor(if (gazeRecenterEnabled) "#4ADE32" else "#64748B"))
         }
         capButtons.forEach { (minVal, btn) ->
             val active = minVal == sessionCapMin
             btn.background = GradientDrawable().apply {
-                setColor(Color.parseColor(if (active) "#3C8527" else "#0F172A"))
+                setColor(Color.parseColor(if (active) "#1E293B" else "#0F172A"))
                 cornerRadius = 16f * density
-                setStroke((2f * density).toInt(), Color.parseColor(if (active) "#4ADE32" else "#64748B"))
+                setStroke(((if (active) 2f else 1f) * density).toInt(), Color.parseColor(if (active) "#4ADE32" else "#64748B"))
             }
         }
     }
@@ -254,13 +254,13 @@ class ParentDrawerView(
         setPadding(0, (4f * density).toInt(), 0, (4f * density).toInt())
         addView(TextView(context).apply {
             text = label
-            textSize = 14f
+            textSize = 12.5f
             setTextColor(Color.parseColor("#FFFFFF"))
             minWidth = (120f * density).toInt()
         })
-        addView(makeBtn("−", "#0F172A", "#64748B", minusId, onMinus))
+        addView(makeBtn("−", "#0F172A", "#64748B", minusId, onClick = onMinus))
         addView(valueView)
-        addView(makeBtn("+", "#0F172A", "#64748B", plusId, onPlus))
+        addView(makeBtn("+", "#0F172A", "#64748B", plusId, onClick = onPlus))
     }
 
     private fun makeBtn(
@@ -268,11 +268,12 @@ class ParentDrawerView(
         fillHex: String,
         strokeHex: String,
         a11yId: String,
+        strokeDp: Float = 1f,
         onClick: () -> Unit,
     ): TextView = TextView(context).apply {
         text = label
         contentDescription = a11yId
-        textSize = 13f
+        textSize = 12.5f
         typeface = Typeface.DEFAULT_BOLD
         gravity = Gravity.CENTER
         setTextColor(Color.parseColor("#FFFFFF"))
@@ -281,7 +282,7 @@ class ParentDrawerView(
         background = GradientDrawable().apply {
             setColor(Color.parseColor(fillHex))
             cornerRadius = 16f * density
-            setStroke((2f * density).toInt(), Color.parseColor(strokeHex))
+            setStroke((strokeDp * density).toInt(), Color.parseColor(strokeHex))
         }
         setOnClickListener { onClick() }
     }

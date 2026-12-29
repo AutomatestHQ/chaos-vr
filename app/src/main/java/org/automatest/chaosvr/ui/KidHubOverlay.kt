@@ -200,7 +200,7 @@ class KidHubOverlay(
             orientation = LinearLayout.VERTICAL
             val p = (10f * density).toInt()
             setPadding(p, (2f * density).toInt(), (10f * density).toInt(), (2f * density).toInt())
-            background = roundCard(Color.argb(205, 15, 23, 42), "#64748B", 16f, 1.5f)
+            background = roundCard(Color.argb(220, 22, 32, 51), "#293548", 16f, 1f)
         }
         val appTitle = TextView(context).apply {
             text = "Chaos VR"
@@ -236,15 +236,15 @@ class KidHubOverlay(
         brandStack.addView(brandTitleRow)
         brandStack.addView(activeTaglineView)
 
-        lookTab = makePill("LOOK", "#3C8527", "#4ADE32", "#FFFFFF", "pillar_tab_look") {
+        lookTab = makePill("LOOK", "#1E293B", "#4ADE32", "#FFFFFF", "pillar_tab_look", strokeDp = 2f) {
             lookPanelOpen = true
             onSelectPillar(ChaosPillar.LOOK)
         }
-        expTab = makePill("EXPERIENCE", "#162033", "#64748B", "#FFFFFF", "pillar_tab_experience") {
+        expTab = makePill("EXPERIENCE", "#162033", "#64748B", "#CBD5E1", "pillar_tab_experience") {
             expPanelOpen = true
             onSelectPillar(ChaosPillar.EXPERIENCE)
         }
-        enjoyTab = makePill("CINEMA", "#162033", "#64748B", "#FFFFFF", "pillar_tab_cinema") {
+        enjoyTab = makePill("CINEMA", "#162033", "#64748B", "#CBD5E1", "pillar_tab_cinema") {
             enjoyPanelOpen = true
             onSelectPillar(ChaosPillar.CINEMA)
         }
@@ -261,7 +261,7 @@ class KidHubOverlay(
 
         hintBanner = TextView(context).apply {
             text = ""
-            textSize = 11.5f
+            textSize = 12.5f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#FFFFFF"))
             gravity = Gravity.CENTER_VERTICAL
@@ -269,7 +269,7 @@ class KidHubOverlay(
             ellipsize = android.text.TextUtils.TruncateAt.END
             minHeight = (OverlayLayoutPolicy.MIN_DISMISS_TOUCH_DP * density).toInt()
             setPadding((12f * density).toInt(), (4f * density).toInt(), (12f * density).toInt(), (4f * density).toInt())
-            background = roundCard(Color.argb(220, 15, 23, 42), "#4ADE32", 14f, 1.5f)
+            background = roundCard(Color.argb(230, 22, 32, 51), "#334155", 14f, 1f)
         }
         hintDismissBtn = makeCloseBtn("hint_dismiss_btn", "#64748B") {
             hideHint()
@@ -283,7 +283,7 @@ class KidHubOverlay(
             addView(hintDismissBtn)
         }
 
-        val parentBtn = makePill("PARENTS", "#0F172A", "#64748B", "#FFFFFF", "parent_lock_btn", null).apply {
+        val parentBtn = makePill("PARENTS", "#0F172A", "#64748B", "#FFFFFF", "parent_lock_btn", onClick = null).apply {
             setOnTouchListener { _, event ->
                 when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
@@ -308,7 +308,7 @@ class KidHubOverlay(
         activeDownloadsBanner = TextView(context).apply {
             text = ""
             contentDescription = "active_downloads_banner"
-            textSize = 10.5f
+            textSize = 11f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#FFFFFF"))
             gravity = Gravity.CENTER_VERTICAL
@@ -316,7 +316,7 @@ class KidHubOverlay(
             ellipsize = android.text.TextUtils.TruncateAt.END
             minHeight = (OverlayLayoutPolicy.MIN_DISMISS_TOUCH_DP * density).toInt()
             setPadding((12f * density).toInt(), (4f * density).toInt(), (12f * density).toInt(), (4f * density).toInt())
-            background = roundCard(Color.argb(225, 15, 23, 42), "#4ADE32", 12f, 1.4f)
+            background = roundCard(Color.argb(235, 22, 32, 51), "#334155", 12f, 1f)
         }
         val activeDownloadsDismissBtn = makeCloseBtn("active_downloads_dismiss_btn", "#64748B") {
             dismissedDownloadKeys = lastActiveDownloadKeys
@@ -394,7 +394,7 @@ class KidHubOverlay(
         carousel.addView(cardRow)
         val legend = TextView(context).apply {
             text = "Zero-HUD VR • Walk in place to move • CardoO Tap=Mine/Use • Double=Build • Vol+/-=Tool • Hold 5s=Parents"
-            textSize = 10.5f
+            textSize = 11f
             maxLines = 2
             ellipsize = android.text.TextUtils.TruncateAt.END
             setTextColor(Color.parseColor("#CBD5E1"))
@@ -432,12 +432,12 @@ class KidHubOverlay(
             ellipsize = android.text.TextUtils.TruncateAt.END
             setTextColor(Color.parseColor("#FFFFFF"))
             setPadding((12f * density).toInt(), (6f * density).toInt(), (12f * density).toInt(), (6f * density).toInt())
-            background = roundCard(Color.argb(215, 15, 23, 42), "#4ADE32", 14f, 1.5f)
+            background = roundCard(Color.argb(225, 22, 32, 51), "#293548", 14f, 1f)
         }
-        val expRefresh = makePill("REFRESH", "#3C8527", "#4ADE32", "#FFFFFF", "exp_companion_refresh_btn") {
+        val expRefresh = makePill("REFRESH", "#1E293B", "#64748B", "#FFFFFF", "exp_companion_refresh_btn") {
             onRefreshCompanion()
         }
-        val expPair = makePill("PAIR", "#162033", "#4ADE32", "#FFFFFF", "companion_connect_btn") {
+        val expPair = makePill("PAIR", "#1E293B", "#64748B", "#FFFFFF", "companion_connect_btn") {
             onConnectCompanion()
         }
         val expCloseBtn = makeCloseBtn("exp_panel_close_btn", "#64748B") {
@@ -477,7 +477,7 @@ class KidHubOverlay(
         val enjoyCard = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setPadding((10f * density).toInt(), (2f * density).toInt(), (10f * density).toInt(), (2f * density).toInt())
-            background = roundCard(Color.argb(215, 15, 23, 42), "#64748B", 16f, 1.5f)
+            background = roundCard(Color.argb(225, 22, 32, 51), "#293548", 16f, 1f)
         }
         val enjoyHeader = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -491,10 +491,10 @@ class KidHubOverlay(
             ellipsize = android.text.TextUtils.TruncateAt.END
             setTextColor(Color.parseColor("#FFFFFF"))
         }
-        val enjoyRefresh = makePill("REFRESH", "#3C8527", "#4ADE32", "#FFFFFF", "cinema_companion_refresh_btn") {
+        val enjoyRefresh = makePill("REFRESH", "#1E293B", "#64748B", "#FFFFFF", "cinema_companion_refresh_btn") {
             onRefreshCompanion()
         }
-        val enjoyPair = makePill("PAIR", "#162033", "#4ADE32", "#FFFFFF", "cinema_companion_btn") {
+        val enjoyPair = makePill("PAIR", "#1E293B", "#64748B", "#FFFFFF", "cinema_companion_btn") {
             onConnectCompanion()
         }
         val pickBtn = makePill("PICK FILE", "#162033", "#64748B", "#FFFFFF", "cinema_pick_movie_btn") {
@@ -545,27 +545,27 @@ class KidHubOverlay(
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        viewModeBtn = makePill("VIEW: CINEMA HALL", "#162033", "#4ADE32", "#FFFFFF", "cinema_view_mode_btn") { onToggleCinemaViewMode() }
-        reclineBtn = makePill("RECLINE: OFF", "#162033", "#64748B", "#FFFFFF", "cinema_recline_btn") { onToggleRecline() }
-        stereoBtn = makePill("3D: 2D->3D", "#162033", "#4ADE32", "#FFFFFF", "cinema_stereo_mode_btn") { onCycleStereoMode() }
-        sgsrBtn = makePill("SUPER-RES: ON", "#3C8527", "#4ADE32", "#FFFFFF", "cinema_sgsr_btn") { onToggleSgsr() }
-        interpBtn = makePill("SMOOTH FPS: ON", "#3C8527", "#4ADE32", "#FFFFFF", "cinema_interp_btn") { onToggleInterp() }
+        viewModeBtn = makePill("VIEW: CINEMA HALL", "#162033", "#64748B", "#FFFFFF", "cinema_view_mode_btn") { onToggleCinemaViewMode() }
+        reclineBtn = makePill("RECLINE: OFF", "#162033", "#64748B", "#CBD5E1", "cinema_recline_btn") { onToggleRecline() }
+        stereoBtn = makePill("3D: 2D->3D", "#162033", "#64748B", "#FFFFFF", "cinema_stereo_mode_btn") { onCycleStereoMode() }
+        sgsrBtn = makePill("SUPER-RES: ON", "#1E293B", "#64748B", "#4ADE32", "cinema_sgsr_btn") { onToggleSgsr() }
+        interpBtn = makePill("SMOOTH FPS: ON", "#1E293B", "#64748B", "#4ADE32", "cinema_interp_btn") { onToggleInterp() }
         surroundBtn = makePill("SURROUND: WARM", "#162033", "#64748B", "#FFFFFF", "cinema_surround_btn") { onCycleSurround() }
         val seekBackBtn = makePill("-15s", "#162033", "#64748B", "#FFFFFF", "cinema_seek_back_btn") {
             onSeekCinema(-CardooInputRouter.SEEK_STEP_MS)
         }
-        val playPauseBtn = makePill("PLAY/PAUSE", "#162033", "#4ADE32", "#FFFFFF", "cinema_play_pause_btn") {
+        val playPauseBtn = makePill("PLAY/PAUSE", "#1E293B", "#64748B", "#FFFFFF", "cinema_play_pause_btn") {
             onTogglePlayPauseCinema()
         }
         val seekFwdBtn = makePill("+15s", "#162033", "#64748B", "#FFFFFF", "cinema_seek_fwd_btn") {
             onSeekCinema(CardooInputRouter.SEEK_STEP_MS)
         }
         val emeraldTint = ColorStateList.valueOf(Color.parseColor("#4ADE32"))
-        val slateTint = ColorStateList.valueOf(Color.parseColor("#64748B"))
+        val trackTint = ColorStateList.valueOf(Color.parseColor("#334155"))
         timelineText = TextView(context).apply {
             text = CinemaPreferencesState.formatTimelineLabel(0L, 0L)
             contentDescription = "cinema_timeline_text"
-            textSize = 10f
+            textSize = 11f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#CBD5E1"))
             setPadding((6f * density).toInt(), 0, (6f * density).toInt(), 0)
@@ -577,7 +577,7 @@ class KidHubOverlay(
             isEnabled = false
             progressTintList = emeraldTint
             thumbTintList = emeraldTint
-            progressBackgroundTintList = slateTint
+            progressBackgroundTintList = trackTint
             setOnTouchListener { _, event ->
                 when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN -> scrubCanceled = false
@@ -613,7 +613,7 @@ class KidHubOverlay(
             gravity = Gravity.CENTER_VERTICAL
             contentDescription = "cinema_timeline_pill"
             setPadding((8f * density).toInt(), (4f * density).toInt(), (8f * density).toInt(), (4f * density).toInt())
-            background = roundCard(Color.parseColor("#162033"), "#64748B", 18f, 1.4f)
+            background = roundCard(Color.parseColor("#162033"), "#293548", 18f, 1f)
             addView(timelineText)
             addView(timelineScrubber, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
         }
@@ -657,13 +657,13 @@ class KidHubOverlay(
         playVrBtn = TextView(context).apply {
             text = "PLAY IN VR"
             contentDescription = "play_vr_btn"
-            textSize = 16.5f
+            textSize = 14f
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             setTextColor(Color.parseColor("#FFFFFF"))
             setPadding((28f * density).toInt(), (10f * density).toInt(), (28f * density).toInt(), (10f * density).toInt())
             minHeight = (48f * density).toInt()
-            background = roundCard(Color.parseColor("#3C8527"), "#4ADE32", 24f, 2.5f)
+            background = roundCard(Color.parseColor("#3C8527"), "#4ADE32", 24f, 2f)
             setOnClickListener { onPlayVr() }
         }
         exploreButton = makePill("LOOK AROUND", "#162033", "#64748B", "#FFFFFF", "explore_window_btn") {
@@ -849,10 +849,10 @@ class KidHubOverlay(
                         rightMargin = (8f * density).toInt()
                     }
                     background = roundCard(
-                        if (isSelected) Color.parseColor("#1E3A2A") else Color.argb(215, 15, 23, 42),
+                        if (isSelected) Color.parseColor("#1E293B") else Color.argb(230, 22, 32, 51),
                         if (isSelected) "#4ADE32" else "#64748B",
                         14f,
-                        if (isSelected) 2.5f else 1.5f,
+                        if (isSelected) 2f else 1f,
                     )
                     contentDescription = "exp_card_${item.id}"
                     setOnClickListener { onSelectExperience(item) }
@@ -875,15 +875,17 @@ class KidHubOverlay(
                 val badgeColor = if (item.isBuiltInProcedural || localReady) "#4ADE32" else "#CBD5E1"
                 val badgeView = TextView(context).apply {
                     text = badgeText
-                    textSize = 9f
+                    textSize = 11f
                     typeface = Typeface.DEFAULT_BOLD
+                    maxLines = 1
+                    ellipsize = android.text.TextUtils.TruncateAt.END
                     setPadding(0, (4f * density).toInt(), 0, 0)
                     setTextColor(Color.parseColor(badgeColor))
                 }
                 card.addView(badgeView)
                 card.addView(TextView(context).apply {
                     text = item.title
-                    textSize = 11.5f
+                    textSize = 12.5f
                     typeface = Typeface.DEFAULT_BOLD
                     setTextColor(Color.parseColor("#FFFFFF"))
                     maxLines = 1
@@ -894,7 +896,7 @@ class KidHubOverlay(
                         orientation = LinearLayout.HORIZONTAL
                         setPadding(0, (4f * density).toInt(), 0, 0)
                     }
-                    actRow.addView(makeSmallBtn("STREAM", "#3C8527", "exp_stream_${item.id}") {
+                    actRow.addView(makeSmallBtn("STREAM", "#1E293B", "exp_stream_${item.id}") {
                         onStreamExperience(item, remote)
                     })
                     actRow.addView(gap(4))
@@ -940,10 +942,10 @@ class KidHubOverlay(
                         rightMargin = (8f * density).toInt()
                     }
                     background = roundCard(
-                        if (isSelected) Color.parseColor("#1E3A2A") else Color.argb(215, 15, 23, 42),
+                        if (isSelected) Color.parseColor("#1E293B") else Color.argb(230, 22, 32, 51),
                         if (isSelected) "#4ADE32" else "#64748B",
                         14f,
-                        if (isSelected) 2.5f else 1.5f,
+                        if (isSelected) 2f else 1f,
                     )
                     contentDescription = "exp_extra_${remote.id}"
                     setOnClickListener { onStreamExtraExperience(remote) }
@@ -965,15 +967,17 @@ class KidHubOverlay(
                 }
                 val badgeView = TextView(context).apply {
                     text = badgeText
-                    textSize = 9f
+                    textSize = 11f
                     typeface = Typeface.DEFAULT_BOLD
+                    maxLines = 1
+                    ellipsize = android.text.TextUtils.TruncateAt.END
                     setPadding(0, (4f * density).toInt(), 0, 0)
                     setTextColor(Color.parseColor("#4ADE32"))
                 }
                 card.addView(badgeView)
                 card.addView(TextView(context).apply {
                     text = remote.title
-                    textSize = 11.5f
+                    textSize = 12.5f
                     typeface = Typeface.DEFAULT_BOLD
                     setTextColor(Color.parseColor("#FFFFFF"))
                     maxLines = 1
@@ -983,7 +987,7 @@ class KidHubOverlay(
                     orientation = LinearLayout.HORIZONTAL
                     setPadding(0, (4f * density).toInt(), 0, 0)
                 }
-                actRow.addView(makeSmallBtn("STREAM", "#3C8527", "exp_extra_stream_${remote.id}") {
+                actRow.addView(makeSmallBtn("STREAM", "#1E293B", "exp_extra_stream_${remote.id}") {
                     onStreamExtraExperience(remote)
                 })
                 actRow.addView(gap(4))
@@ -1090,7 +1094,7 @@ class KidHubOverlay(
                     val enhancedTag = if (m.enhanced) " • 3D+" else ""
                     val info = TextView(context).apply {
                         text = "${m.title} [${m.stereoMode.label}$ch$enhancedTag]"
-                        textSize = 11.5f
+                        textSize = 12.5f
                         setTextColor(Color.parseColor("#FFFFFF"))
                         layoutParams = LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
                         maxLines = 2
@@ -1104,7 +1108,7 @@ class KidHubOverlay(
                         topLine.addView(makeSmallBtn("ENHANCE 3D", "#162033", "movie_enhance_${m.id}") { onEnhanceMovie(m) })
                         topLine.addView(gap(5))
                     }
-                    topLine.addView(makeSmallBtn(streamLabel, "#3C8527", "movie_stream_${m.id}") { onStreamMovie(m) })
+                    topLine.addView(makeSmallBtn(streamLabel, "#1E293B", "movie_stream_${m.id}") { onStreamMovie(m) })
                     topLine.addView(gap(5))
                     val dlBtn = makeSmallBtn("DOWNLOAD", "#162033", "movie_dl_${m.id}") {}
                     topLine.addView(dlBtn)
@@ -1163,7 +1167,7 @@ class KidHubOverlay(
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
                     setPadding((6f * density).toInt(), (4f * density).toInt(), (6f * density).toInt(), (4f * density).toInt())
-                    background = roundCard(Color.parseColor("#0F172A"), if (isReady) "#4ADE32" else "#64748B", 10f, 1.2f)
+                    background = roundCard(Color.parseColor("#162033"), "#334155", 10f, 1f)
                     layoutParams = LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
                         rightMargin = (8f * density).toInt()
                     }
@@ -1177,7 +1181,7 @@ class KidHubOverlay(
                 }
                 metaCol.addView(TextView(context).apply {
                     text = loc.title
-                    textSize = 10.5f
+                    textSize = 11f
                     typeface = Typeface.DEFAULT_BOLD
                     setTextColor(Color.parseColor("#FFFFFF"))
                     maxLines = 1
@@ -1197,12 +1201,12 @@ class KidHubOverlay(
                 btnRow.addView(
                     makeSmallBtn(
                         if (isReady) "3D+ READY" else "PREPARE 3D+",
-                        if (isReady) "#25601B" else "#3C8527",
+                        "#1E293B",
                         "local_prepare_${loc.title}",
                     ) {
                         onPrepareLocalMovie(loc)
                     }.apply {
-                        if (isReady) background = roundCard(Color.parseColor("#25601B"), "#4ADE32", 12f, 1.8f)
+                        if (isReady) background = roundCard(Color.parseColor("#1E293B"), "#4ADE32", 12f, 2f)
                     },
                 )
                 metaCol.addView(btnRow)
@@ -1212,11 +1216,12 @@ class KidHubOverlay(
         }
 
         viewModeBtn.text = if (immersiveFullscreen) "VIEW: FULL 3D" else "VIEW: CINEMA HALL"
+        viewModeBtn.setTextColor(Color.parseColor(if (immersiveFullscreen) "#4ADE32" else "#FFFFFF"))
         viewModeBtn.background = roundCard(
-            Color.parseColor(if (immersiveFullscreen) "#3C8527" else "#162033"),
-            "#4ADE32",
-            18f,
-            2f,
+            Color.parseColor(if (immersiveFullscreen) "#1E293B" else "#162033"),
+            "#64748B",
+            20f,
+            1f,
         )
         styleToggle(reclineBtn, "RECLINE", reclineOn)
         stereoBtn.text = "3D: ${stereoMode.label}"
@@ -1349,7 +1354,7 @@ class KidHubOverlay(
         val label = TextView(context).apply {
             text = ""
             contentDescription = a11yId
-            textSize = 9.5f
+            textSize = 11f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#4ADE32"))
             maxLines = 1
@@ -1391,7 +1396,7 @@ class KidHubOverlay(
         return ImageView(context).apply {
             layoutParams = LinearLayout.LayoutParams(widthPx, heightPx)
             scaleType = ImageView.ScaleType.CENTER_CROP
-            background = roundCard(Color.parseColor("#0F172A"), "#64748B", radiusDp, 1f)
+            background = roundCard(Color.parseColor("#0F172A"), "#293548", radiusDp, 1f)
             outlineProvider = object : ViewOutlineProvider() {
                 override fun getOutline(view: View, outline: Outline) {
                     outline.setRoundRect(0, 0, view.width, view.height, radiusPx)
@@ -1406,7 +1411,7 @@ class KidHubOverlay(
             hintBanner.text = "$message  [TAP TO RETRY]"
             // Caliber v2.0 / ADR-007 WCAG 2.2 SC 1.4.11: #C4162A alert framed with #FFFFFF (17.85:1 vs #0F172A).
             hintBanner.background = roundCard(Color.parseColor("#C4162A"), "#FFFFFF", 14f, 2f)
-            hintDismissBtn.background = roundCard(Color.parseColor("#0F172A"), "#FFFFFF", 20f, 1.5f)
+            hintDismissBtn.background = roundCard(Color.parseColor("#0F172A"), "#FFFFFF", 20f, 1f)
             hintBanner.isClickable = true
             hintBanner.setOnClickListener {
                 hideHint()
@@ -1414,8 +1419,8 @@ class KidHubOverlay(
             }
         } else {
             hintBanner.text = message
-            hintBanner.background = roundCard(Color.argb(220, 15, 23, 42), "#4ADE32", 14f, 1.5f)
-            hintDismissBtn.background = roundCard(Color.argb(220, 15, 23, 42), "#64748B", 20f, 1.5f)
+            hintBanner.background = roundCard(Color.argb(230, 22, 32, 51), "#334155", 14f, 1f)
+            hintDismissBtn.background = roundCard(Color.argb(225, 22, 32, 51), "#64748B", 20f, 1f)
             hintBanner.isClickable = false
             hintBanner.setOnClickListener(null)
         }
@@ -1429,21 +1434,23 @@ class KidHubOverlay(
     }
 
     private fun styleTab(view: TextView, active: Boolean) {
+        view.setTextColor(Color.parseColor(if (active) "#FFFFFF" else "#CBD5E1"))
         view.background = roundCard(
-            Color.parseColor(if (active) "#3C8527" else "#162033"),
+            Color.parseColor(if (active) "#1E293B" else "#162033"),
             if (active) "#4ADE32" else "#64748B",
             20f,
-            2f,
+            if (active) 2f else 1f,
         )
     }
 
     private fun styleToggle(view: TextView, prefix: String, on: Boolean) {
         view.text = "$prefix: ${if (on) "ON" else "OFF"}"
+        view.setTextColor(Color.parseColor(if (on) "#4ADE32" else "#CBD5E1"))
         view.background = roundCard(
-            Color.parseColor(if (on) "#3C8527" else "#162033"),
-            if (on) "#4ADE32" else "#64748B",
-            18f,
-            1.8f,
+            Color.parseColor(if (on) "#1E293B" else "#162033"),
+            "#64748B",
+            20f,
+            1f,
         )
     }
 
@@ -1459,7 +1466,7 @@ class KidHubOverlay(
             minWidth = sz
             minHeight = sz
             layoutParams = LinearLayout.LayoutParams(sz, sz)
-            background = roundCard(Color.argb(220, 15, 23, 42), strokeHex, 20f, 1.5f)
+            background = roundCard(Color.argb(225, 22, 32, 51), strokeHex, 20f, 1f)
             setOnClickListener { onClick() }
         }
 
@@ -1467,11 +1474,11 @@ class KidHubOverlay(
         TextView(context).apply {
             text = label
             contentDescription = a11yId
-            textSize = 10f
+            textSize = 11f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#FFFFFF"))
             setPadding((9f * density).toInt(), (5f * density).toInt(), (9f * density).toInt(), (5f * density).toInt())
-            background = roundCard(Color.parseColor(fillHex), "#64748B", 12f, 1.2f)
+            background = roundCard(Color.parseColor(fillHex), "#64748B", 12f, 1f)
             setOnClickListener { onClick() }
         }
 
@@ -1481,17 +1488,18 @@ class KidHubOverlay(
         strokeHex: String,
         textHex: String,
         a11yId: String,
+        strokeDp: Float = 1f,
         onClick: (() -> Unit)? = null,
     ): TextView = TextView(context).apply {
         text = label
         contentDescription = a11yId
-        textSize = 11.5f
+        textSize = 12.5f
         typeface = Typeface.DEFAULT_BOLD
         gravity = Gravity.CENTER
         setTextColor(Color.parseColor(textHex))
         setPadding((14f * density).toInt(), (9f * density).toInt(), (14f * density).toInt(), (9f * density).toInt())
         minHeight = (40f * density).toInt()
-        background = roundCard(Color.parseColor(fillHex), strokeHex, 20f, 1.8f)
+        background = roundCard(Color.parseColor(fillHex), strokeHex, 20f, strokeDp)
         if (onClick != null) setOnClickListener { onClick() }
     }
 
