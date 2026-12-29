@@ -52,11 +52,13 @@ class ImuSensorDriver(context: Context) : SensorEventListener {
     private var useSensorInWindow = false
     private var coasterRideMode = false
 
-    // Walk-in-Place (WIP) & micro-crouch locomotion state
+    // Walk-in-Place (WIP), Auto-Walk & micro-crouch locomotion state
     private var playerOffsetX = 0f
     private var playerOffsetY = 0f
     private var playerOffsetZ = 0f
     private var walkVelocityMps = 0f
+    private var autoWalkEnabled = false
+    private var walkInputSuppressed = false
     private var lastLocomotionNs = System.nanoTime()
     private var lastStepPulseNs = 0L
 
@@ -80,6 +82,28 @@ class ImuSensorDriver(context: Context) : SensorEventListener {
         synchronized(lock) {
             coasterRideMode = enabled
             if (enabled) {
+                walkVelocityMps = 0f
+                autoWalkEnabled = false
+            }
+        }
+    }
+
+    fun setAutoWalkEnabled(enabled: Boolean) {
+        synchronized(lock) {
+            autoWalkEnabled = enabled && !coasterRideMode
+            if (!autoWalkEnabled) {
+                walkVelocityMps = 0f
+            }
+            lastLocomotionNs = System.nanoTime()
+        }
+    }
+
+    fun isAutoWalkEnabled(): Boolean = synchronized(lock) { autoWalkEnabled }
+
+    fun setWalkInputSuppressed(suppressed: Boolean) {
+        synchronized(lock) {
+            walkInputSuppressed = suppressed
+            if (suppressed) {
                 walkVelocityMps = 0f
             }
         }
@@ -124,19 +148,41 @@ class ImuSensorDriver(context: Context) : SensorEventListener {
         }
     }
 
-    private fun advanceLocomotion() {
-        val nowNs = System.nanoTime()
-        val dt = ((nowNs - lastLocomotionNs) / 1_000_000_000f).coerceIn(0f, 0.08f)
-        lastLocomotionNs = nowNs
-        if (coasterRideMode || walkVelocityMps <= 0.01f) {
-            walkVelocityMps = 0f
-            return
+    /**
+     * Advances Walk-in-Place / Auto-Walk locomotion exactly once per rendered frame so both
+     * stereo eyes share identical camera translation with zero L/R shear.
+     */
+    fun advanceLocomotionFrame() {
+        synchronized(lock) {
+            val nowNs = System.nanoTime()
+            val dt = ((nowNs - lastLocomotionNs) / 1_000_000_000f).coerceIn(0f, 0.08f)
+            lastLocomotionNs = nowNs
+            val speedMps = when {
+                coasterRideMode -> {
+                    walkVelocityMps = 0f
+                    autoWalkEnabled = false
+                    0f
+                }
+                walkInputSuppressed -> {
+                    walkVelocityMps = 0f
+                    0f
+                }
+                autoWalkEnabled -> AUTO_WALK_SPEED_MPS
+                walkVelocityMps > 0.01f -> walkVelocityMps
+                else -> {
+                    walkVelocityMps = 0f
+                    0f
+                }
+            }
+            if (speedMps <= 0f) return
+            val (fx, fz) = activeHorizontalForwardLocked()
+            val step = speedMps * dt
+            playerOffsetX = (playerOffsetX + fx * step).coerceIn(-6.8f, 6.8f)
+            playerOffsetZ = (playerOffsetZ + fz * step).coerceIn(-12.5f, 4.5f)
+            if (!autoWalkEnabled) {
+                walkVelocityMps *= (1f - (dt * 3.8f)).coerceIn(0f, 1f)
+            }
         }
-        val (fx, fz) = activeHorizontalForwardLocked()
-        val step = walkVelocityMps * dt
-        playerOffsetX = (playerOffsetX + fx * step).coerceIn(-6.8f, 6.8f)
-        playerOffsetZ = (playerOffsetZ + fz * step).coerceIn(-12.5f, 4.5f)
-        walkVelocityMps *= (1f - (dt * 3.8f)).coerceIn(0f, 1f)
     }
 
     fun setDisplayRotation(display: Display?) {
@@ -255,6 +301,11 @@ class ImuSensorDriver(context: Context) : SensorEventListener {
         (VrImuMath.computePitchRadFromGlBasis(activeGlBasis) * 180.0 / PI).toFloat()
     }
 
+    fun currentYawDeg(): Float = synchronized(lock) {
+        computeActiveBasisLocked(activeGlBasis)
+        (VrImuMath.computeYawRadFromGlBasis(activeGlBasis) * 180.0 / PI).toFloat()
+    }
+
     /**
      * Writes the current head orientation quaternion [x, y, z, w] for real-time HRTF surround mixing.
      * Derived directly from the corrected 3D basis (zero gimbal lock, zero roll clamp).
@@ -285,7 +336,6 @@ class ImuSensorDriver(context: Context) : SensorEventListener {
         val oz: Float
         val rx: Float; val ry: Float; val rz: Float
         synchronized(lock) {
-            advanceLocomotion()
             ox = playerOffsetX
             oy = playerOffsetY
             oz = playerOffsetZ
@@ -346,7 +396,7 @@ class ImuSensorDriver(context: Context) : SensorEventListener {
         when (event.sensor.type) {
             Sensor.TYPE_STEP_DETECTOR -> {
                 synchronized(lock) {
-                    if (!coasterRideMode) {
+                    if (!coasterRideMode && !walkInputSuppressed) {
                         walkVelocityMps = (walkVelocityMps + 1.9f).coerceAtMost(3.4f)
                     }
                 }
@@ -356,7 +406,7 @@ class ImuSensorDriver(context: Context) : SensorEventListener {
                 val ay = event.values.getOrNull(1) ?: 0f
                 val nowNs = System.nanoTime()
                 synchronized(lock) {
-                    if (!coasterRideMode && abs(ay) > 2.2f && nowNs - lastStepPulseNs > 280_000_000L) {
+                    if (!coasterRideMode && !walkInputSuppressed && abs(ay) > 2.2f && nowNs - lastStepPulseNs > 280_000_000L) {
                         lastStepPulseNs = nowNs
                         walkVelocityMps = (walkVelocityMps + 1.35f).coerceAtMost(2.8f)
                     }
@@ -390,6 +440,8 @@ class ImuSensorDriver(context: Context) : SensorEventListener {
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
 
     companion object {
+        const val AUTO_WALK_SPEED_MPS = 1.1f
+
         fun wrapDeg(deg: Float): Float {
             var v = deg
             while (v > 180f) v -= 360f

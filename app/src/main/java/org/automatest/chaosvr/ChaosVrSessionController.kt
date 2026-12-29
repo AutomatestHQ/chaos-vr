@@ -5,6 +5,7 @@ import org.automatest.chaosvr.copilot.CommandReceipt
 import org.automatest.chaosvr.copilot.DadCopilotCommandRouter
 import org.automatest.chaosvr.depth.DepthRuntimeController
 import org.automatest.chaosvr.gl.StereoWorldScene
+import org.automatest.chaosvr.media.CardooInputRouter
 import org.automatest.chaosvr.media.ChaosPillar
 import org.automatest.chaosvr.media.CinemaPlayerController
 import org.automatest.chaosvr.media.CinemaPreferencesState
@@ -53,6 +54,10 @@ class ChaosVrSessionController {
     var diegeticMenuOpen: Boolean = false
         private set
     var diegeticSelectedSlot: Int = 0
+        private set
+    var deckPage: Int = CardooInputRouter.DECK_PAGE_CONTROL
+        private set
+    var autoWalkEnabled: Boolean = false
         private set
     var companionConfig: CompanionPairingConfig? = null
         private set
@@ -130,6 +135,9 @@ class ChaosVrSessionController {
     fun selectWorld(slug: String) {
         if (StereoWorldScene.ALL_THEMES.any { it.slug == slug }) {
             activeWorld = slug
+            if (!isAutoWalkAllowed()) {
+                autoWalkEnabled = false
+            }
         }
     }
 
@@ -155,12 +163,15 @@ class ChaosVrSessionController {
 
     fun exitVrMode() {
         isVrMode = false
+        autoWalkEnabled = false
         remotePlayActive = false
         parentDrawerOpen = false
+        closeDiegeticMenu()
         touchShield.lock()
     }
 
     fun openParentDrawer() {
+        autoWalkEnabled = false
         parentDrawerOpen = true
     }
 
@@ -173,6 +184,8 @@ class ChaosVrSessionController {
         if (activeWorld != RestTimerPolicy.REST_SANCTUARY_WORLD) {
             preRestWorld = activeWorld
         }
+        autoWalkEnabled = false
+        closeDiegeticMenu()
         remotePlayActive = false
         restTimer.parentTriggerRest()
         activeWorld = RestTimerPolicy.REST_SANCTUARY_WORLD
@@ -245,7 +258,12 @@ class ChaosVrSessionController {
             when (command) {
                 "comfort.set_ipd" -> setKidIpdMm(arg.toFloat())
                 "comfort.set_parallax" -> setParallaxDeg(arg.toFloat())
-                "world.switch" -> activeWorld = arg
+                "world.switch" -> {
+                    activeWorld = arg
+                    if (!isAutoWalkAllowed()) {
+                        autoWalkEnabled = false
+                    }
+                }
                 "safety.trigger_rest" -> triggerRestBreak()
                 "safety.end_session" -> restTimer.parentEndSession()
             }
@@ -279,12 +297,16 @@ class ChaosVrSessionController {
                 }
             }
         }
+        if (!isAutoWalkAllowed()) {
+            autoWalkEnabled = false
+        }
     }
 
     fun selectExperience(id: String) {
         val exp = ExperienceCatalog.byId(id)
         activeExperienceId = exp.id
         activePillar = ChaosPillar.EXPERIENCE
+        autoWalkEnabled = false
         if (exp.isBuiltInProcedural) {
             activeWorld = ExperienceCatalog.PROCEDURAL_COASTER_ID
         } else {
@@ -296,6 +318,7 @@ class ChaosVrSessionController {
     fun selectCustomExperience(id: String, stereoMode: CinemaStereoMode) {
         activeExperienceId = id
         activePillar = ChaosPillar.EXPERIENCE
+        autoWalkEnabled = false
         activeWorld = ExperienceCatalog.PLAYER_360_WORLD_SLUG
         cinemaStereoMode = stereoMode
     }
@@ -346,12 +369,71 @@ class ChaosVrSessionController {
 
     fun toggleDiegeticMenu(): Boolean {
         diegeticMenuOpen = !diegeticMenuOpen
+        if (!diegeticMenuOpen) {
+            deckPage = CardooInputRouter.DECK_PAGE_CONTROL
+        }
         return diegeticMenuOpen
     }
 
     fun closeDiegeticMenu() {
         diegeticMenuOpen = false
+        deckPage = CardooInputRouter.DECK_PAGE_CONTROL
     }
+
+    fun setDeckPage(page: Int): Int {
+        deckPage = page.coerceIn(0, CardooInputRouter.DECK_PAGE_COUNT - 1)
+        return deckPage
+    }
+
+    fun nextDeckPage(): Int {
+        deckPage = (deckPage + 1) % CardooInputRouter.DECK_PAGE_COUNT
+        return deckPage
+    }
+
+    fun prevDeckPage(): Int {
+        deckPage = (deckPage + CardooInputRouter.DECK_PAGE_COUNT - 1) % CardooInputRouter.DECK_PAGE_COUNT
+        return deckPage
+    }
+
+    fun isAutoWalkAllowed(): Boolean =
+        activePillar == ChaosPillar.LOOK &&
+            activeWorld != ExperienceCatalog.PROCEDURAL_COASTER_ID &&
+            activeWorld != CINEMA_WORLD_SLUG &&
+            activeWorld != ExperienceCatalog.PLAYER_360_WORLD_SLUG &&
+            activeWorld != org.automatest.chaosvr.safety.RestTimerPolicy.REST_SANCTUARY_WORLD &&
+            !cinemaPlaying &&
+            !parentDrawerOpen &&
+            restTimer.mode == org.automatest.chaosvr.safety.RestMode.ACTIVE
+
+    fun setAutoWalkEnabled(enabled: Boolean): Boolean {
+        autoWalkEnabled = enabled && isAutoWalkAllowed()
+        return autoWalkEnabled
+    }
+
+    fun toggleAutoWalk(): Boolean = setAutoWalkEnabled(!autoWalkEnabled)
+
+    /**
+     * Closes the Control Deck and stops auto-walk whenever a mandatory rest/cap break is active
+     * (including automatic transitions from sessionTickRunnable).
+     */
+    fun enforceRestStateGuards(): Boolean {
+        if (restTimer.mode == org.automatest.chaosvr.safety.RestMode.ACTIVE) return false
+        val changed = diegeticMenuOpen || autoWalkEnabled
+        closeDiegeticMenu()
+        autoWalkEnabled = false
+        return changed
+    }
+
+    fun snapshotDeckRenderState(): CardooInputRouter.DeckRenderState =
+        CardooInputRouter.DeckRenderState(
+            page = deckPage,
+            activePillar = activePillar,
+            immersiveFullscreen = cinemaImmersiveFullscreen,
+            autoWalkEnabled = autoWalkEnabled && isAutoWalkAllowed(),
+            cinemaStereoLabel = cinemaStereoMode.label,
+            reclineEnabled = cinemaReclineMode,
+            cinemaPlaying = cinemaPlaying,
+        )
 
     fun selectDiegeticSlot(slot: Int) {
         diegeticSelectedSlot = slot.coerceIn(0, 4)
@@ -571,9 +653,13 @@ class ChaosVrSessionController {
     }
 
     fun updateCinemaPlayback(playing: Boolean, title: String?, channels: Int) {
+        val wasPlaying = cinemaPlaying
         cinemaPlaying = playing
         cinemaNowPlaying = title
         cinemaChannels = channels
+        if (playing || wasPlaying || activePillar != ChaosPillar.LOOK) {
+            autoWalkEnabled = false
+        }
     }
 
     /**
@@ -581,6 +667,7 @@ class ChaosVrSessionController {
      * menu, and exits black-screen VR mode back to KidHub. Returns true if VR mode was exited.
      */
     fun recoverFromPlaybackError(): Boolean {
+        autoWalkEnabled = false
         remotePlayActive = false
         val wasVr = isVrMode
         cinemaPlaying = false

@@ -1,13 +1,21 @@
 // SPDX-License-Identifier: MIT
 package org.automatest.chaosvr.gl
 
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
 import android.graphics.SurfaceTexture
+import android.graphics.Typeface
 import android.opengl.GLES11Ext
 import android.opengl.GLES30
 import android.opengl.GLSurfaceView
+import android.opengl.GLUtils
 import android.opengl.Matrix
 import android.view.Surface
 import org.automatest.chaosvr.media.CardooInputRouter
+import org.automatest.chaosvr.media.ChaosPillar
 import org.automatest.chaosvr.media.CinemaStereoMode
 import org.automatest.chaosvr.media.ExperienceCatalog
 import org.automatest.chaosvr.optics.KidIpdController
@@ -18,8 +26,10 @@ import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
+import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.sqrt
@@ -50,16 +60,32 @@ class ChaosVrGlRenderer(
     var onSpriteDissolved: ((totalDissolved: Int) -> Unit)? = null
     var onCinemaSurfaceReady: ((Surface) -> Unit)? = null
     var onGazeRecenterTriggered: (() -> Unit)? = null
+    var onDeckTileActivated: ((tileId: Int) -> Unit)? = null
+    var onDeckOpenedByNadir: (() -> Unit)? = null
+    var onDeckDismissedByHeadShake: (() -> Unit)? = null
 
     @Volatile var gazeRecenterEnabled: Boolean = false
     @Volatile var gazeRecenterSuppressed: Boolean = false
     private val pendingGazeReset = AtomicBoolean(false)
     private val gazeRecenterTracker = CardooInputRouter.GazeRecenterDwellTracker()
+    private val nadirDeckTracker = CardooInputRouter.GazeRecenterDwellTracker(
+        enterPitchDeg = CardooInputRouter.DECK_NADIR_PITCH_DEG,
+        exitPitchDeg = CardooInputRouter.DECK_NADIR_EXIT_PITCH_DEG,
+        dwellMs = CardooInputRouter.DECK_NADIR_DWELL_MS,
+    )
+    private val deckDwellTracker = CardooInputRouter.DeckDwellTracker()
+    private val headShakeDetector = CardooInputRouter.HeadShakeDismissDetector()
     @Volatile private var gazeRecenterProgress: Float = 0f
 
     fun resetGazeRecenter() {
         pendingGazeReset.set(true)
         gazeRecenterProgress = 0f
+    }
+
+    fun showToast(text: String) {
+        if (text.isBlank()) return
+        pendingToastText.set(text)
+        toastStartNs = System.nanoTime()
     }
 
     @Volatile var cinemaStereoMode: CinemaStereoMode = CinemaStereoMode.REALTIME_2D_TO_3D
@@ -72,8 +98,10 @@ class ChaosVrGlRenderer(
     @Volatile var cinemaPlayingVideo: Boolean = false
     @Volatile var cinemaImmersiveFullscreen: Boolean = false
     @Volatile var diegeticMenuOpen: Boolean = false
-    @Volatile var gazedDiegeticSlot: Int = 0
+    @Volatile var deckState: CardooInputRouter.DeckRenderState = CardooInputRouter.DeckRenderState()
+    @Volatile var gazedDeckTile: Int = -1
         private set
+    @Volatile private var deckDwellProgress: Float = 0f
     @Volatile var gazedVoxelHit: VoxelHit? = null
         private set
     private var voxelSandbox: VoxelSandboxGrid? = null
@@ -81,8 +109,101 @@ class ChaosVrGlRenderer(
     private var voxelVertCount = 0
     private var highlightCubeVbo = 0
     private var highlightCubeVertCount = 0
-    private var diegeticOrbVbo = 0
-    private var diegeticOrbVertCount = 0
+    private var deckProgram = 0
+    private var deckVbo = 0
+    private var deckVertCount = 0
+    private var deckTexId = 0
+    private var deckBitmap: Bitmap? = null
+    private var deckCanvas: Canvas? = null
+    private var lastUploadedDeckState: CardooInputRouter.DeckRenderState? = null
+    private var lastUploadedGazedTile: Int = -2
+    private var wasDeckOpen = false
+    private var deckAnchorX = 0f
+    private var deckAnchorY = 0f
+    private var deckAnchorZ = 0f
+    private var deckAnchorYawRad = 0f
+    private var deckCoasterRelYawRad = 0f
+    private var deckCoasterCartYawRad = 0f
+    private var deckGazedRect = floatArrayOf(-1f, -1f, -1f, -1f)
+
+    private var toastVbo = 0
+    private var toastVertCount = 0
+    private var toastTexId = 0
+    private var toastBitmap: Bitmap? = null
+    private var toastCanvas: Canvas? = null
+    private val pendingToastText = AtomicReference<String?>(null)
+    @Volatile private var toastStartNs = 0L
+    private var toastHasTexture = false
+
+    // Pre-allocated Paint / RectF objects reused across state-change redraws (zero per-frame allocs).
+    private val deckRect = RectF()
+    private val deckBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#0F172A") }
+    private val deckTilePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#162033") }
+    private val deckActiveTilePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#1E293B") }
+    private val deckCtaPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#3C8527") }
+    private val deckBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 2f
+        color = Color.parseColor("#64748B")
+    }
+    private val deckWhiteBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 2f
+        color = Color.parseColor("#FFFFFF")
+    }
+    private val deckDangerAccentPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#C4162A") }
+    private val deckHeaderBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 2f
+        color = Color.parseColor("#334155")
+    }
+    private val deckGazeBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 4f
+        color = Color.parseColor("#4ADE32")
+    }
+    private val deckHeaderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#FFFFFF")
+        textSize = 34f
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        textAlign = Paint.Align.LEFT
+    }
+    private val deckHintPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#CBD5E1")
+        textSize = 34f
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        textAlign = Paint.Align.RIGHT
+    }
+    private val deckTitlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#FFFFFF")
+        textSize = 34f
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        textAlign = Paint.Align.CENTER
+    }
+    private val deckSubPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#CBD5E1")
+        textSize = 34f
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        textAlign = Paint.Align.CENTER
+    }
+    private val toastRect = RectF()
+    private val toastBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#0F172A") }
+    private val toastStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 2f
+        color = Color.parseColor("#64748B")
+    }
+    private val toastAccentPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#4ADE32") }
+    private val toastTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#FFFFFF")
+        textSize = 36f
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        textAlign = Paint.Align.CENTER
+    }
+    private val deckHitUv = FloatArray(2)
+    private val headViewTmp = FloatArray(16)
+    private val headPos = FloatArray(3)
+    private val headFwd = FloatArray(3)
     private var sphere360Vbo = 0
     private var sphere360VertCount = 0
     private var hemi180Vbo = 0
@@ -252,6 +373,7 @@ class ChaosVrGlRenderer(
         prewarpProgram = buildProgram(HUD_VERT, PREWARP_FRAG)
         cinemaOesProgram = buildProgram(CINEMA_OES_VERT, CINEMA_OES_FRAG)
         cinemaScreenProgram = buildProgram(CINEMA_SCREEN_VERT, CINEMA_SCREEN_FRAG)
+        deckProgram = buildProgram(DECK_VERT, DECK_FRAG)
 
         skyVbo = uploadFloatArray(floatArrayOf(-1f, -1f, 3f, -1f, -1f, 3f))
         hudVbo = uploadFloatArray(floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, -1f, 1f, 1f, -1f, 1f))
@@ -270,9 +392,7 @@ class ChaosVrGlRenderer(
         val hiVerts = StereoWorldScene.buildPlayerBlockMesh(Rgb(0.29f, 0.87f, 0.20f), 0.95f, size = 1.06f)
         highlightCubeVbo = uploadFloatArray(hiVerts)
         highlightCubeVertCount = hiVerts.size / StereoWorldScene.FLOATS_PER_VERTEX
-        val orbVerts = StereoWorldScene.buildPlayerBlockMesh(Rgb(1f, 1f, 1f), 0.95f, size = 0.28f)
-        diegeticOrbVbo = uploadFloatArray(orbVerts)
-        diegeticOrbVertCount = orbVerts.size / StereoWorldScene.FLOATS_PER_VERTEX
+        setupDeckAndToastResources()
         val maxTexBuf = IntArray(1)
         GLES30.glGetIntegerv(GLES30.GL_MAX_TEXTURE_SIZE, maxTexBuf, 0)
         if (maxTexBuf[0] > 0) {
@@ -341,19 +461,7 @@ class ChaosVrGlRenderer(
         val frameBlend = computeVideoFrameBlend(nowNs)
         val fadeFrac = computeWorldFade(nowNs)
         val walkVig = computeWalkVignette(nowNs)
-        val resetRequested = pendingGazeReset.getAndSet(false)
-        val gazeSnap = if (resetRequested || !vrStereoMode || diegeticMenuOpen || gazeRecenterSuppressed || !gazeRecenterEnabled) {
-            gazeRecenterTracker.reset()
-            CardooInputRouter.GazeRecenterSnapshot(false, 0f, false)
-        } else {
-            gazeRecenterTracker.update(true, imuDriver.currentPitchDeg(), nowNs / 1_000_000L)
-        }
-        gazeRecenterProgress = if (gazeSnap.active) gazeSnap.progress else 0f
-        if (gazeSnap.triggered && !gazeRecenterSuppressed && !pendingGazeReset.get()) {
-            imuDriver.recenterYawOnly()
-            triggerFeedbackCue(CardooInputRouter.FeedbackCueKind.RECENTER)
-            onGazeRecenterTriggered?.invoke()
-        }
+        updateHeadGesturesAndDeckState(nowNs, timeS)
         val theme = currentScene.theme
         GLES30.glViewport(0, 0, surfaceWidth, surfaceHeight)
         GLES30.glClearColor(theme.fogColor.r, theme.fogColor.g, theme.fogColor.b, 1f)
@@ -526,9 +634,10 @@ class ChaosVrGlRenderer(
         // Dedicated 360/VR180 spherical playback skips theater geometry entirely for max immersion & FPS.
         if (activeWorldSlug == ExperienceCatalog.PLAYER_360_WORLD_SLUG) {
             drawSphericalExperience(eyeOffsetM, timeS, frameBlend)
-            if (diegeticMenuOpen) drawDiegeticSwitcherRing(timeS, eyeOffsetM)
+            if (diegeticMenuOpen) drawControlDeck()
             if (showReticle) {
-                drawEyeOverlay(gazeHot = diegeticMenuOpen)
+                drawFloatingToast(aspect, fovDeg, eyeOffsetM)
+                drawEyeOverlay(gazeHot = diegeticMenuOpen && gazedDeckTile >= 0)
                 if (gazeRecenterProgress > 0.001f) drawGazeRecenterRing(gazeRecenterProgress, aspect)
                 val cueAlpha = computeFeedbackCueAlpha(System.nanoTime())
                 if (cueAlpha > 0.005f) drawPeripheralCue(cueAlpha)
@@ -546,9 +655,10 @@ class ChaosVrGlRenderer(
             GLES30.glDisable(GLES30.GL_DEPTH_TEST)
             drawCinemaScreen(eyeOffsetM, timeS, frameBlend, fullscreen = true)
             GLES30.glEnable(GLES30.GL_DEPTH_TEST)
-            if (diegeticMenuOpen) drawDiegeticSwitcherRing(timeS, eyeOffsetM)
+            if (diegeticMenuOpen) drawControlDeck()
             if (showReticle) {
-                drawEyeOverlay(gazeHot = diegeticMenuOpen)
+                drawFloatingToast(aspect, fovDeg, eyeOffsetM)
+                drawEyeOverlay(gazeHot = diegeticMenuOpen && gazedDeckTile >= 0)
                 if (gazeRecenterProgress > 0.001f) drawGazeRecenterRing(gazeRecenterProgress, aspect)
                 val cueAlpha = computeFeedbackCueAlpha(System.nanoTime())
                 if (cueAlpha > 0.005f) drawPeripheralCue(cueAlpha)
@@ -746,14 +856,15 @@ class ChaosVrGlRenderer(
             GLES30.glDepthMask(true)
         }
 
-        // 3b. Optional pure-GL diegetic 3D switcher ring (zero Android 2D HUD)
+        // 3b. Curved 1024x512 Canvas-textured 3D Stereo Control Deck (zero per-frame allocs)
         if (diegeticMenuOpen) {
-            drawDiegeticSwitcherRing(timeS, eyeOffsetM)
+            drawControlDeck()
         }
 
-        // 4. Optional VR vignette + subtle gaze reticle + transient peripheral cue per eye
+        // 4. Optional VR vignette + subtle gaze reticle + floating 3D toast + transient cue per eye
         if (showReticle) {
-            drawEyeOverlay(gazeHot = gazingSpriteIndex >= 0 || gazedVoxelHit != null || diegeticMenuOpen)
+            drawFloatingToast(aspect, fovDeg, eyeOffsetM)
+            drawEyeOverlay(gazeHot = gazingSpriteIndex >= 0 || gazedVoxelHit != null || (diegeticMenuOpen && gazedDeckTile >= 0))
             if (gazeRecenterProgress > 0.001f) drawGazeRecenterRing(gazeRecenterProgress, aspect)
             val cueAlpha = computeFeedbackCueAlpha(System.nanoTime())
             if (cueAlpha > 0.005f) drawPeripheralCue(cueAlpha)
@@ -966,46 +1077,505 @@ class ChaosVrGlRenderer(
         GLES30.glEnable(GLES30.GL_DEPTH_TEST)
     }
 
-    private fun drawDiegeticSwitcherRing(timeS: Float, eyeOffsetM: Float) {
-        if (diegeticOrbVbo == 0 || diegeticOrbVertCount == 0) return
-        val dist = 2.6f
-        val yawAngles = floatArrayOf(-0.56f, -0.28f, 0.0f, 0.28f, 0.56f)
-        val mvpLoc = GLES30.glGetUniformLocation(worldProgram, "uMvp")
-        val modelLoc = GLES30.glGetUniformLocation(worldProgram, "uModel")
-        val pulseLoc = GLES30.glGetUniformLocation(worldProgram, "uPulse")
-        GLES30.glUseProgram(worldProgram)
-        GLES30.glDisable(GLES30.GL_DEPTH_TEST)
+    private fun setupDeckAndToastResources() {
+        releaseDeckResources(deleteGlHandles = false)
+        val deckVerts = buildCurvedDeckMesh()
+        deckVbo = uploadFloatArray(deckVerts)
+        deckVertCount = deckVerts.size / 5
 
-        var bestSlot = 0
-        var bestDot = -2f
-        for (i in yawAngles.indices) {
-            val a = yawAngles[i]
-            val ox = camPos[0] + sin(a) * dist
-            val oy = camPos[1] - 0.55f + sin(timeS * 2.5f + i) * 0.04f
-            val oz = camPos[2] - cos(a) * dist
-            if (eyeOffsetM <= 0f) {
-                val vx = ox - camPos[0]; val vy = oy - camPos[1]; val vz = oz - camPos[2]
-                val vl = sqrt(vx * vx + vy * vy + vz * vz).coerceAtLeast(1e-4f)
-                val dot = (vx * camForward[0] + vy * camForward[1] + vz * camForward[2]) / vl
-                if (dot > bestDot) {
-                    bestDot = dot
-                    bestSlot = i
+        val hw = 0.45f
+        val hh = 0.084375f // Exact 512:96 aspect ratio at z=-2.0m.
+        val yc = -0.36f
+        val zt = -2.0f
+        val toastVerts = floatArrayOf(
+            -hw, yc - hh, zt, 0f, 0f,
+            hw, yc - hh, zt, 1f, 0f,
+            hw, yc + hh, zt, 1f, 1f,
+            -hw, yc - hh, zt, 0f, 0f,
+            hw, yc + hh, zt, 1f, 1f,
+            -hw, yc + hh, zt, 0f, 1f,
+        )
+        toastVbo = uploadFloatArray(toastVerts)
+        toastVertCount = toastVerts.size / 5
+
+        val db = Bitmap.createBitmap(
+            CardooInputRouter.DECK_TEX_WIDTH,
+            CardooInputRouter.DECK_TEX_HEIGHT,
+            Bitmap.Config.ARGB_8888,
+        )
+        val dc = Canvas(db)
+        deckBitmap = db
+        deckCanvas = dc
+        drawDeckBitmap(dc, deckState, -1)
+
+        val tb = Bitmap.createBitmap(
+            CardooInputRouter.TOAST_TEX_WIDTH,
+            CardooInputRouter.TOAST_TEX_HEIGHT,
+            Bitmap.Config.ARGB_8888,
+        )
+        val tc = Canvas(tb)
+        toastBitmap = tb
+        toastCanvas = tc
+
+        val texIds = IntArray(2)
+        GLES30.glGenTextures(2, texIds, 0)
+        deckTexId = texIds[0]
+        toastTexId = texIds[1]
+
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, deckTexId)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, db, 0)
+        lastUploadedDeckState = deckState
+        lastUploadedGazedTile = -1
+
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, toastTexId)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, tb, 0)
+        toastHasTexture = false
+    }
+
+    private fun releaseDeckResources(deleteGlHandles: Boolean) {
+        if (deleteGlHandles) {
+            if (deckVbo != 0) GLES30.glDeleteBuffers(1, intArrayOf(deckVbo), 0)
+            if (toastVbo != 0) GLES30.glDeleteBuffers(1, intArrayOf(toastVbo), 0)
+            if (deckTexId != 0) GLES30.glDeleteTextures(1, intArrayOf(deckTexId), 0)
+            if (toastTexId != 0) GLES30.glDeleteTextures(1, intArrayOf(toastTexId), 0)
+        }
+        deckVbo = 0
+        toastVbo = 0
+        deckTexId = 0
+        toastTexId = 0
+        deckBitmap?.recycle()
+        toastBitmap?.recycle()
+        deckBitmap = null
+        deckCanvas = null
+        toastBitmap = null
+        toastCanvas = null
+        lastUploadedDeckState = null
+        lastUploadedGazedTile = -2
+        deckDwellProgress = 0f
+        deckGazedRect[0] = -1f; deckGazedRect[1] = -1f
+        deckGazedRect[2] = -1f; deckGazedRect[3] = -1f
+        toastHasTexture = false
+    }
+
+    private fun updateHeadGesturesAndDeckState(nowNs: Long, timeS: Float) {
+        val nowMs = nowNs / 1_000_000L
+        val resetRequested = pendingGazeReset.getAndSet(false)
+        // Advance locomotion strictly once per rendered frame before either stereo eye computes view matrices.
+        imuDriver.advanceLocomotionFrame()
+
+        // Update floating toast texture once per new message (zero allocation).
+        val newToast = pendingToastText.getAndSet(null)
+        if (newToast != null) {
+            val tb = toastBitmap
+            val tc = toastCanvas
+            if (tb != null && tc != null && toastTexId != 0) {
+                drawToastBitmap(tc, newToast)
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, toastTexId)
+                GLUtils.texSubImage2D(GLES30.GL_TEXTURE_2D, 0, 0, 0, tb)
+                toastHasTexture = true
+            }
+        }
+
+        if (resetRequested || !vrStereoMode || gazeRecenterSuppressed) {
+            gazeRecenterTracker.reset()
+            nadirDeckTracker.reset()
+            headShakeDetector.reset()
+            deckDwellTracker.reset()
+            gazeRecenterProgress = 0f
+            deckDwellProgress = 0f
+            gazedDeckTile = -1
+            wasDeckOpen = diegeticMenuOpen
+            return
+        }
+
+        val theme = currentScene.theme
+        val (hx, hy, hz) = theme.cameraHome
+        val onCoaster = activeWorldSlug == ProceduralCoasterScene.SLUG
+        val coasterPose = if (onCoaster) ProceduralCoasterScene.sampleTrack(coasterProgress) else null
+        if (coasterPose != null) {
+            imuDriver.computeCoasterViewMatrix(headViewTmp, headPos, headFwd, coasterPose, 0f)
+        } else if (activeWorldSlug == ExperienceCatalog.PLAYER_360_WORLD_SLUG) {
+            imuDriver.computeViewMatrix(headViewTmp, headPos, headFwd, 0f, 0f, 0f, 0f, timeS)
+        } else {
+            imuDriver.computeViewMatrix(headViewTmp, headPos, headFwd, hx, hy, hz, 0f, timeS)
+        }
+        val pitchDeg = imuDriver.currentPitchDeg()
+        val yawDeg = imuDriver.currentYawDeg()
+
+        if (diegeticMenuOpen) {
+            gazeRecenterTracker.reset()
+            nadirDeckTracker.reset()
+            gazeRecenterProgress = 0f
+            if (!wasDeckOpen) {
+                wasDeckOpen = true
+                deckAnchorX = headPos[0]
+                deckAnchorY = headPos[1] + CardooInputRouter.DECK_Y_OFFSET_M
+                deckAnchorZ = headPos[2]
+                if (coasterPose != null) {
+                    deckCoasterCartYawRad = CardooInputRouter.computeDeckAnchorYawRad(coasterPose.fx, coasterPose.fz)
+                    deckCoasterRelYawRad = -(yawDeg * PI / 180.0).toFloat()
+                    deckAnchorYawRad = deckCoasterCartYawRad + deckCoasterRelYawRad
+                } else {
+                    deckAnchorYawRad = CardooInputRouter.computeDeckAnchorYawRad(
+                        headFwd[0],
+                        headFwd[2],
+                        fallbackYawRad = -(yawDeg * PI / 180.0).toFloat(),
+                    )
+                }
+                deckDwellTracker.reset()
+                headShakeDetector.reset()
+            } else if (coasterPose != null) {
+                // Keep Deck origin and heading attached to the moving coaster cart around 360-degree curves.
+                deckAnchorX = headPos[0]
+                deckAnchorY = headPos[1] + CardooInputRouter.DECK_Y_OFFSET_M
+                deckAnchorZ = headPos[2]
+                deckCoasterCartYawRad = CardooInputRouter.computeDeckAnchorYawRad(
+                    coasterPose.fx,
+                    coasterPose.fz,
+                    fallbackYawRad = deckCoasterCartYawRad,
+                )
+                deckAnchorYawRad = deckCoasterCartYawRad + deckCoasterRelYawRad
+            }
+            if (headShakeDetector.update(true, yawDeg, nowMs)) {
+                deckDwellTracker.reset()
+                gazedDeckTile = -1
+                deckDwellProgress = 0f
+                onDeckDismissedByHeadShake?.invoke()
+                return
+            }
+            val state = deckState
+            val hit = CardooInputRouter.raycastCurvedDeckUv(
+                rayOriginX = headPos[0],
+                rayOriginY = headPos[1],
+                rayOriginZ = headPos[2],
+                rayDirX = headFwd[0],
+                rayDirY = headFwd[1],
+                rayDirZ = headFwd[2],
+                anchorX = deckAnchorX,
+                anchorY = deckAnchorY,
+                anchorZ = deckAnchorZ,
+                anchorYawRad = deckAnchorYawRad,
+                outUv = deckHitUv,
+            )
+            val hitTile = if (hit) CardooInputRouter.hitTestDeckUv(deckHitUv[0], deckHitUv[1], state.page) else -1
+            val dwellSnap = deckDwellTracker.update(true, hitTile, nowMs)
+            gazedDeckTile = dwellSnap.tileId
+            deckDwellProgress = dwellSnap.progress
+            if (state != lastUploadedDeckState || gazedDeckTile != lastUploadedGazedTile) {
+                val db = deckBitmap
+                val dc = deckCanvas
+                if (db != null && dc != null && deckTexId != 0) {
+                    drawDeckBitmap(dc, state, gazedDeckTile)
+                    GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, deckTexId)
+                    GLUtils.texSubImage2D(GLES30.GL_TEXTURE_2D, 0, 0, 0, db)
+                    lastUploadedDeckState = state
+                    lastUploadedGazedTile = gazedDeckTile
+                    val bounds = CardooInputRouter.tileBoundsById(gazedDeckTile, state.page)
+                    if (bounds != null) {
+                        deckGazedRect = bounds.toGlUvRect()
+                    } else {
+                        deckGazedRect[0] = -1f; deckGazedRect[1] = -1f
+                        deckGazedRect[2] = -1f; deckGazedRect[3] = -1f
+                    }
                 }
             }
-            val scale = if (i == gazedDiegeticSlot) 1.38f else 0.92f
-            Matrix.setIdentityM(modelMatrix, 0)
-            Matrix.translateM(modelMatrix, 0, ox, oy, oz)
-            Matrix.rotateM(modelMatrix, 0, timeS * 55f + i * 90f, 0f, 1f, 0f)
-            Matrix.scaleM(modelMatrix, 0, scale, scale, scale)
-            Matrix.multiplyMM(mvpMatrix, 0, viewMatrix, 0, modelMatrix, 0)
-            Matrix.multiplyMM(mvpMatrix, 0, projMatrix, 0, mvpMatrix, 0)
-            GLES30.glUniformMatrix4fv(mvpLoc, 1, false, mvpMatrix, 0)
-            GLES30.glUniformMatrix4fv(modelLoc, 1, false, modelMatrix, 0)
-            GLES30.glUniform1f(pulseLoc, if (i == gazedDiegeticSlot) 1.25f else 0.65f)
-            drawWorldVbo(diegeticOrbVbo, diegeticOrbVertCount)
+            if (dwellSnap.firedTileId >= 0) {
+                onDeckTileActivated?.invoke(dwellSnap.firedTileId)
+            }
+        } else {
+            wasDeckOpen = false
+            gazedDeckTile = -1
+            deckDwellProgress = 0f
+            deckDwellTracker.reset()
+            headShakeDetector.reset()
+            if (gazeRecenterEnabled) {
+                nadirDeckTracker.reset()
+                val gazeSnap = gazeRecenterTracker.update(true, pitchDeg, nowMs)
+                gazeRecenterProgress = if (gazeSnap.active) gazeSnap.progress else 0f
+                if (gazeSnap.triggered && !gazeRecenterSuppressed && !pendingGazeReset.get()) {
+                    imuDriver.recenterYawOnly()
+                    triggerFeedbackCue(CardooInputRouter.FeedbackCueKind.RECENTER)
+                    onGazeRecenterTriggered?.invoke()
+                }
+            } else {
+                gazeRecenterTracker.reset()
+                val nadirSnap = nadirDeckTracker.update(true, pitchDeg, nowMs)
+                gazeRecenterProgress = if (nadirSnap.active) nadirSnap.progress else 0f
+                if (nadirSnap.triggered && !gazeRecenterSuppressed && !pendingGazeReset.get()) {
+                    onDeckOpenedByNadir?.invoke()
+                }
+            }
         }
-        if (eyeOffsetM <= 0f) gazedDiegeticSlot = bestSlot
+    }
+
+    private fun drawControlDeck() {
+        if (deckVbo == 0 || deckVertCount == 0 || deckTexId == 0 || deckProgram == 0) return
+        Matrix.setIdentityM(modelMatrix, 0)
+        Matrix.translateM(modelMatrix, 0, deckAnchorX, deckAnchorY, deckAnchorZ)
+        Matrix.rotateM(modelMatrix, 0, (-deckAnchorYawRad * 180.0 / PI).toFloat(), 0f, 1f, 0f)
+        Matrix.multiplyMM(mvpMatrix, 0, viewMatrix, 0, modelMatrix, 0)
+        Matrix.multiplyMM(mvpMatrix, 0, projMatrix, 0, mvpMatrix, 0)
+
+        GLES30.glDisable(GLES30.GL_DEPTH_TEST)
+        GLES30.glUseProgram(deckProgram)
+        GLES30.glUniformMatrix4fv(GLES30.glGetUniformLocation(deckProgram, "uMvp"), 1, false, mvpMatrix, 0)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, deckTexId)
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(deckProgram, "uDeckTex"), 0)
+        GLES30.glUniform4f(
+            GLES30.glGetUniformLocation(deckProgram, "uGazedRect"),
+            deckGazedRect[0],
+            deckGazedRect[1],
+            deckGazedRect[2],
+            deckGazedRect[3],
+        )
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(deckProgram, "uDwellProgress"), deckDwellProgress)
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(deckProgram, "uAlpha"), 0.98f)
+        val stride = 5 * 4
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, deckVbo)
+        GLES30.glEnableVertexAttribArray(0)
+        GLES30.glVertexAttribPointer(0, 3, GLES30.GL_FLOAT, false, stride, 0)
+        GLES30.glEnableVertexAttribArray(1)
+        GLES30.glVertexAttribPointer(1, 2, GLES30.GL_FLOAT, false, stride, 12)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, deckVertCount)
+        GLES30.glDisableVertexAttribArray(0)
+        GLES30.glDisableVertexAttribArray(1)
         GLES30.glEnable(GLES30.GL_DEPTH_TEST)
+    }
+
+    private fun drawFloatingToast(aspect: Float, fovDeg: Float, eyeOffsetM: Float) {
+        if (!toastHasTexture || toastStartNs == 0L || toastVbo == 0 || toastTexId == 0 || deckProgram == 0) return
+        val elapsedMs = (System.nanoTime() - toastStartNs) / 1_000_000L
+        val alpha = CardooInputRouter.computeFeedbackCueAlpha(elapsedMs, CardooInputRouter.DECK_TOAST_DURATION_MS)
+        if (alpha <= 0.005f) return
+
+        // Proper stereo convergence at z=-2.0m; lift above Deck header while Deck is open to avoid Row 2 occlusion.
+        Matrix.perspectiveM(headViewTmp, 0, fovDeg, aspect, 0.15f, 20f)
+        val toastYShift = if (diegeticMenuOpen) 0.96f else 0f
+        Matrix.translateM(headViewTmp, 0, -eyeOffsetM, toastYShift, 0f)
+        GLES30.glDisable(GLES30.GL_DEPTH_TEST)
+        GLES30.glUseProgram(deckProgram)
+        GLES30.glUniformMatrix4fv(GLES30.glGetUniformLocation(deckProgram, "uMvp"), 1, false, headViewTmp, 0)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, toastTexId)
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(deckProgram, "uDeckTex"), 0)
+        GLES30.glUniform4f(GLES30.glGetUniformLocation(deckProgram, "uGazedRect"), -1f, -1f, -1f, -1f)
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(deckProgram, "uDwellProgress"), 0f)
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(deckProgram, "uAlpha"), alpha)
+        val stride = 5 * 4
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, toastVbo)
+        GLES30.glEnableVertexAttribArray(0)
+        GLES30.glVertexAttribPointer(0, 3, GLES30.GL_FLOAT, false, stride, 0)
+        GLES30.glEnableVertexAttribArray(1)
+        GLES30.glVertexAttribPointer(1, 2, GLES30.GL_FLOAT, false, stride, 12)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, toastVertCount)
+        GLES30.glDisableVertexAttribArray(0)
+        GLES30.glDisableVertexAttribArray(1)
+        GLES30.glEnable(GLES30.GL_DEPTH_TEST)
+    }
+
+    private fun drawDeckBitmap(canvas: Canvas, state: CardooInputRouter.DeckRenderState, gazedTileId: Int) {
+        val w = CardooInputRouter.DECK_TEX_WIDTH.toFloat()
+        val h = CardooInputRouter.DECK_TEX_HEIGHT.toFloat()
+        canvas.drawColor(Color.TRANSPARENT, android.graphics.PorterDuff.Mode.CLEAR)
+        deckRect.set(4f, 4f, w - 4f, h - 4f)
+        canvas.drawRoundRect(deckRect, 20f, 20f, deckBgPaint)
+        canvas.drawRoundRect(deckRect, 20f, 20f, deckHeaderBorderPaint)
+
+        val pageLabel = if (state.page == CardooInputRouter.DECK_PAGE_LIBRARY) "PAGE 2/2" else "PAGE 1/2"
+        val hdrLeft = "CHAOS VR · $pageLabel"
+        val hdrRight = "GAZE 1.2s · SHAKE"
+        deckHeaderPaint.textScaleX = 1f
+        val hdrLMax = w * 0.48f - 30f
+        val hdrLM = deckHeaderPaint.measureText(hdrLeft)
+        if (hdrLM > hdrLMax && hdrLM > 0f) deckHeaderPaint.textScaleX = (hdrLMax / hdrLM).coerceIn(0.65f, 1f)
+        canvas.drawText(hdrLeft, 30f, 56f, deckHeaderPaint)
+        deckHeaderPaint.textScaleX = 1f
+
+        deckHintPaint.textScaleX = 1f
+        val hdrRMax = w * 0.48f - 30f
+        val hdrRM = deckHintPaint.measureText(hdrRight)
+        if (hdrRM > hdrRMax && hdrRM > 0f) deckHintPaint.textScaleX = (hdrRMax / hdrRM).coerceIn(0.65f, 1f)
+        canvas.drawText(hdrRight, w - 30f, 56f, deckHintPaint)
+        deckHintPaint.textScaleX = 1f
+
+        if (state.page == CardooInputRouter.DECK_PAGE_LIBRARY) {
+            deckRect.set(24f, 96f, w - 24f, 376f)
+            canvas.drawRoundRect(deckRect, 14f, 14f, deckTilePaint)
+            canvas.drawRoundRect(deckRect, 14f, 14f, deckBorderPaint)
+            deckTitlePaint.color = Color.parseColor("#FFFFFF")
+            deckTitlePaint.textSize = 34f
+            deckTitlePaint.textScaleX = 1f
+            canvas.drawText("LIBRARY BROWSER", w * 0.5f, 212f, deckTitlePaint)
+            deckSubPaint.color = Color.parseColor("#CBD5E1")
+            deckSubPaint.textSize = 34f
+            val subMsg = "Cycle 4 — Vol- or PAGE 1 returns"
+            val subMax = w - 88f
+            val subM = deckSubPaint.measureText(subMsg)
+            deckSubPaint.textScaleX = if (subM > subMax && subM > 0f) (subMax / subM).coerceIn(0.65f, 1f) else 1f
+            canvas.drawText(subMsg, w * 0.5f, 268f, deckSubPaint)
+            deckSubPaint.textScaleX = 1f
+            drawTile(canvas, CardooInputRouter.PAGE2_STUB_TILES[0], "◂ PAGE 1", null, active = false, cta = false, danger = false, gazed = gazedTileId == CardooInputRouter.DECK_TILE_BACK_PAGE1)
+            drawTile(canvas, CardooInputRouter.PAGE2_STUB_TILES[1], "✕ RESUME", null, active = false, cta = true, danger = false, gazed = gazedTileId == CardooInputRouter.DECK_TILE_P2_RESUME)
+            return
+        }
+
+        for (bounds in CardooInputRouter.PAGE1_TILES) {
+            val gazed = bounds.id == gazedTileId
+            when (bounds.id) {
+                CardooInputRouter.DECK_TILE_LOOK ->
+                    drawTile(canvas, bounds, "LOOK", if (state.activePillar == ChaosPillar.LOOK) "ACTIVE" else null, active = state.activePillar == ChaosPillar.LOOK, cta = state.activePillar == ChaosPillar.LOOK, danger = false, gazed = gazed)
+                CardooInputRouter.DECK_TILE_EXPERIENCE ->
+                    drawTile(canvas, bounds, "EXPERIENCE", if (state.activePillar == ChaosPillar.EXPERIENCE) "ACTIVE" else null, active = state.activePillar == ChaosPillar.EXPERIENCE, cta = state.activePillar == ChaosPillar.EXPERIENCE, danger = false, gazed = gazed)
+                CardooInputRouter.DECK_TILE_CINEMA ->
+                    drawTile(canvas, bounds, "CINEMA", if (state.activePillar == ChaosPillar.CINEMA) "ACTIVE" else null, active = state.activePillar == ChaosPillar.CINEMA, cta = state.activePillar == ChaosPillar.CINEMA, danger = false, gazed = gazed)
+                CardooInputRouter.DECK_TILE_PAGE_LIBRARY ->
+                    drawTile(canvas, bounds, "PAGE 2:", "LIBRARY ▸", active = false, cta = false, danger = false, gazed = gazed)
+                CardooInputRouter.DECK_TILE_SEEK_BACK ->
+                    drawTile(canvas, bounds, "◀ -15s", null, active = false, cta = false, danger = false, gazed = gazed)
+                CardooInputRouter.DECK_TILE_PLAY_PAUSE ->
+                    drawTile(canvas, bounds, if (state.cinemaPlaying) "PAUSE" else "PLAY", "PLAY / PAUSE", active = state.cinemaPlaying, cta = false, danger = false, gazed = gazed)
+                CardooInputRouter.DECK_TILE_SEEK_FWD ->
+                    drawTile(canvas, bounds, "+15s ▶", null, active = false, cta = false, danger = false, gazed = gazed)
+                CardooInputRouter.DECK_TILE_TOGGLE_IMMERSIVE ->
+                    drawTile(canvas, bounds, "HALL ↔ FULL 3D", if (state.immersiveFullscreen) "NOW: FULL 3D" else "NOW: HALL", active = state.immersiveFullscreen, cta = false, danger = false, gazed = gazed)
+                CardooInputRouter.DECK_TILE_AUTO_WALK ->
+                    drawTile(canvas, bounds, "AUTO-WALK", if (state.autoWalkEnabled) "ON" else "OFF", active = state.autoWalkEnabled, cta = false, danger = false, gazed = gazed)
+                CardooInputRouter.DECK_TILE_STEREO_MODE ->
+                    drawTile(canvas, bounds, "3D MODE", state.cinemaStereoLabel, active = false, cta = false, danger = false, gazed = gazed)
+                CardooInputRouter.DECK_TILE_RECLINE ->
+                    drawTile(canvas, bounds, "RECLINE", if (state.reclineEnabled) "ON" else "OFF", active = state.reclineEnabled, cta = false, danger = false, gazed = gazed)
+                CardooInputRouter.DECK_TILE_RECENTER ->
+                    drawTile(canvas, bounds, "RECENTER", null, active = false, cta = false, danger = false, gazed = gazed)
+                CardooInputRouter.DECK_TILE_RESUME ->
+                    drawTile(canvas, bounds, "✕ RESUME", null, active = false, cta = true, danger = false, gazed = gazed)
+                CardooInputRouter.DECK_TILE_EXIT_VR ->
+                    drawTile(canvas, bounds, "EXIT VR", null, active = false, cta = false, danger = true, gazed = gazed)
+            }
+        }
+    }
+
+    private fun drawTile(
+        canvas: Canvas,
+        bounds: CardooInputRouter.DeckTileBounds,
+        line1: String,
+        line2: String?,
+        active: Boolean,
+        cta: Boolean,
+        danger: Boolean,
+        gazed: Boolean,
+    ) {
+        deckRect.set(bounds.leftPx, bounds.topPx, bounds.rightPx, bounds.bottomPx)
+        val fill = when {
+            cta -> deckCtaPaint
+            active || danger -> deckActiveTilePaint
+            else -> deckTilePaint
+        }
+        canvas.drawRoundRect(deckRect, 12f, 12f, fill)
+        if (danger) {
+            canvas.drawRoundRect(
+                bounds.leftPx + 1f,
+                bounds.topPx + 12f,
+                bounds.leftPx + 7f,
+                bounds.bottomPx - 12f,
+                3f,
+                3f,
+                deckDangerAccentPaint,
+            )
+        }
+        val border = when {
+            gazed -> deckGazeBorderPaint
+            danger -> deckWhiteBorderPaint
+            else -> deckBorderPaint
+        }
+        canvas.drawRoundRect(deckRect, 12f, 12f, border)
+
+        val cx = (bounds.leftPx + bounds.rightPx) * 0.5f
+        val cy = (bounds.topPx + bounds.bottomPx) * 0.5f
+        val maxW = (bounds.rightPx - bounds.leftPx) - 24f
+        deckTitlePaint.color = Color.parseColor("#FFFFFF")
+        deckTitlePaint.textSize = 34f
+        deckTitlePaint.textScaleX = 1f
+        val measured1 = deckTitlePaint.measureText(line1)
+        if (measured1 > maxW && measured1 > 0f) {
+            deckTitlePaint.textScaleX = (maxW / measured1).coerceIn(0.68f, 1f)
+        }
+        if (line2 == null) {
+            canvas.drawText(line1, cx, cy + deckTitlePaint.textSize * 0.34f, deckTitlePaint)
+        } else {
+            canvas.drawText(line1, cx, cy - 8f, deckTitlePaint)
+            // Never place luminous #4ADE32 text on #3C8527 CTA fill.
+            deckSubPaint.color = when {
+                cta -> Color.parseColor("#FFFFFF")
+                active -> Color.parseColor("#4ADE32")
+                else -> Color.parseColor("#CBD5E1")
+            }
+            deckSubPaint.textSize = 34f
+            deckSubPaint.textScaleX = 1f
+            val measured2 = deckSubPaint.measureText(line2)
+            if (measured2 > maxW && measured2 > 0f) {
+                deckSubPaint.textScaleX = (maxW / measured2).coerceIn(0.62f, 1f)
+            }
+            canvas.drawText(line2, cx, cy + 32f, deckSubPaint)
+        }
+        deckTitlePaint.textScaleX = 1f
+        deckSubPaint.textScaleX = 1f
+    }
+
+    private fun drawToastBitmap(canvas: Canvas, text: String) {
+        val w = CardooInputRouter.TOAST_TEX_WIDTH.toFloat()
+        val h = CardooInputRouter.TOAST_TEX_HEIGHT.toFloat()
+        canvas.drawColor(Color.TRANSPARENT, android.graphics.PorterDuff.Mode.CLEAR)
+        toastRect.set(4f, 4f, w - 4f, h - 4f)
+        canvas.drawRoundRect(toastRect, 18f, 18f, toastBgPaint)
+        canvas.drawRoundRect(toastRect, 18f, 18f, toastStrokePaint)
+        canvas.drawRoundRect(16f, 22f, 22f, h - 22f, 3f, 3f, toastAccentPaint)
+        val clipped = if (text.length > 26) text.take(25) + "…" else text
+        val maxW = w - 52f
+        toastTextPaint.textSize = 36f
+        toastTextPaint.textScaleX = 1f
+        val measured = toastTextPaint.measureText(clipped)
+        if (measured > maxW && measured > 0f) {
+            toastTextPaint.textScaleX = (maxW / measured).coerceIn(0.55f, 1f)
+        }
+        canvas.drawText(clipped, w * 0.5f + 6f, h * 0.5f + 12f, toastTextPaint)
+        toastTextPaint.textScaleX = 1f
+    }
+
+    private fun buildCurvedDeckMesh(): FloatArray {
+        val segments = 16
+        val radius = CardooInputRouter.DECK_RADIUS_M
+        val halfArc = CardooInputRouter.DECK_ARC_HALF_RAD
+        val halfH = CardooInputRouter.DECK_HEIGHT_M * 0.5f
+        val out = FloatArray(segments * 6 * 5)
+        var k = 0
+        for (i in 0 until segments) {
+            val u0 = i.toFloat() / segments.toFloat()
+            val u1 = (i + 1).toFloat() / segments.toFloat()
+            val a0 = -halfArc + (2f * halfArc) * u0
+            val a1 = -halfArc + (2f * halfArc) * u1
+            val x0 = sin(a0) * radius
+            val z0 = -cos(a0) * radius
+            val x1 = sin(a1) * radius
+            val z1 = -cos(a1) * radius
+
+            out[k++] = x0; out[k++] = -halfH; out[k++] = z0; out[k++] = u0; out[k++] = 0f
+            out[k++] = x1; out[k++] = -halfH; out[k++] = z1; out[k++] = u1; out[k++] = 0f
+            out[k++] = x1; out[k++] = halfH; out[k++] = z1; out[k++] = u1; out[k++] = 1f
+
+            out[k++] = x0; out[k++] = -halfH; out[k++] = z0; out[k++] = u0; out[k++] = 0f
+            out[k++] = x1; out[k++] = halfH; out[k++] = z1; out[k++] = u1; out[k++] = 1f
+            out[k++] = x0; out[k++] = halfH; out[k++] = z0; out[k++] = u0; out[k++] = 1f
+        }
+        return out
     }
 
     private fun buildSphereMesh(lonSegs: Int, latSegs: Int, fullSphere: Boolean): FloatArray {
@@ -1546,6 +2116,38 @@ out vec2 vUv;
 void main() {
     vUv = aUv;
     gl_Position = uMvp * vec4(aPos, 1.0);
+}"""
+
+        private const val DECK_VERT = """#version 300 es
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec2 aUv;
+uniform mat4 uMvp;
+out vec2 vUv;
+void main() {
+    vUv = aUv;
+    gl_Position = uMvp * vec4(aPos, 1.0);
+}"""
+
+        private const val DECK_FRAG = """#version 300 es
+precision mediump float;
+in vec2 vUv;
+uniform sampler2D uDeckTex;
+uniform vec4 uGazedRect;
+uniform float uDwellProgress;
+uniform float uAlpha;
+out vec4 outColor;
+void main() {
+    // Flip V to match Android Bitmap row 0 (top) mapped onto curved deck bottom-to-top UVs.
+    vec4 col = texture(uDeckTex, vec2(vUv.x, 1.0 - vUv.y));
+    if (uDwellProgress > 0.001 &&
+        vUv.x >= uGazedRect.x && vUv.x <= uGazedRect.z &&
+        vUv.y >= uGazedRect.y && vUv.y <= uGazedRect.y + 0.024) {
+        float fillX = mix(uGazedRect.x, uGazedRect.z, clamp(uDwellProgress, 0.0, 1.0));
+        vec3 barCol = (vUv.x <= fillX) ? vec3(0.290, 0.871, 0.196) : vec3(0.118, 0.161, 0.231);
+        outColor = vec4(barCol, uAlpha);
+        return;
+    }
+    outColor = vec4(col.rgb, col.a * uAlpha);
 }"""
 
         private const val CINEMA_SCREEN_FRAG = """#version 300 es

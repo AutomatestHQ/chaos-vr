@@ -20,6 +20,8 @@ class SafeRetroAudioEngine(
     fun playSpritePop() = playNotes(floatArrayOf(660f, 990f), 60)
     fun playWorldSwitch() = playNotes(floatArrayOf(392f, 523.25f), 50)
     fun playUnlockChime() = playNotes(floatArrayOf(440f, 554.37f, 659.25f), 65)
+    fun playDeckDismiss() = playNotes(floatArrayOf(440f, 330f), 55)
+    fun playDwellLock() = playNotes(floatArrayOf(587f, 880f), 55)
 
     private fun playNotes(freqs: FloatArray, noteMs: Int) {
         val sampleRate = DEFAULT_SAMPLE_RATE

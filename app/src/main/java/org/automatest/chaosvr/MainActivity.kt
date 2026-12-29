@@ -136,6 +136,7 @@ class MainActivity : Activity() {
     private var vrButtonDownMs = 0L
     private var lastVrTapUpMs = 0L
     private var vrWalkTriggered = false
+    private var lastSyncedDeckOpen = false
     private var resumePersistTicks = 0
     private var pendingScrubTargetMs: Long? = null
     private var pendingScrubUntilNs: Long = 0L
@@ -158,7 +159,7 @@ class MainActivity : Activity() {
             val heldMs = nowMs - vrButtonDownMs
             val unlocked = session.touchShield.onHoldTick(nowMs)
             // Keep VR 100% zero-HUD on brief taps/walks/recenter holds; show mono 5s Parent-Lock ring only past 1.85s.
-            if (session.isVrMode && heldMs >= 450L && heldMs < 650L && session.activePillar == ChaosPillar.LOOK && !vrWalkTriggered) {
+            if (session.isVrMode && !session.diegeticMenuOpen && session.restTimer.mode == RestMode.ACTIVE && heldMs >= 450L && heldMs < 650L && session.activePillar == ChaosPillar.LOOK && !vrWalkTriggered) {
                 vrWalkTriggered = true
                 imuDriver.walkForwardPulse(0.65f)
                 renderer.triggerWalkVignettePulse()
@@ -233,6 +234,7 @@ class MainActivity : Activity() {
                 if (isFinishing || isDestroyed || playbackEpoch.get() != stateEpoch) return@runOnUiThread
                 session.updateCinemaPlayback(playing, title, channels)
                 renderer.cinemaPlayingVideo = playing
+                syncDeckStateToRenderer()
                 syncKeepScreenOn()
                 if (playing && ::hubOverlay.isInitialized) {
                     hubOverlay.hideHint()
@@ -285,6 +287,37 @@ class MainActivity : Activity() {
                 runOnUiThread {
                     if (!isFinishing && !isDestroyed && ::audioEngine.isInitialized) {
                         audioEngine.playBeaconChime()
+                        renderer.showToast("RECENTERED")
+                    }
+                }
+            }
+            onDeckOpenedByNadir = {
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed &&
+                        session.isVrMode && !session.parentDrawerOpen &&
+                        session.restTimer.mode == RestMode.ACTIVE && !session.diegeticMenuOpen
+                    ) {
+                        session.toggleDiegeticMenu()
+                        syncDeckStateToRenderer()
+                        audioEngine.playBeaconChime()
+                        renderer.showToast("CONTROL DECK")
+                    }
+                }
+            }
+            onDeckDismissedByHeadShake = {
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed && session.diegeticMenuOpen) {
+                        session.closeDiegeticMenu()
+                        syncDeckStateToRenderer()
+                        audioEngine.playDeckDismiss()
+                        renderer.showToast("DECK CLOSED")
+                    }
+                }
+            }
+            onDeckTileActivated = { tileId ->
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed && session.diegeticMenuOpen) {
+                        activateDeckTile(tileId, viaDwell = true)
                     }
                 }
             }
@@ -462,9 +495,9 @@ class MainActivity : Activity() {
                 persistCurrentMovieResume()
                 if (moviePlayer.isPlaying()) moviePlayer.togglePlayPause()
                 session.closeDiegeticMenu()
-                renderer.diegeticMenuOpen = false
                 session.exitVrMode()
                 renderer.vrStereoMode = false
+                syncDeckStateToRenderer()
                 syncKeepScreenOn()
                 syncOverlays()
             },
@@ -557,6 +590,8 @@ class MainActivity : Activity() {
                 moviePlayer.togglePlayPause()
             }
         }
+        session.setAutoWalkEnabled(false)
+        syncDeckStateToRenderer()
         saveVoxelGrid()
         if (::renderer.isInitialized) {
             renderer.resetGazeRecenter()
@@ -612,10 +647,20 @@ class MainActivity : Activity() {
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        if (!session.isVrMode || session.parentDrawerOpen) {
+        if (!session.isVrMode || session.parentDrawerOpen || session.restTimer.mode != RestMode.ACTIVE) {
             return super.onKeyDown(keyCode, event)
         }
         val repeat = event?.repeatCount ?: 0
+        if (session.diegeticMenuOpen) {
+            val cmd = cardooDebouncer.routeKeyDown(
+                session.activePillar,
+                keyCode,
+                repeat,
+                System.currentTimeMillis(),
+                deckOpen = true,
+            )
+            return dispatchCardooKeyCommand(cmd, keyCode, event, repeat)
+        }
         val hasLongPress = CardooInputRouter.routeKeyLongPress(session.activePillar, keyCode) !=
             CardooInputRouter.CardooCommand.None
         if (hasLongPress) {
@@ -631,12 +676,13 @@ class MainActivity : Activity() {
             keyCode,
             repeat,
             System.currentTimeMillis(),
+            deckOpen = false,
         )
         return dispatchCardooKeyCommand(cmd, keyCode, event, repeat)
     }
 
     override fun onKeyLongPress(keyCode: Int, event: KeyEvent?): Boolean {
-        if (!session.isVrMode || session.parentDrawerOpen) {
+        if (!session.isVrMode || session.parentDrawerOpen || session.diegeticMenuOpen || session.restTimer.mode != RestMode.ACTIVE) {
             return super.onKeyLongPress(keyCode, event)
         }
         val cmd = CardooInputRouter.routeKeyLongPress(session.activePillar, keyCode)
@@ -653,7 +699,7 @@ class MainActivity : Activity() {
             return true
         }
         if (pendingLongPressKeys.remove(keyCode)) {
-            if (event?.isCanceled == true || !session.isVrMode || session.parentDrawerOpen) {
+            if (event?.isCanceled == true || !session.isVrMode || session.parentDrawerOpen || session.diegeticMenuOpen || session.restTimer.mode != RestMode.ACTIVE) {
                 return true
             }
             val cmd = cardooDebouncer.routeKeyDown(
@@ -661,6 +707,7 @@ class MainActivity : Activity() {
                 keyCode,
                 repeatCount = 0,
                 nowMs = System.currentTimeMillis(),
+                deckOpen = false,
             )
             return dispatchCardooKeyCommand(cmd, keyCode, event, repeat = 0)
         }
@@ -713,9 +760,41 @@ class MainActivity : Activity() {
             }
             CardooInputRouter.CardooCommand.ToggleDiegeticMenu -> {
                 val open = session.toggleDiegeticMenu()
-                renderer.diegeticMenuOpen = open
+                syncDeckStateToRenderer()
                 renderer.triggerFeedbackCue(CardooInputRouter.FeedbackCueKind.MODE_SWITCH)
+                if (open) {
+                    audioEngine.playWorldSwitch()
+                    renderer.showToast("CONTROL DECK")
+                } else {
+                    audioEngine.playDeckDismiss()
+                    renderer.showToast("RESUMED")
+                }
+                true
+            }
+            CardooInputRouter.CardooCommand.DeckNextPage -> {
+                val p = session.nextDeckPage()
+                syncDeckStateToRenderer()
+                renderer.showToast(if (p == CardooInputRouter.DECK_PAGE_CONTROL) "PAGE 1: CONTROLS" else "PAGE 2: LIBRARY")
                 audioEngine.playWorldSwitch()
+                true
+            }
+            CardooInputRouter.CardooCommand.DeckPrevPage -> {
+                val p = session.prevDeckPage()
+                syncDeckStateToRenderer()
+                renderer.showToast(if (p == CardooInputRouter.DECK_PAGE_CONTROL) "PAGE 1: CONTROLS" else "PAGE 2: LIBRARY")
+                audioEngine.playWorldSwitch()
+                true
+            }
+            CardooInputRouter.CardooCommand.DeckSelectGazed -> {
+                val tile = renderer.gazedDeckTile
+                if (tile >= 0) {
+                    activateDeckTile(tile, viaDwell = false)
+                } else {
+                    session.closeDiegeticMenu()
+                    syncDeckStateToRenderer()
+                    audioEngine.playDeckDismiss()
+                    renderer.showToast("RESUMED")
+                }
                 true
             }
             CardooInputRouter.CardooCommand.ToggleCinemaViewMode -> {
@@ -809,15 +888,24 @@ class MainActivity : Activity() {
                         return true
                     }
                     if (CardooInputRouter.isHoldRecenter(heldMs) && ev.actionMasked == MotionEvent.ACTION_UP) {
+                        session.closeDiegeticMenu()
+                        syncDeckStateToRenderer()
                         imuDriver.recenter()
                         renderer.triggerFeedbackCue(CardooInputRouter.FeedbackCueKind.RECENTER)
                         audioEngine.playBeaconChime()
+                        renderer.showToast("RECENTERED")
                         return true
                     }
                     if (CardooInputRouter.isMediumHoldDiegeticToggle(heldMs) && ev.actionMasked == MotionEvent.ACTION_UP) {
                         val open = session.toggleDiegeticMenu()
-                        renderer.diegeticMenuOpen = open
-                        audioEngine.playWorldSwitch()
+                        syncDeckStateToRenderer()
+                        if (open) {
+                            audioEngine.playWorldSwitch()
+                            renderer.showToast("CONTROL DECK")
+                        } else {
+                            audioEngine.playDeckDismiss()
+                            renderer.showToast("RESUMED")
+                        }
                         return true
                     }
                     if (heldMs < 350L && ev.actionMasked == MotionEvent.ACTION_UP) {
@@ -857,10 +945,22 @@ class MainActivity : Activity() {
     }
 
     private fun dispatchCardooSingleTap() {
-        session.selectDiegeticSlot(renderer.gazedDiegeticSlot)
-        val spriteHit = (session.activePillar == ChaosPillar.LOOK && !session.diegeticMenuOpen) && renderer.tryTapGazeSprite()
+        if (session.restTimer.mode != RestMode.ACTIVE) return
+        if (session.diegeticMenuOpen) {
+            val tile = renderer.gazedDeckTile
+            if (tile >= 0) {
+                activateDeckTile(tile, viaDwell = false)
+            } else {
+                session.closeDiegeticMenu()
+                syncDeckStateToRenderer()
+                audioEngine.playDeckDismiss()
+                renderer.showToast("RESUMED")
+            }
+            return
+        }
+        val spriteHit = (session.activePillar == ChaosPillar.LOOK) && renderer.tryTapGazeSprite()
         val action = session.onCardooSingleTap(renderer.gazedVoxelHit, spriteHit)
-        renderer.diegeticMenuOpen = session.diegeticMenuOpen
+        syncDeckStateToRenderer()
         when {
             action == "DISSOLVE_SPRITE" || action == "MINE_VOXEL" -> {
                 if (action == "MINE_VOXEL") saveVoxelGrid()
@@ -875,12 +975,14 @@ class MainActivity : Activity() {
                 moviePlayer.togglePlayPause()
                 persistCurrentMovieResume()
                 renderer.triggerFeedbackCue(CardooInputRouter.FeedbackCueKind.PLAY_PAUSE)
+                renderer.showToast(if (moviePlayer.isPlaying()) "PLAYING" else "PAUSED")
             }
             action == "NEXT_ITEM" -> cycleNextExperienceOrMovie()
             action == "EXIT_VR" -> {
                 persistCurrentMovieResume()
                 if (moviePlayer.isPlaying()) moviePlayer.togglePlayPause()
                 renderer.vrStereoMode = false
+                syncDeckStateToRenderer()
                 syncKeepScreenOn()
                 syncOverlays()
             }
@@ -908,7 +1010,155 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun activateDeckTile(tileId: Int, viaDwell: Boolean) {
+        if (session.restTimer.mode != RestMode.ACTIVE) return
+        fun playActionChime(fallback: () -> Unit) {
+            if (viaDwell) audioEngine.playDwellLock() else fallback()
+        }
+        when (tileId) {
+            CardooInputRouter.DECK_TILE_LOOK -> {
+                session.selectPillar(ChaosPillar.LOOK)
+                session.closeDiegeticMenu()
+                renderer.requestWorldSwitch(session.activeWorld)
+                syncCinemaParamsToRenderer()
+                syncDeckStateToRenderer()
+                renderer.triggerFeedbackCue(CardooInputRouter.FeedbackCueKind.MODE_SWITCH)
+                renderer.showToast("LOOK")
+                playActionChime { audioEngine.playWorldSwitch() }
+            }
+            CardooInputRouter.DECK_TILE_EXPERIENCE -> {
+                session.selectPillar(ChaosPillar.EXPERIENCE)
+                session.closeDiegeticMenu()
+                renderer.requestWorldSwitch(session.activeWorld)
+                syncCinemaParamsToRenderer()
+                syncDeckStateToRenderer()
+                renderer.triggerFeedbackCue(CardooInputRouter.FeedbackCueKind.MODE_SWITCH)
+                renderer.showToast("EXPERIENCE")
+                playActionChime { audioEngine.playWorldSwitch() }
+            }
+            CardooInputRouter.DECK_TILE_CINEMA -> {
+                session.selectPillar(ChaosPillar.CINEMA)
+                session.closeDiegeticMenu()
+                renderer.requestWorldSwitch(session.activeWorld)
+                syncCinemaParamsToRenderer()
+                syncDeckStateToRenderer()
+                renderer.triggerFeedbackCue(CardooInputRouter.FeedbackCueKind.MODE_SWITCH)
+                renderer.showToast("CINEMA")
+                playActionChime { audioEngine.playWorldSwitch() }
+            }
+            CardooInputRouter.DECK_TILE_PAGE_LIBRARY -> {
+                session.setDeckPage(CardooInputRouter.DECK_PAGE_LIBRARY)
+                syncDeckStateToRenderer()
+                renderer.showToast("PAGE 2: LIBRARY")
+                playActionChime { audioEngine.playWorldSwitch() }
+            }
+            CardooInputRouter.DECK_TILE_BACK_PAGE1 -> {
+                session.setDeckPage(CardooInputRouter.DECK_PAGE_CONTROL)
+                syncDeckStateToRenderer()
+                renderer.showToast("PAGE 1: CONTROLS")
+                playActionChime { audioEngine.playWorldSwitch() }
+            }
+            CardooInputRouter.DECK_TILE_SEEK_BACK -> {
+                clearPendingScrub()
+                if (moviePlayer.seekBy(-CardooInputRouter.SEEK_STEP_MS)) {
+                    persistCurrentMovieResume()
+                }
+                renderer.triggerFeedbackCue(CardooInputRouter.FeedbackCueKind.SEEK_BACKWARD)
+                renderer.showToast("◀ -15s")
+                playActionChime { audioEngine.playBlockPlace() }
+            }
+            CardooInputRouter.DECK_TILE_PLAY_PAUSE -> {
+                session.setAutoWalkEnabled(false)
+                moviePlayer.togglePlayPause()
+                persistCurrentMovieResume()
+                syncDeckStateToRenderer()
+                renderer.triggerFeedbackCue(CardooInputRouter.FeedbackCueKind.PLAY_PAUSE)
+                renderer.showToast(if (moviePlayer.isPlaying()) "PLAYING" else "PAUSED")
+                playActionChime { audioEngine.playBlockPlace() }
+            }
+            CardooInputRouter.DECK_TILE_SEEK_FWD -> {
+                clearPendingScrub()
+                if (moviePlayer.seekBy(CardooInputRouter.SEEK_STEP_MS)) {
+                    persistCurrentMovieResume()
+                }
+                renderer.triggerFeedbackCue(CardooInputRouter.FeedbackCueKind.SEEK_FORWARD)
+                renderer.showToast("+15s ▶")
+                playActionChime { audioEngine.playBlockPlace() }
+            }
+            CardooInputRouter.DECK_TILE_TOGGLE_IMMERSIVE -> {
+                val full = session.toggleCinemaImmersiveFullscreen()
+                syncCinemaParamsToRenderer()
+                syncDeckStateToRenderer()
+                renderer.triggerFeedbackCue(
+                    if (full) CardooInputRouter.FeedbackCueKind.CINEMA_FULL_3D
+                    else CardooInputRouter.FeedbackCueKind.CINEMA_HALL,
+                )
+                renderer.showToast(if (full) "FULL 3D" else "HALL VIEW")
+                playActionChime { audioEngine.playWorldSwitch() }
+            }
+            CardooInputRouter.DECK_TILE_AUTO_WALK -> {
+                val on = session.toggleAutoWalk()
+                syncDeckStateToRenderer()
+                val msg = when {
+                    on -> "AUTO-WALK: ON"
+                    session.activePillar == ChaosPillar.LOOK && session.cinemaPlaying -> "AUTO-WALK: PAUSE VIDEO"
+                    !session.isAutoWalkAllowed() && session.activePillar == ChaosPillar.LOOK -> "AUTO-WALK: UNAVAILABLE"
+                    !session.isAutoWalkAllowed() -> "AUTO-WALK: LOOK ONLY"
+                    else -> "AUTO-WALK: OFF"
+                }
+                renderer.showToast(msg)
+                playActionChime {
+                    if (on) audioEngine.playBlockPlace() else audioEngine.playDeckDismiss()
+                }
+            }
+            CardooInputRouter.DECK_TILE_STEREO_MODE -> {
+                val mode = session.cycleCinemaStereoMode()
+                syncCinemaParamsToRenderer()
+                syncDeckStateToRenderer()
+                renderer.triggerFeedbackCue(CardooInputRouter.FeedbackCueKind.STEREO_CYCLE)
+                renderer.showToast("3D: ${mode.label}")
+                playActionChime { audioEngine.playWorldSwitch() }
+            }
+            CardooInputRouter.DECK_TILE_RECLINE -> {
+                val on = session.toggleCinemaReclineMode()
+                imuDriver.setReclineMode(on && session.activePillar == ChaosPillar.CINEMA)
+                saveCinemaPreferences()
+                syncDeckStateToRenderer()
+                renderer.showToast(if (on) "RECLINE: ON" else "RECLINE: OFF")
+                playActionChime { audioEngine.playWorldSwitch() }
+            }
+            CardooInputRouter.DECK_TILE_RECENTER -> {
+                imuDriver.recenter()
+                session.closeDiegeticMenu()
+                syncDeckStateToRenderer()
+                renderer.triggerFeedbackCue(CardooInputRouter.FeedbackCueKind.RECENTER)
+                renderer.showToast("RECENTERED")
+                playActionChime { audioEngine.playBeaconChime() }
+            }
+            CardooInputRouter.DECK_TILE_RESUME, CardooInputRouter.DECK_TILE_P2_RESUME -> {
+                session.closeDiegeticMenu()
+                syncDeckStateToRenderer()
+                renderer.triggerFeedbackCue(CardooInputRouter.FeedbackCueKind.RESUME)
+                renderer.showToast("RESUMED")
+                audioEngine.playDeckDismiss()
+            }
+            CardooInputRouter.DECK_TILE_EXIT_VR -> {
+                session.closeDiegeticMenu()
+                session.setAutoWalkEnabled(false)
+                persistCurrentMovieResume()
+                if (moviePlayer.isPlaying()) moviePlayer.togglePlayPause()
+                session.exitVrMode()
+                renderer.vrStereoMode = false
+                syncDeckStateToRenderer()
+                syncKeepScreenOn()
+                syncOverlays()
+                audioEngine.playDeckDismiss()
+            }
+        }
+    }
+
     private fun dispatchCardooDoubleTap() {
+        if (session.diegeticMenuOpen || session.restTimer.mode != RestMode.ACTIVE) return
         val action = session.onCardooDoubleTap(renderer.gazedVoxelHit)
         when {
             action == "BUILD_VOXEL" -> {
@@ -957,10 +1207,10 @@ class MainActivity : Activity() {
     private fun enterVrModeForActivePillar(streamOverride: CompanionMediaItem? = null, localFileOverride: File? = null) {
         session.enterVrMode()
         session.closeDiegeticMenu()
-        renderer.diegeticMenuOpen = false
         renderer.vrStereoMode = true
         renderer.requestWorldSwitch(session.activeWorld)
         syncCinemaParamsToRenderer()
+        syncDeckStateToRenderer()
         imuDriver.setReclineMode(session.cinemaReclineMode && session.activePillar == ChaosPillar.CINEMA)
         imuDriver.recenter()
         syncKeepScreenOn()
@@ -1092,8 +1342,8 @@ class MainActivity : Activity() {
         }
         session.recoverFromPlaybackError()
         renderer.cinemaPlayingVideo = false
-        renderer.diegeticMenuOpen = false
         renderer.vrStereoMode = false
+        syncDeckStateToRenderer()
         syncKeepScreenOn()
         syncOverlays()
         val hint = ChaosVrSessionController.formatPlaybackErrorHint(displayTitle, reasonTag)
@@ -1535,7 +1785,9 @@ class MainActivity : Activity() {
     private fun syncOverlays() {
         syncKeepScreenOn()
         val restMode = session.restTimer.mode
+        session.enforceRestStateGuards()
         if (::renderer.isInitialized) {
+            syncDeckStateToRenderer()
             val suppressGaze = session.parentDrawerOpen || restMode != RestMode.ACTIVE
             renderer.gazeRecenterSuppressed = suppressGaze
             if (suppressGaze) renderer.resetGazeRecenter()
@@ -1698,7 +1950,25 @@ class MainActivity : Activity() {
         if (::imuDriver.isInitialized) {
             imuDriver.setReclineMode(session.cinemaReclineMode && session.activePillar == ChaosPillar.CINEMA)
         }
+        syncDeckStateToRenderer()
         saveCinemaPreferences()
+    }
+
+    private fun syncDeckStateToRenderer() {
+        val deckOpen = session.diegeticMenuOpen
+        if (lastSyncedDeckOpen && !deckOpen) {
+            cardooDebouncer.clearPendingDoubleClick()
+        }
+        lastSyncedDeckOpen = deckOpen
+        if (::renderer.isInitialized) {
+            renderer.diegeticMenuOpen = deckOpen
+            renderer.deckState = session.snapshotDeckRenderState()
+        }
+        if (::imuDriver.isInitialized) {
+            // Pause auto-walk and step pulses while Deck is open so user never walks through the anchored panel.
+            imuDriver.setWalkInputSuppressed(deckOpen)
+            imuDriver.setAutoWalkEnabled(session.autoWalkEnabled && session.isAutoWalkAllowed() && !deckOpen)
+        }
     }
 
     private fun syncParentDrawer() {
