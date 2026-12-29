@@ -57,6 +57,14 @@ class ChaosVrSessionController {
         private set
     var deckPage: Int = CardooInputRouter.DECK_PAGE_CONTROL
         private set
+    var deckLibraryTab: CardooInputRouter.DeckLibraryTab = CardooInputRouter.DeckLibraryTab.WORLDS
+        private set
+    var deckLibraryPage: Int = 0
+        private set
+    var localMovies: List<org.automatest.chaosvr.media.LocalMovieItem> = emptyList()
+        private set
+    var localExperiences: List<org.automatest.chaosvr.media.LocalMovieItem> = emptyList()
+        private set
     var autoWalkEnabled: Boolean = false
         private set
     var companionConfig: CompanionPairingConfig? = null
@@ -371,6 +379,7 @@ class ChaosVrSessionController {
         diegeticMenuOpen = !diegeticMenuOpen
         if (!diegeticMenuOpen) {
             deckPage = CardooInputRouter.DECK_PAGE_CONTROL
+            deckLibraryPage = 0
         }
         return diegeticMenuOpen
     }
@@ -378,10 +387,16 @@ class ChaosVrSessionController {
     fun closeDiegeticMenu() {
         diegeticMenuOpen = false
         deckPage = CardooInputRouter.DECK_PAGE_CONTROL
+        deckLibraryPage = 0
     }
 
     fun setDeckPage(page: Int): Int {
         deckPage = page.coerceIn(0, CardooInputRouter.DECK_PAGE_COUNT - 1)
+        if (deckPage == CardooInputRouter.DECK_PAGE_CONTROL) {
+            deckLibraryPage = 0
+        } else {
+            deckLibraryPage = deckLibraryPage.coerceIn(0, deckLibraryPageCount() - 1)
+        }
         return deckPage
     }
 
@@ -393,6 +408,87 @@ class ChaosVrSessionController {
     fun prevDeckPage(): Int {
         deckPage = (deckPage + CardooInputRouter.DECK_PAGE_COUNT - 1) % CardooInputRouter.DECK_PAGE_COUNT
         return deckPage
+    }
+
+    fun updateLocalLibraries(
+        movies: List<org.automatest.chaosvr.media.LocalMovieItem>,
+        experiences: List<org.automatest.chaosvr.media.LocalMovieItem>,
+    ) {
+        localMovies = movies
+        localExperiences = experiences
+        deckLibraryPage = deckLibraryPage.coerceIn(0, deckLibraryPageCount() - 1)
+    }
+
+    fun selectDeckLibraryTab(tab: CardooInputRouter.DeckLibraryTab) {
+        deckLibraryTab = tab
+        deckLibraryPage = 0
+    }
+
+    fun deckLibraryEntries(tab: CardooInputRouter.DeckLibraryTab = deckLibraryTab): List<CardooInputRouter.DeckLibraryEntry> =
+        CardooInputRouter.buildLibraryEntries(
+            tab = tab,
+            worlds = StereoWorldScene.ALL_THEMES.map { CardooInputRouter.DeckWorldSummary(it.slug, it.title) },
+            activeWorldSlug = activeWorld,
+            activePillar = activePillar,
+            activeExperienceId = activeExperienceId,
+            activeCinemaMediaKey = cinemaActiveMediaKey,
+            localExperiences = localExperiences,
+            remoteExperiences = companionCatalog.experiences,
+            localMovies = localMovies,
+            remoteMovies = companionCatalog.movies,
+        )
+
+    fun deckLibraryPageCount(tab: CardooInputRouter.DeckLibraryTab = deckLibraryTab): Int =
+        CardooInputRouter.libraryPageCount(deckLibraryEntries(tab).size)
+
+    fun deckLibraryPageItems(): List<CardooInputRouter.DeckLibraryEntry> =
+        CardooInputRouter.sliceLibraryPage(deckLibraryEntries(deckLibraryTab), deckLibraryPage)
+
+    fun nextDeckLibraryPage(): Int {
+        val count = deckLibraryPageCount()
+        deckLibraryPage = (deckLibraryPage + 1) % count
+        return deckLibraryPage
+    }
+
+    fun prevDeckLibraryPage(): Int {
+        val count = deckLibraryPageCount()
+        deckLibraryPage = (deckLibraryPage - 1 + count) % count
+        return deckLibraryPage
+    }
+
+    /**
+     * BT Vol+/Next/Right navigation across Page 1 and every Page 2 list page (wraps cleanly).
+     */
+    fun stepDeckForward(): Pair<Int, Int> {
+        if (deckPage == CardooInputRouter.DECK_PAGE_CONTROL) {
+            deckPage = CardooInputRouter.DECK_PAGE_LIBRARY
+            deckLibraryPage = 0
+        } else {
+            val count = deckLibraryPageCount()
+            if (deckLibraryPage + 1 < count) {
+                deckLibraryPage += 1
+            } else {
+                deckPage = CardooInputRouter.DECK_PAGE_CONTROL
+                deckLibraryPage = 0
+            }
+        }
+        return deckPage to deckLibraryPage
+    }
+
+    /**
+     * BT Vol-/Prev/Left navigation across Page 2 list pages and back to Page 1 (wraps cleanly).
+     */
+    fun stepDeckBackward(): Pair<Int, Int> {
+        if (deckPage == CardooInputRouter.DECK_PAGE_CONTROL) {
+            deckPage = CardooInputRouter.DECK_PAGE_LIBRARY
+            deckLibraryPage = (deckLibraryPageCount() - 1).coerceAtLeast(0)
+        } else if (deckLibraryPage > 0) {
+            deckLibraryPage -= 1
+        } else {
+            deckPage = CardooInputRouter.DECK_PAGE_CONTROL
+            deckLibraryPage = 0
+        }
+        return deckPage to deckLibraryPage
     }
 
     fun isAutoWalkAllowed(): Boolean =
@@ -424,8 +520,14 @@ class ChaosVrSessionController {
         return changed
     }
 
-    fun snapshotDeckRenderState(): CardooInputRouter.DeckRenderState =
-        CardooInputRouter.DeckRenderState(
+    fun snapshotDeckRenderState(): CardooInputRouter.DeckRenderState {
+        val activeItems = deckLibraryEntries(deckLibraryTab)
+        val pageCount = CardooInputRouter.libraryPageCount(activeItems.size)
+        val safePage = deckLibraryPage.coerceIn(0, pageCount - 1)
+        deckLibraryPage = safePage
+        val rideCount = deckLibraryEntries(CardooInputRouter.DeckLibraryTab.RIDES).size
+        val movieCount = deckLibraryEntries(CardooInputRouter.DeckLibraryTab.MOVIES).size
+        return CardooInputRouter.DeckRenderState(
             page = deckPage,
             activePillar = activePillar,
             immersiveFullscreen = cinemaImmersiveFullscreen,
@@ -433,7 +535,15 @@ class ChaosVrSessionController {
             cinemaStereoLabel = cinemaStereoMode.label,
             reclineEnabled = cinemaReclineMode,
             cinemaPlaying = cinemaPlaying,
+            libraryTab = deckLibraryTab,
+            libraryPage = safePage,
+            libraryPageCount = pageCount,
+            worldCount = StereoWorldScene.ALL_THEMES.size,
+            rideCount = rideCount,
+            movieCount = movieCount,
+            libraryPageItems = CardooInputRouter.sliceLibraryPage(activeItems, safePage),
         )
+    }
 
     fun selectDiegeticSlot(slot: Int) {
         diegeticSelectedSlot = slot.coerceIn(0, 4)

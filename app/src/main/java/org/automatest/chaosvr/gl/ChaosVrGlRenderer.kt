@@ -152,6 +152,7 @@ class ChaosVrGlRenderer(
         color = Color.parseColor("#FFFFFF")
     }
     private val deckDangerAccentPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#C4162A") }
+    private val deckBadgePaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val deckHeaderBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = 2f
@@ -1220,7 +1221,11 @@ class ChaosVrGlRenderer(
                 deckAnchorY = headPos[1] + CardooInputRouter.DECK_Y_OFFSET_M
                 deckAnchorZ = headPos[2]
                 if (coasterPose != null) {
-                    deckCoasterCartYawRad = CardooInputRouter.computeDeckAnchorYawRad(coasterPose.fx, coasterPose.fz)
+                    deckCoasterCartYawRad = CardooInputRouter.computeDeckAnchorYawRad(
+                        coasterPose.fx,
+                        coasterPose.fz,
+                        fallbackYawRad = deckCoasterCartYawRad,
+                    )
                     deckCoasterRelYawRad = -(yawDeg * PI / 180.0).toFloat()
                     deckAnchorYawRad = deckCoasterCartYawRad + deckCoasterRelYawRad
                 } else {
@@ -1390,7 +1395,11 @@ class ChaosVrGlRenderer(
         canvas.drawRoundRect(deckRect, 20f, 20f, deckBgPaint)
         canvas.drawRoundRect(deckRect, 20f, 20f, deckHeaderBorderPaint)
 
-        val pageLabel = if (state.page == CardooInputRouter.DECK_PAGE_LIBRARY) "PAGE 2/2" else "PAGE 1/2"
+        val pageLabel = if (state.page == CardooInputRouter.DECK_PAGE_LIBRARY) {
+            "PAGE 2/2 · ${state.libraryPage + 1}/${state.libraryPageCount}"
+        } else {
+            "PAGE 1/2"
+        }
         val hdrLeft = "CHAOS VR · $pageLabel"
         val hdrRight = "GAZE 1.2s · SHAKE"
         deckHeaderPaint.textScaleX = 1f
@@ -1408,23 +1417,56 @@ class ChaosVrGlRenderer(
         deckHintPaint.textScaleX = 1f
 
         if (state.page == CardooInputRouter.DECK_PAGE_LIBRARY) {
-            deckRect.set(24f, 96f, w - 24f, 376f)
-            canvas.drawRoundRect(deckRect, 14f, 14f, deckTilePaint)
-            canvas.drawRoundRect(deckRect, 14f, 14f, deckBorderPaint)
-            deckTitlePaint.color = Color.parseColor("#FFFFFF")
-            deckTitlePaint.textSize = 34f
-            deckTitlePaint.textScaleX = 1f
-            canvas.drawText("LIBRARY BROWSER", w * 0.5f, 212f, deckTitlePaint)
-            deckSubPaint.color = Color.parseColor("#CBD5E1")
-            deckSubPaint.textSize = 34f
-            val subMsg = "Cycle 4 — Vol- or PAGE 1 returns"
-            val subMax = w - 88f
-            val subM = deckSubPaint.measureText(subMsg)
-            deckSubPaint.textScaleX = if (subM > subMax && subM > 0f) (subMax / subM).coerceIn(0.65f, 1f) else 1f
-            canvas.drawText(subMsg, w * 0.5f, 268f, deckSubPaint)
-            deckSubPaint.textScaleX = 1f
-            drawTile(canvas, CardooInputRouter.PAGE2_STUB_TILES[0], "◂ PAGE 1", null, active = false, cta = false, danger = false, gazed = gazedTileId == CardooInputRouter.DECK_TILE_BACK_PAGE1)
-            drawTile(canvas, CardooInputRouter.PAGE2_STUB_TILES[1], "✕ RESUME", null, active = false, cta = true, danger = false, gazed = gazedTileId == CardooInputRouter.DECK_TILE_P2_RESUME)
+            val ridesLabel = if (state.rideCount > 10) "RIDES (${state.rideCount})" else "RIDES (10+)"
+            val moviesLabel = if (state.movieCount > 0) "MOVIES (${state.movieCount})" else "MOVIES"
+            for (bounds in CardooInputRouter.PAGE2_TILES) {
+                val gazed = bounds.id == gazedTileId
+                when {
+                    bounds.id == CardooInputRouter.DECK_TILE_P2_TAB_WORLDS -> {
+                        val active = state.libraryTab == CardooInputRouter.DeckLibraryTab.WORLDS
+                        drawTile(canvas, bounds, "WORLDS (${state.worldCount})", null, active = active, cta = active, danger = false, gazed = gazed)
+                    }
+                    bounds.id == CardooInputRouter.DECK_TILE_P2_TAB_RIDES -> {
+                        val active = state.libraryTab == CardooInputRouter.DeckLibraryTab.RIDES
+                        drawTile(canvas, bounds, ridesLabel, null, active = active, cta = active, danger = false, gazed = gazed)
+                    }
+                    bounds.id == CardooInputRouter.DECK_TILE_P2_TAB_MOVIES -> {
+                        val active = state.libraryTab == CardooInputRouter.DeckLibraryTab.MOVIES
+                        drawTile(canvas, bounds, moviesLabel, null, active = active, cta = active, danger = false, gazed = gazed)
+                    }
+                    bounds.id == CardooInputRouter.DECK_TILE_BACK_PAGE1 ->
+                        drawTile(canvas, bounds, "◂ PAGE 1", null, active = false, cta = false, danger = false, gazed = gazed)
+                    bounds.id == CardooInputRouter.DECK_TILE_P2_PREV ->
+                        drawTile(canvas, bounds, "◀ PREV", null, active = false, cta = false, danger = false, gazed = gazed, dimmed = state.libraryPageCount <= 1)
+                    bounds.id == CardooInputRouter.DECK_TILE_P2_RESUME ->
+                        drawTile(canvas, bounds, "✕ RESUME", null, active = false, cta = true, danger = false, gazed = gazed)
+                    bounds.id == CardooInputRouter.DECK_TILE_P2_NEXT ->
+                        drawTile(canvas, bounds, "NEXT ▶", null, active = false, cta = false, danger = false, gazed = gazed, dimmed = state.libraryPageCount <= 1)
+                    bounds.id >= CardooInputRouter.DECK_TILE_P2_ITEM_BASE -> {
+                        val slot = bounds.id - CardooInputRouter.DECK_TILE_P2_ITEM_BASE
+                        val entry = state.libraryPageItems.getOrNull(slot)
+                        if (entry != null) {
+                            drawLibraryTile(canvas, bounds, entry, gazed)
+                        } else if (state.libraryPageItems.isEmpty() && slot == 0) {
+                            deckRect.set(24f, 188.5f, w - 24f, 383.5f)
+                            canvas.drawRoundRect(deckRect, 14f, 14f, deckTilePaint)
+                            canvas.drawRoundRect(deckRect, 14f, 14f, deckBorderPaint)
+                            deckTitlePaint.color = Color.parseColor("#FFFFFF")
+                            deckTitlePaint.textSize = 34f
+                            deckTitlePaint.textScaleX = 1f
+                            canvas.drawText("NO MOVIES YET", w * 0.5f, 272f, deckTitlePaint)
+                            deckSubPaint.color = Color.parseColor("#CBD5E1")
+                            deckSubPaint.textSize = 34f
+                            val emptySub = "Add files or pair Companion"
+                            val emptyMax = w - 88f
+                            val emptyM = deckSubPaint.measureText(emptySub)
+                            deckSubPaint.textScaleX = if (emptyM > emptyMax && emptyM > 0f) (emptyMax / emptyM).coerceIn(0.65f, 1f) else 1f
+                            canvas.drawText(emptySub, w * 0.5f, 326f, deckSubPaint)
+                            deckSubPaint.textScaleX = 1f
+                        }
+                    }
+                }
+            }
             return
         }
 
@@ -1463,6 +1505,59 @@ class ChaosVrGlRenderer(
         }
     }
 
+    private fun drawLibraryTile(
+        canvas: Canvas,
+        bounds: CardooInputRouter.DeckTileBounds,
+        entry: CardooInputRouter.DeckLibraryEntry,
+        gazed: Boolean,
+    ) {
+        val dimmed = entry.status == CardooInputRouter.DeckLibraryStatus.SYNC_PC
+        deckRect.set(bounds.leftPx, bounds.topPx, bounds.rightPx, bounds.bottomPx)
+        canvas.drawRoundRect(deckRect, 12f, 12f, if (entry.isActive) deckActiveTilePaint else deckTilePaint)
+        canvas.drawRoundRect(deckRect, 12f, 12f, if (gazed) deckGazeBorderPaint else deckBorderPaint)
+        if (entry.isActive) {
+            deckBadgePaint.color = Color.parseColor("#4ADE32")
+            canvas.drawRoundRect(bounds.leftPx + 1f, bounds.topPx + 12f, bounds.leftPx + 6f, bounds.bottomPx - 12f, 3f, 3f, deckBadgePaint)
+        }
+
+        val cx = (bounds.leftPx + bounds.rightPx) * 0.5f
+        val cy = (bounds.topPx + bounds.bottomPx) * 0.5f
+        val maxW = (bounds.rightPx - bounds.leftPx) - 24f
+        val clippedTitle = if (entry.title.length > 16) entry.title.take(15) + "…" else entry.title
+        deckTitlePaint.color = Color.parseColor(if (dimmed) "#94A3B8" else "#FFFFFF")
+        deckTitlePaint.textSize = 34f
+        deckTitlePaint.textScaleX = 1f
+        val measured1 = deckTitlePaint.measureText(clippedTitle)
+        if (measured1 > maxW && measured1 > 0f) {
+            deckTitlePaint.textScaleX = (maxW / measured1).coerceIn(0.58f, 1f)
+        }
+        canvas.drawText(clippedTitle, cx, cy - 8f, deckTitlePaint)
+        deckTitlePaint.textScaleX = 1f
+
+        val badgeColor = when (entry.status) {
+            CardooInputRouter.DeckLibraryStatus.BUILT_IN,
+            CardooInputRouter.DeckLibraryStatus.OFFLINE -> Color.parseColor("#4ADE32")
+            CardooInputRouter.DeckLibraryStatus.STREAM -> Color.parseColor("#CBD5E1")
+            CardooInputRouter.DeckLibraryStatus.SYNC_PC -> Color.parseColor("#64748B")
+        }
+        val labelColor = if (dimmed) Color.parseColor("#94A3B8") else badgeColor
+        val label = entry.status.label
+        deckSubPaint.color = labelColor
+        deckSubPaint.textSize = 34f
+        deckSubPaint.textScaleX = 1f
+        val dotReserve = 20f
+        val maxSubW = maxW - dotReserve
+        val measured2 = deckSubPaint.measureText(label)
+        val scale2 = if (measured2 > maxSubW && measured2 > 0f) (maxSubW / measured2).coerceIn(0.60f, 1f) else 1f
+        deckSubPaint.textScaleX = scale2
+        val drawnW = measured2 * scale2
+        val dotCx = cx - drawnW * 0.5f - 8f
+        deckBadgePaint.color = badgeColor
+        canvas.drawCircle(dotCx, cy + 22f, 6f, deckBadgePaint)
+        canvas.drawText(label, cx + 8f, cy + 32f, deckSubPaint)
+        deckSubPaint.textScaleX = 1f
+    }
+
     private fun drawTile(
         canvas: Canvas,
         bounds: CardooInputRouter.DeckTileBounds,
@@ -1472,6 +1567,7 @@ class ChaosVrGlRenderer(
         cta: Boolean,
         danger: Boolean,
         gazed: Boolean,
+        dimmed: Boolean = false,
     ) {
         deckRect.set(bounds.leftPx, bounds.topPx, bounds.rightPx, bounds.bottomPx)
         val fill = when {
@@ -1501,7 +1597,7 @@ class ChaosVrGlRenderer(
         val cx = (bounds.leftPx + bounds.rightPx) * 0.5f
         val cy = (bounds.topPx + bounds.bottomPx) * 0.5f
         val maxW = (bounds.rightPx - bounds.leftPx) - 24f
-        deckTitlePaint.color = Color.parseColor("#FFFFFF")
+        deckTitlePaint.color = Color.parseColor(if (dimmed) "#94A3B8" else "#FFFFFF")
         deckTitlePaint.textSize = 34f
         deckTitlePaint.textScaleX = 1f
         val measured1 = deckTitlePaint.measureText(line1)

@@ -385,13 +385,15 @@ class CardooInputRouterTest {
         assertEquals(-1, CardooInputRouter.hitTestDeckUv(-0.1f, 0.5f, CardooInputRouter.DECK_PAGE_CONTROL))
         assertEquals(-1, CardooInputRouter.hitTestDeckUv(Float.NaN, 0.5f, CardooInputRouter.DECK_PAGE_CONTROL))
 
-        // Page 2 stub exposes navigable Back & Resume tiles (never traps user).
-        for (tile in CardooInputRouter.PAGE2_STUB_TILES) {
+        // Page 2 Library Browser exposes 4 sub-tabs + 8 item slots + 3 bottom nav = 15 tiles.
+        assertEquals(CardooInputRouter.DECK_PAGE2_TILE_COUNT, CardooInputRouter.PAGE2_TILES.size)
+        for (tile in CardooInputRouter.PAGE2_TILES) {
             val cx = (tile.leftPx + tile.rightPx) * 0.5f / CardooInputRouter.DECK_TEX_WIDTH
             val cy = 1f - ((tile.topPx + tile.bottomPx) * 0.5f / CardooInputRouter.DECK_TEX_HEIGHT)
             assertEquals(tile.id, CardooInputRouter.hitTestDeckUv(cx, cy, CardooInputRouter.DECK_PAGE_LIBRARY))
+            assertNotNull(CardooInputRouter.tileBoundsById(tile.id, CardooInputRouter.DECK_PAGE_LIBRARY))
         }
-        assertEquals(CardooInputRouter.PAGE2_STUB_TILES, CardooInputRouter.tilesForPage(CardooInputRouter.DECK_PAGE_LIBRARY))
+        assertEquals(CardooInputRouter.PAGE2_TILES, CardooInputRouter.tilesForPage(CardooInputRouter.DECK_PAGE_LIBRARY))
         assertNull(CardooInputRouter.tileBoundsById(999, CardooInputRouter.DECK_PAGE_CONTROL))
 
         // Straight-ahead ray at yaw 0 hits (0.5, 0.5).
@@ -484,7 +486,7 @@ class CardooInputRouterTest {
 
     @Test
     fun deckTileBoundsAreStrictlyInBoundsAndPairwiseNonOverlapping() {
-        for (tiles in listOf(CardooInputRouter.PAGE1_TILES, CardooInputRouter.PAGE2_STUB_TILES)) {
+        for (tiles in listOf(CardooInputRouter.PAGE1_TILES, CardooInputRouter.PAGE2_TILES)) {
             for (i in tiles.indices) {
                 val a = tiles[i]
                 assertTrue("left out of bounds: $a", a.leftPx >= 0f && a.leftPx < a.rightPx)
@@ -595,5 +597,111 @@ class CardooInputRouterTest {
         // Toast duration constant matches 1.4s fade curve.
         assertEquals(1_400L, CardooInputRouter.DECK_TOAST_DURATION_MS)
         assertEquals(0f, CardooInputRouter.computeFeedbackCueAlpha(CardooInputRouter.DECK_TOAST_DURATION_MS, CardooInputRouter.DECK_TOAST_DURATION_MS), 1e-4f)
+    }
+
+    @Test
+    fun page2LibraryBrowserCoversAll10Worlds10PlusRidesAndLocalFirstMoviesUnion() {
+        fun remote(id: String, fn: String, title: String, kind: String, size: Long, mode: CinemaStereoMode = CinemaStereoMode.REALTIME_2D_TO_3D) =
+            CompanionMediaItem(id, fn, title, kind, "mp4", size, mode, false, 2, "/s/$fn", "/d/$fn", "abc", "")
+        fun local(title: String, fn: String, size: Long, mode: CinemaStereoMode = CinemaStereoMode.REALTIME_2D_TO_3D) =
+            LocalMovieItem(title, java.io.File("/tmp/$fn"), null, mode, size)
+
+        val worlds = (1..10).map { CardooInputRouter.DeckWorldSummary("world-$it", "World $it") }
+        val worldEntries = CardooInputRouter.buildLibraryEntries(
+            tab = CardooInputRouter.DeckLibraryTab.WORLDS,
+            worlds = worlds,
+            activeWorldSlug = "world-9",
+            activePillar = ChaosPillar.LOOK,
+            activeExperienceId = ExperienceCatalog.PROCEDURAL_COASTER_ID,
+            activeCinemaMediaKey = null,
+            localExperiences = emptyList(),
+            remoteExperiences = emptyList(),
+            localMovies = emptyList(),
+            remoteMovies = emptyList(),
+        )
+        assertEquals(10, worldEntries.size)
+        assertTrue(worldEntries.all { it.status == CardooInputRouter.DeckLibraryStatus.BUILT_IN && it.kind == CardooInputRouter.DeckLibraryItemKind.WORLD })
+        assertTrue(worldEntries[8].isActive)
+        assertEquals(2, CardooInputRouter.libraryPageCount(worldEntries.size))
+        assertEquals(8, CardooInputRouter.sliceLibraryPage(worldEntries, 0).size)
+        assertEquals(2, CardooInputRouter.sliceLibraryPage(worldEntries, 1).size)
+        assertEquals(2, CardooInputRouter.sliceLibraryPage(worldEntries, 9).size)
+        assertEquals(8, CardooInputRouter.sliceLibraryPage(worldEntries, -2).size)
+
+        // Rides: 10 curated (#1 OFFLINE local preferred, #2 truncated local -> STREAM, #3 STREAM, #4-#9 SYNC_PC, #10 BUILT_IN)
+        // + 3 extras (remote-only STREAM, local+remote matched OFFLINE, local-only OFFLINE) = 13 total.
+        val localExps = listOf(
+            local("Hyper Coaster", "01-hyper-rollercoaster.360-sbs.mp4", 1000L, CinemaStereoMode.VR360_SBS),
+            local("Waterslide Truncated", "02-tropical-jungle-waterslide.mp4", 10L, CinemaStereoMode.VR360_MONO),
+            local("Lava Coaster", "12-lava-coaster.mp4", 400L, CinemaStereoMode.VR360_MONO),
+            local("Sky Dive Offline", "13-sky-dive.360.mp4", 300L, CinemaStereoMode.VR360_MONO),
+            local("Zero Byte Skip", "14-empty.mp4", 0L, CinemaStereoMode.FLAT_2D),
+        )
+        val remoteExps = listOf(
+            remote("01-hyper-rollercoaster", "01-hyper-rollercoaster.360-sbs.mp4", "Hyper Coaster", "experiences", 1000L, CinemaStereoMode.VR360_SBS),
+            remote("02-tropical-jungle-waterslide", "02-tropical-jungle-waterslide.mp4", "Waterslide", "experiences", 500L, CinemaStereoMode.VR360_MONO),
+            remote("03-superhero-city-rescue", "03-superhero-city-rescue.mp4", "City Rescue", "experiences", 800L, CinemaStereoMode.VR360_MONO),
+            remote("extra-11", "11-galaxy-surf.360.mp4", "Galaxy Surf", "experiences", 700L, CinemaStereoMode.VR360_MONO),
+            remote("extra-12", "12-lava-coaster.mp4", "Lava Coaster", "experiences", 400L, CinemaStereoMode.VR360_MONO),
+        )
+        val rideEntries = CardooInputRouter.buildLibraryEntries(
+            tab = CardooInputRouter.DeckLibraryTab.RIDES,
+            worlds = worlds,
+            activeWorldSlug = "world-1",
+            activePillar = ChaosPillar.EXPERIENCE,
+            activeExperienceId = "01-hyper-rollercoaster",
+            activeCinemaMediaKey = null,
+            localExperiences = localExps,
+            remoteExperiences = remoteExps,
+            localMovies = emptyList(),
+            remoteMovies = emptyList(),
+        )
+        assertEquals(13, rideEntries.size)
+        assertEquals(CardooInputRouter.DeckLibraryStatus.OFFLINE, rideEntries[0].status)
+        assertTrue(rideEntries[0].isActive)
+        assertEquals(CardooInputRouter.DeckLibraryStatus.STREAM, rideEntries[1].status)
+        assertEquals(CardooInputRouter.DeckLibraryStatus.STREAM, rideEntries[2].status)
+        assertEquals(CardooInputRouter.DeckLibraryStatus.SYNC_PC, rideEntries[3].status)
+        assertEquals(CardooInputRouter.DeckLibraryStatus.BUILT_IN, rideEntries[9].status)
+        assertEquals(CardooInputRouter.DeckLibraryStatus.STREAM, rideEntries[10].status)
+        assertEquals(CardooInputRouter.DeckLibraryStatus.OFFLINE, rideEntries[11].status)
+        assertEquals(CardooInputRouter.DeckLibraryStatus.OFFLINE, rideEntries[12].status)
+        assertEquals(2, CardooInputRouter.libraryPageCount(rideEntries.size))
+        assertEquals(5, CardooInputRouter.sliceLibraryPage(rideEntries, 1).size)
+
+        // Movies: local-first case-insensitive union (truncated local falls back to STREAM).
+        assertEquals(1, CardooInputRouter.libraryPageCount(0))
+        assertTrue(CardooInputRouter.sliceLibraryPage(emptyList(), 0).isEmpty())
+        val localMovs = listOf(
+            local("Alpha", "alpha.mp4", 100L),
+            local("Beta Partial", "beta.mp4", 10L),
+            local("Gamma", "gamma.360.mp4", 250L, CinemaStereoMode.VR360_MONO),
+        )
+        val remoteMovs = listOf(
+            remote("m-alpha", "ALPHA.mp4", "Alpha Remote", "movies", 100L),
+            remote("m-beta", "beta.mp4", "Beta Full", "movies", 200L),
+        ) + (1..7).map { remote("m-extra-$it", "movie-$it.mp4", "Movie $it", "movies", 300L) }
+        val movieEntries = CardooInputRouter.buildLibraryEntries(
+            tab = CardooInputRouter.DeckLibraryTab.MOVIES,
+            worlds = worlds,
+            activeWorldSlug = "world-1",
+            activePillar = ChaosPillar.CINEMA,
+            activeExperienceId = ExperienceCatalog.PROCEDURAL_COASTER_ID,
+            activeCinemaMediaKey = "ALPHA.mp4",
+            localExperiences = emptyList(),
+            remoteExperiences = emptyList(),
+            localMovies = localMovs,
+            remoteMovies = remoteMovs,
+        )
+        assertEquals(10, movieEntries.size)
+        assertEquals("alpha.mp4", movieEntries[0].mediaFilename)
+        assertEquals(CardooInputRouter.DeckLibraryStatus.OFFLINE, movieEntries[0].status)
+        assertTrue(movieEntries[0].isActive)
+        assertEquals("gamma.360.mp4", movieEntries[1].mediaFilename)
+        assertEquals(CardooInputRouter.DeckLibraryStatus.OFFLINE, movieEntries[1].status)
+        assertEquals("beta.mp4", movieEntries[2].mediaFilename)
+        assertEquals(CardooInputRouter.DeckLibraryStatus.STREAM, movieEntries[2].status)
+        assertEquals(2, CardooInputRouter.libraryPageCount(movieEntries.size))
+        assertEquals(2, CardooInputRouter.sliceLibraryPage(movieEntries, 1).size)
     }
 }
