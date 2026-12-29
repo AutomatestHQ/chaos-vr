@@ -130,7 +130,7 @@ object SubtitleTrackEngine {
             val lines = block.split('\n')
             if (lines.isEmpty()) continue
             var timingIdx = 0
-            if (lines[0].trim().all { it.isDigit() } && lines.size > 1) {
+            if (lines[0].trim().all { it in '0'..'9' } && lines.size > 1) {
                 timingIdx = 1
             }
             val match = SRT_TIMING_RE.matchEntire(lines[timingIdx]) ?: continue

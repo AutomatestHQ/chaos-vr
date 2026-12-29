@@ -510,8 +510,47 @@ class UniversalMediaAndTranscoderTest(unittest.TestCase):
                 finally:
                     for _ in range(companion_server.MAX_CONCURRENT_STREAMS):
                         srv.state._stream_sem.release()
+
+                # HTTP 504 on embedded subtitle timeout
+                with mock.patch("chaos_vr_baker.companion_server.probe_media_streams", return_value={"rotation_deg": 0, "hdr_format": "", "duration_s": 10.0}), \
+                     mock.patch("chaos_vr_baker.companion_server.extract_subtitle_webvtt", side_effect=RuntimeError("Embedded subtitle extraction timed out")):
+                    with self.assertRaises(urllib.error.HTTPError) as err_504:
+                        urllib.request.urlopen(
+                            urllib.request.Request(f"{base}/api/v1/subtitle/movies/rot.mkv/0", headers=hdrs),
+                            context=ctx, timeout=5,
+                        )
+                    self.assertEqual(err_504.exception.code, 504)
             finally:
                 srv.shutdown()
+
+    def test_embedded_subtitle_silent_hang_times_out_and_reaps_child(self) -> None:
+        if sys.platform == "win32":
+            self.skipTest("POSIX select timeout test")
+        import subprocess
+
+        real_popen = subprocess.Popen
+        spawned: list[subprocess.Popen[bytes]] = []
+
+        def _silent_popen(*_args: object, **_kwargs: object) -> subprocess.Popen[bytes]:
+            proc = real_popen(
+                [sys.executable, "-c", "import signal; signal.pause()"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+            spawned.append(proc)
+            return proc
+
+        t0 = time.monotonic()
+        with mock.patch.object(media_transcoder, "_SUBTITLE_TIMEOUT_S", 0.25), \
+             mock.patch("chaos_vr_baker.media_transcoder.shutil.which", return_value="/usr/bin/ffmpeg"), \
+             mock.patch("chaos_vr_baker.media_transcoder.subprocess.Popen", side_effect=_silent_popen):
+            with self.assertRaises(RuntimeError) as ctx:
+                media_transcoder.extract_subtitle_webvtt(Path("/tmp/silent.mkv"), track_index=0)
+        elapsed = time.monotonic() - t0
+        self.assertIn("timed out", str(ctx.exception).lower())
+        self.assertLess(elapsed, 3.0)
+        self.assertEqual(len(spawned), 1)
+        self.assertIsNotNone(spawned[0].poll())
 
 
 if __name__ == "__main__":

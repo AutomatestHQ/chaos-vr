@@ -8,9 +8,11 @@ import json
 import math
 import os
 import re
+import select
 import shutil
 import stat
 import subprocess
+import sys
 import threading
 import time
 from collections import OrderedDict
@@ -86,6 +88,7 @@ HDR_TONEMAP_FILTER = (
 )
 MAX_SUBTITLE_BYTES = 8 * 1024 * 1024
 MAX_SUBTITLE_CUES = 50_000
+_SUBTITLE_TIMEOUT_S = 30.0
 MAX_START_S = 604800.0
 MAX_PROBE_CACHE_ENTRIES = 256
 _MAX_AUDIO_TRACK_INDEX = 63
@@ -775,7 +778,7 @@ def extract_subtitle_webvtt(
         ext = sidecar_path.suffix.lower()
         if ext not in _TEXT_SUBTITLE_EXTS:
             raise ValueError(f"Subtitle sidecar format cannot convert to WebVTT: {ext!r}")
-        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
             fd = os.open(str(sidecar_path), open_flags)
         except OSError as exc:
@@ -815,14 +818,33 @@ def extract_subtitle_webvtt(
     exceeded = False
     timed_out = False
     completed_read = False
-    deadline = time.monotonic() + 30.0
+    deadline = time.monotonic() + _SUBTITLE_TIMEOUT_S
     try:
         if proc.stdout is not None:
             read_fn = getattr(proc.stdout, "read1", proc.stdout.read)
+            stdout_fd: int | None = None
+            if sys.platform != "win32":
+                try:
+                    raw_fd = proc.stdout.fileno()
+                except (AttributeError, OSError, ValueError):
+                    raw_fd = None
+                if isinstance(raw_fd, int) and not isinstance(raw_fd, bool) and raw_fd >= 0:
+                    stdout_fd = raw_fd
             while True:
-                if time.monotonic() >= deadline:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     timed_out = True
                     break
+                if stdout_fd is not None:
+                    try:
+                        ready, _, _ = select.select([stdout_fd], [], [], remaining)
+                    except InterruptedError:
+                        continue
+                    except (OSError, ValueError):
+                        break
+                    if not ready:
+                        timed_out = True
+                        break
                 want = min(65536, (MAX_SUBTITLE_BYTES + 1) - len(buf))
                 chunk = read_fn(want)
                 if not chunk:

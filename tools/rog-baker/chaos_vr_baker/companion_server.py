@@ -1424,8 +1424,11 @@ def _make_handler(state: CompanionState) -> type[BaseHTTPRequestHandler]:
             except ValueError as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
-            except RuntimeError:
-                self._send_json(HTTPStatus.NOT_FOUND, {"error": "subtitle_unavailable"})
+            except RuntimeError as exc:
+                if "timed out" in str(exc).lower():
+                    self._send_json(HTTPStatus.GATEWAY_TIMEOUT, {"error": "subtitle_timeout"})
+                else:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "subtitle_unavailable"})
                 return
             raw = vtt_text.encode("utf-8")
             path_only = urllib.parse.urlsplit(self.path).path
