@@ -2261,6 +2261,7 @@ class MainActivity : Activity() {
                 renderer.diegeticMenuOpen = true
             } else {
                 renderer.diegeticMenuOpen = false
+                renderer.clearGazedDeckTarget()
                 renderer.deckState = snap
             }
         }

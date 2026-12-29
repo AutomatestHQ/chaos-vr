@@ -640,16 +640,21 @@ object CardooInputRouter {
         private var currentTargetKey: String? = null
         private var dwellStartMs = 0L
         private var firedForTile = false
+        private var cooldownActive = false
         private var cooldownUntilMs = 0L
         private var lastNowMs = Long.MIN_VALUE
 
         fun update(active: Boolean, tileId: Int, nowMs: Long, targetKey: String? = null): DeckDwellSnapshot {
             if (!active || tileId < 0) {
-                reset()
+                currentTileId = -1
+                currentTargetKey = null
+                dwellStartMs = 0L
+                firedForTile = false
                 return DeckDwellSnapshot(-1, 0f, -1)
             }
             val resolvedKey = targetKey ?: tileId.toString()
             if (nowMs < lastNowMs) {
+                cooldownActive = false
                 cooldownUntilMs = 0L
                 lastNowMs = nowMs
                 currentTileId = tileId
@@ -659,14 +664,17 @@ object CardooInputRouter {
                 return DeckDwellSnapshot(tileId, 0f, -1)
             }
             lastNowMs = nowMs
-            if (nowMs < cooldownUntilMs) {
-                if (tileId != currentTileId || resolvedKey != currentTargetKey) {
-                    currentTileId = tileId
-                    currentTargetKey = resolvedKey
-                    firedForTile = false
+            if (cooldownActive) {
+                if (nowMs < cooldownUntilMs) {
+                    if (tileId != currentTileId || resolvedKey != currentTargetKey) {
+                        currentTileId = tileId
+                        currentTargetKey = resolvedKey
+                        firedForTile = false
+                    }
+                    dwellStartMs = if (firedForTile) nowMs else Long.MAX_VALUE
+                    return DeckDwellSnapshot(tileId, 0f, -1)
                 }
-                dwellStartMs = if (firedForTile) nowMs else Long.MAX_VALUE
-                return DeckDwellSnapshot(tileId, 0f, -1)
+                cooldownActive = false
             }
             if (tileId != currentTileId || resolvedKey != currentTargetKey || nowMs < dwellStartMs) {
                 currentTileId = tileId
@@ -678,11 +686,16 @@ object CardooInputRouter {
             if (firedForTile) {
                 return DeckDwellSnapshot(tileId, 0f, -1)
             }
-            val elapsed = (nowMs - dwellStartMs).coerceAtLeast(0L)
+            val elapsed = if (dwellStartMs < 0L && nowMs > Long.MAX_VALUE + dwellStartMs) {
+                Long.MAX_VALUE
+            } else {
+                (nowMs - dwellStartMs).coerceAtLeast(0L)
+            }
             val progress = (elapsed.toFloat() / dwellMs.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
             if (elapsed >= dwellMs) {
                 firedForTile = true
                 val safeCooldown = cooldownMs.coerceAtLeast(0L)
+                cooldownActive = safeCooldown > 0L
                 cooldownUntilMs = if (nowMs > Long.MAX_VALUE - safeCooldown) Long.MAX_VALUE else nowMs + safeCooldown
                 return DeckDwellSnapshot(tileId, 1f, tileId)
             }
@@ -694,6 +707,7 @@ object CardooInputRouter {
             currentTargetKey = null
             dwellStartMs = 0L
             firedForTile = false
+            cooldownActive = false
             cooldownUntilMs = 0L
             lastNowMs = Long.MIN_VALUE
         }

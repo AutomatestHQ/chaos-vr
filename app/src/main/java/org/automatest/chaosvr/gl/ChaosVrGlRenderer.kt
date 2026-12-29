@@ -103,6 +103,10 @@ class ChaosVrGlRenderer(
         private set
     @Volatile var gazedDeckTarget: Pair<Int, String>? = null
         private set
+
+    fun clearGazedDeckTarget() {
+        gazedDeckTarget = null
+    }
     @Volatile private var deckDwellProgress: Float = 0f
     @Volatile var gazedVoxelHit: VoxelHit? = null
         private set

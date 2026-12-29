@@ -131,10 +131,27 @@ class Cycle5EndToEndPolicyTest {
         // Backward clock jump resets active cooldown cleanly without locking dwell out.
         assertEquals(0f, dwell.update(true, slot0, 100L, keyFile).progress, 1e-4f)
         assertEquals(slot0, dwell.update(true, slot0, 1_300L, keyFile).firedTileId)
-        // Cooldown arithmetic near Long.MAX_VALUE saturates instead of overflowing negative.
-        assertEquals(0f, dwell.update(true, slot0, Long.MAX_VALUE - 1_200L, keyA).progress, 1e-4f)
-        assertEquals(slot0, dwell.update(true, slot0, Long.MAX_VALUE, keyA).firedTileId)
-        assertEquals(-1, dwell.update(true, slot0, Long.MAX_VALUE, keyB).firedTileId)
+        // Discriminating cooldown saturation near Long.MAX_VALUE (wraparound would fire keyB early).
+        val satDwell = CardooInputRouter.DeckDwellTracker(dwellMs = 10L, cooldownMs = 350L)
+        assertEquals(0f, satDwell.update(true, slot0, Long.MAX_VALUE - 110L, keyA).progress, 1e-4f)
+        assertEquals(slot0, satDwell.update(true, slot0, Long.MAX_VALUE - 100L, keyA).firedTileId)
+        assertEquals(-1, satDwell.update(true, slot0, Long.MAX_VALUE - 50L, keyB).firedTileId)
+        assertEquals(-1, satDwell.update(true, slot0, Long.MAX_VALUE - 10L, keyB).firedTileId)
+        // Glancing off (!active / tileId < 0) preserves active cooldown when cooldownMs > dwellMs.
+        val longCd = CardooInputRouter.DeckDwellTracker(dwellMs = 300L, cooldownMs = 1_000L)
+        assertEquals(0f, longCd.update(true, slot0, 700L, keyA).progress, 1e-4f)
+        assertEquals(slot0, longCd.update(true, slot0, 1_000L, keyA).firedTileId)
+        assertEquals(-1, longCd.update(false, -1, 1_016L, null).tileId)
+        assertEquals(-1, longCd.update(true, slot0, 1_032L, keyA).firedTileId)
+        assertEquals(-1, longCd.update(true, slot0, 1_332L, keyA).firedTileId)
+        assertEquals(0f, longCd.update(true, slot0, 2_000L, keyA).progress, 1e-4f)
+        assertEquals(slot0, longCd.update(true, slot0, 2_300L, keyA).firedTileId)
+        // Negative timestamps do not lock out cooldown or overflow elapsed subtraction.
+        val negDwell = CardooInputRouter.DeckDwellTracker(dwellMs = 1_200L, cooldownMs = 350L)
+        assertEquals(0f, negDwell.update(true, slot0, -100L, keyA).progress, 1e-4f)
+        assertEquals(slot0, negDwell.update(true, slot0, 1_100L, keyA).firedTileId)
+        assertEquals(0f, negDwell.update(true, slot0, -100L, keyB).progress, 1e-4f)
+        assertEquals(slot0, negDwell.update(true, slot0, Long.MAX_VALUE, keyB).firedTileId)
     }
 
     @Test
@@ -272,6 +289,7 @@ class Cycle5EndToEndPolicyTest {
 
         val syncDeck = sliceBetween(main, "private fun syncDeckStateToRenderer()", "private fun syncParentDrawer()")
         assertTrue(syncDeck.indexOf("renderer.deckState = snap") < syncDeck.indexOf("renderer.diegeticMenuOpen = true"))
+        assertTrue(syncDeck.contains("renderer.clearGazedDeckTarget()"))
 
         for (id in listOf("hint_dismiss_btn", "active_downloads_dismiss_btn", "look_panel_close_btn", "exp_panel_close_btn", "enjoy_panel_close_btn")) {
             assertTrue("Missing $id in KidHubOverlay.kt", hub.contains("\"$id\""))
