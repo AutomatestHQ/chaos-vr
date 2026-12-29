@@ -7,10 +7,13 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
+import android.text.Editable
+import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.Window
+import android.view.WindowManager
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -65,6 +68,8 @@ object CompanionPairDialog {
             textSize = 14f
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
+            isClickable = true
+            isFocusable = true
             setTextColor(Color.parseColor("#FFFFFF"))
             val sz = (44f * density).toInt()
             minWidth = sz
@@ -129,6 +134,13 @@ object CompanionPairDialog {
                 topMargin = (8f * density).toInt()
             },
         )
+        uriField.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                errorView.visibility = View.GONE
+            }
+            override fun afterTextChanged(s: Editable?) = Unit
+        })
 
         fun makeActionBtn(label: String, bgHex: String, onClick: () -> Unit): TextView =
             TextView(context).apply {
@@ -189,6 +201,8 @@ object CompanionPairDialog {
         dialog.setContentView(scroller)
         val targetW = minOf(dm.widthPixels - (32f * density).toInt(), (520f * density).toInt())
             .coerceAtLeast((240f * density).toInt())
+        @Suppress("DEPRECATION")
+        dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         dialog.window?.setLayout(targetW, ViewGroup.LayoutParams.WRAP_CONTENT)
         dialog.setOnShowListener {
             if (!uriField.text.isNullOrEmpty()) {

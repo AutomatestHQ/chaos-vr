@@ -91,14 +91,16 @@ class WorldCardView(
 
         drawBadgeIcon(canvas, width - 28f * density, 26f * density, 12f * density, accentCol)
 
-        // Title and short tagline (zero-alloc truncation inside 20dp corner clearance)
+        // Title and short tagline (surrogate-safe truncation inside 20dp corner clearance)
         canvas.drawText(theme.title, 14f * density, height - 28f * density, titlePaint)
         val maxTagWidth = (width - 32f * density).coerceAtLeast(0f)
-        val fitLen = tagPaint.breakText(theme.tagline, true, maxTagWidth, null)
-        val shortTag = if (fitLen < theme.tagline.length) {
-            theme.tagline.take((fitLen - 1).coerceAtLeast(0)) + "…"
-        } else {
+        val shortTag = if (tagPaint.measureText(theme.tagline) <= maxTagWidth) {
             theme.tagline
+        } else {
+            val avail = (maxTagWidth - tagPaint.measureText("…")).coerceAtLeast(0f)
+            var cut = tagPaint.breakText(theme.tagline, true, avail, null).coerceAtLeast(0)
+            if (cut > 0 && theme.tagline[cut - 1].isHighSurrogate()) cut -= 1
+            theme.tagline.take(cut) + "…"
         }
         canvas.drawText(shortTag, 14f * density, height - 13f * density, tagPaint)
 

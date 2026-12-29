@@ -776,6 +776,7 @@ class MainActivity : Activity() {
                 true
             }
             CardooInputRouter.CardooCommand.DeckNextPage -> {
+                deckLaunchEpoch.incrementAndGet()
                 val (p, lp) = session.stepDeckForward()
                 syncDeckStateToRenderer()
                 val msg = if (p == CardooInputRouter.DECK_PAGE_CONTROL) {
@@ -788,6 +789,7 @@ class MainActivity : Activity() {
                 true
             }
             CardooInputRouter.CardooCommand.DeckPrevPage -> {
+                deckLaunchEpoch.incrementAndGet()
                 val (p, lp) = session.stepDeckBackward()
                 syncDeckStateToRenderer()
                 val msg = if (p == CardooInputRouter.DECK_PAGE_CONTROL) {
@@ -1018,6 +1020,7 @@ class MainActivity : Activity() {
         if (session.restTimer.mode != RestMode.ACTIVE) return
         val deckSnap = session.snapshotDeckRenderState()
         if (CardooInputRouter.dwellTargetKey(tileId, deckSnap) != expectedTargetKey) return
+        deckLaunchEpoch.incrementAndGet()
         fun playActionChime(fallback: () -> Unit) {
             if (viaDwell) audioEngine.playDwellLock() else fallback()
         }
@@ -1270,7 +1273,6 @@ class MainActivity : Activity() {
     }
 
     private fun launchDeckLibraryEntry(entry: CardooInputRouter.DeckLibraryEntry, viaDwell: Boolean) {
-        deckLaunchEpoch.incrementAndGet()
         fun playChime(fallback: () -> Unit) {
             if (viaDwell) audioEngine.playDwellLock() else fallback()
         }

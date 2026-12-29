@@ -459,8 +459,15 @@ class MediaThumbnailLoader(context: Context) {
         c.drawText(stereoMode.label, POSTER_W * 0.5f, POSTER_H * 0.78f, paint)
         paint.color = Color.parseColor("#FFFFFF")
         paint.textSize = 12.5f
-        val fitLen = paint.breakText(label, true, POSTER_W - 28f, null)
-        val trimmed = if (fitLen < label.length) label.take((fitLen - 1).coerceAtLeast(0)) + "…" else label
+        val maxTitleWidth = POSTER_W - 28f
+        val trimmed = if (paint.measureText(label) <= maxTitleWidth) {
+            label
+        } else {
+            val avail = (maxTitleWidth - paint.measureText("…")).coerceAtLeast(0f)
+            var cut = paint.breakText(label, true, avail, null).coerceAtLeast(0)
+            if (cut > 0 && label[cut - 1].isHighSurrogate()) cut -= 1
+            label.take(cut) + "…"
+        }
         c.drawText(trimmed, POSTER_W * 0.5f, POSTER_H * 0.90f, paint)
         return bmp
     }
