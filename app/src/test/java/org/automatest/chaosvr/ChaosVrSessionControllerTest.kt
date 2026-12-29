@@ -419,11 +419,15 @@ class ChaosVrSessionControllerTest {
         assertEquals(0, s.nextDeckLibraryPage())
         assertEquals(0, s.prevDeckLibraryPage())
 
-        // snapshotDeckRenderState skips heavy list build when Deck is closed or on Page 1.
-        assertTrue(s.snapshotDeckRenderState().libraryPageItems.isEmpty())
+        // snapshotDeckRenderState skips heavy list build when Deck is closed or on Page 1 (verified on non-empty WORLDS tab).
+        s.selectDeckLibraryTab(CardooInputRouter.DeckLibraryTab.WORLDS)
         s.setDeckPage(CardooInputRouter.DECK_PAGE_LIBRARY)
+        assertEquals(8, s.snapshotDeckRenderState().libraryPageItems.size)
         assertEquals(CardooInputRouter.DECK_PAGE_CONTROL, s.setDeckPage(CardooInputRouter.DECK_PAGE_CONTROL))
         assertEquals(0, s.deckLibraryPage)
+        assertTrue(s.snapshotDeckRenderState().libraryPageItems.isEmpty())
+        assertEquals(0, s.snapshotDeckRenderState().movieCount)
+        s.setDeckPage(CardooInputRouter.DECK_PAGE_LIBRARY)
         s.closeDiegeticMenu()
         assertEquals(CardooInputRouter.DECK_PAGE_CONTROL, s.deckPage)
         assertEquals(0, s.deckLibraryPage)

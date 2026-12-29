@@ -629,7 +629,7 @@ class CardooInputRouterTest {
         assertEquals(8, CardooInputRouter.sliceLibraryPage(worldEntries, -2).size)
 
         // Rides: 10 curated (#1 OFFLINE local preferred, #2 truncated local -> STREAM, #3 STREAM, #4-#9 SYNC_PC, #10 BUILT_IN)
-        // + 3 extras (remote-only STREAM, local+remote matched OFFLINE, local-only OFFLINE) = 13 total.
+        // + 4 extras (remote-only STREAM, local+remote matched OFFLINE, truncated extra -> STREAM, local-only OFFLINE) = 14 total.
         val localExps = listOf(
             local("Hyper Coaster", "01-hyper-rollercoaster.360-sbs.mp4", 1000L, CinemaStereoMode.VR360_SBS),
             local("Waterslide Truncated", "02-tropical-jungle-waterslide.mp4", 10L, CinemaStereoMode.VR360_MONO),
@@ -686,6 +686,19 @@ class CardooInputRouterTest {
             remoteMovies = emptyList(),
         )
         assertTrue(activeExtra[13].isActive)
+        val activeRemoteExtra = CardooInputRouter.buildLibraryEntries(
+            tab = CardooInputRouter.DeckLibraryTab.RIDES,
+            worlds = worlds,
+            activeWorldSlug = "world-1",
+            activePillar = ChaosPillar.EXPERIENCE,
+            activeExperienceId = "extra-12",
+            activeCinemaMediaKey = null,
+            localExperiences = localExps,
+            remoteExperiences = remoteExps,
+            localMovies = emptyList(),
+            remoteMovies = emptyList(),
+        )
+        assertTrue(activeRemoteExtra[11].isActive)
 
         // Empty Page 2 slots reject gaze/hit-testing via hitTestDeckState.
         val partialState = CardooInputRouter.DeckRenderState(

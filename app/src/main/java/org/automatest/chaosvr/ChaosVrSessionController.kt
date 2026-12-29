@@ -540,8 +540,16 @@ class ChaosVrSessionController {
         val pageCount = CardooInputRouter.libraryPageCount(activeItems.size)
         val safePage = deckLibraryPage.coerceIn(0, pageCount - 1)
         deckLibraryPage = safePage
-        val rideCount = deckLibraryEntries(CardooInputRouter.DeckLibraryTab.RIDES).size
-        val movieCount = deckLibraryEntries(CardooInputRouter.DeckLibraryTab.MOVIES).size
+        val rideCount = if (deckLibraryTab == CardooInputRouter.DeckLibraryTab.RIDES) {
+            activeItems.size
+        } else {
+            deckLibraryEntries(CardooInputRouter.DeckLibraryTab.RIDES).size
+        }
+        val movieCount = if (deckLibraryTab == CardooInputRouter.DeckLibraryTab.MOVIES) {
+            activeItems.size
+        } else {
+            deckLibraryEntries(CardooInputRouter.DeckLibraryTab.MOVIES).size
+        }
         return CardooInputRouter.DeckRenderState(
             page = deckPage,
             activePillar = activePillar,

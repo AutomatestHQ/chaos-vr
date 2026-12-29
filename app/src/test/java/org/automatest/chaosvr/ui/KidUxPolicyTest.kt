@@ -119,6 +119,12 @@ class KidUxPolicyTest {
         val adr = File("../docs/adr/ADR-019-glasses-only-deck-vs-coppa-zero-mic.md").readText()
         assertTrue(adr.contains("RECORD_AUDIO") && adr.contains("Cycle 4") && adr.contains("check_coppa_zero_egress.py"))
         assertTrue(main.contains("private fun stopActiveMediaPlayback()") && main.contains("private fun playCustomLocalExperience("))
+        val p1Look = main.substringAfter("CardooInputRouter.DECK_TILE_LOOK ->").substringBefore("CardooInputRouter.DECK_TILE_EXPERIENCE ->")
+        val p1Exp = main.substringAfter("CardooInputRouter.DECK_TILE_EXPERIENCE ->").substringBefore("CardooInputRouter.DECK_TILE_CINEMA ->")
+        val p1Cin = main.substringAfter("CardooInputRouter.DECK_TILE_CINEMA ->").substringBefore("CardooInputRouter.DECK_TILE_PAGE_LIBRARY ->")
+        assertTrue(p1Look.contains("stopActiveMediaPlayback()"))
+        assertTrue(p1Exp.contains("stopActiveMediaPlayback()"))
+        assertTrue(p1Cin.contains("stopActiveMediaPlayback()"))
         assertTrue(renderer.contains("hitTestDeckState("))
         assertTrue(renderer.contains("trimEnd()"))
     }

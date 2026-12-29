@@ -1027,6 +1027,7 @@ class MainActivity : Activity() {
         }
         when (tileId) {
             CardooInputRouter.DECK_TILE_LOOK -> {
+                stopActiveMediaPlayback()
                 session.selectPillar(ChaosPillar.LOOK)
                 session.closeDiegeticMenu()
                 renderer.requestWorldSwitch(session.activeWorld)
@@ -1037,6 +1038,9 @@ class MainActivity : Activity() {
                 playActionChime { audioEngine.playWorldSwitch() }
             }
             CardooInputRouter.DECK_TILE_EXPERIENCE -> {
+                if (session.activePillar == ChaosPillar.CINEMA || session.activeExperienceId == ExperienceCatalog.PROCEDURAL_COASTER_ID) {
+                    stopActiveMediaPlayback()
+                }
                 session.selectPillar(ChaosPillar.EXPERIENCE)
                 session.closeDiegeticMenu()
                 renderer.requestWorldSwitch(session.activeWorld)
@@ -1047,6 +1051,9 @@ class MainActivity : Activity() {
                 playActionChime { audioEngine.playWorldSwitch() }
             }
             CardooInputRouter.DECK_TILE_CINEMA -> {
+                if (session.activePillar == ChaosPillar.EXPERIENCE) {
+                    stopActiveMediaPlayback()
+                }
                 session.selectPillar(ChaosPillar.CINEMA)
                 session.closeDiegeticMenu()
                 renderer.requestWorldSwitch(session.activeWorld)
@@ -1277,7 +1284,7 @@ class MainActivity : Activity() {
                 }
                 if (entry.status == CardooInputRouter.DeckLibraryStatus.SYNC_PC) {
                     renderer.showToast("SYNC PC: ${exp.title}")
-                    playChime { audioEngine.playDeckDismiss() }
+                    audioEngine.playDeckDismiss()
                     return
                 }
                 val local = entry.mediaFilename?.let { fn ->
@@ -1308,7 +1315,7 @@ class MainActivity : Activity() {
                 val remote = ExperienceCatalog.matchCompanionItem(exp, session.companionCatalog.experiences)
                 if (remote == null || companionClient == null) {
                     renderer.showToast(if (remote != null) "COMPANION OFFLINE" else "SYNC PC: ${exp.title}")
-                    playChime { audioEngine.playDeckDismiss() }
+                    audioEngine.playDeckDismiss()
                     return
                 }
                 if (session.activePillar == ChaosPillar.EXPERIENCE && session.activeExperienceId == exp.id && moviePlayer.isPlaying()) {
@@ -1359,7 +1366,7 @@ class MainActivity : Activity() {
                 }
                 if (remoteExtra == null || companionClient == null) {
                     renderer.showToast(if (remoteExtra != null) "COMPANION OFFLINE" else "SYNC PC: ${entry.title}")
-                    playChime { audioEngine.playDeckDismiss() }
+                    audioEngine.playDeckDismiss()
                     return
                 }
                 if (session.activePillar == ChaosPillar.EXPERIENCE && session.activeExperienceId == remoteExtra.id && moviePlayer.isPlaying()) {
@@ -1415,7 +1422,7 @@ class MainActivity : Activity() {
                 }
                 if (remoteMovie == null || companionClient == null) {
                     renderer.showToast(if (remoteMovie != null) "COMPANION OFFLINE" else "SYNC PC: ${entry.title}")
-                    playChime { audioEngine.playDeckDismiss() }
+                    audioEngine.playDeckDismiss()
                     return
                 }
                 if (session.activePillar == ChaosPillar.CINEMA &&
@@ -1539,13 +1546,13 @@ class MainActivity : Activity() {
     }
 
     private fun playExperienceMediaIfAvailable(item: VrExperienceItem, localFileOverride: File? = null): Boolean {
-        clearPendingScrub()
-        persistCurrentMovieResume()
-        session.setActiveCinemaMediaKey(null)
         if (item.isBuiltInProcedural) {
             stopActiveMediaPlayback()
             return true
         }
+        clearPendingScrub()
+        persistCurrentMovieResume()
+        session.setActiveCinemaMediaKey(null)
         val local = if (localFileOverride != null) {
             cachedLocalExperiences.firstOrNull { it.videoFile.name.equals(localFileOverride.name, ignoreCase = true) }
         } else {
