@@ -60,7 +60,7 @@ class ChaosVrGlRenderer(
     var onSpriteDissolved: ((totalDissolved: Int) -> Unit)? = null
     var onCinemaSurfaceReady: ((Surface) -> Unit)? = null
     var onGazeRecenterTriggered: (() -> Unit)? = null
-    var onDeckTileActivated: ((tileId: Int) -> Unit)? = null
+    var onDeckTileActivated: ((tileId: Int, expectedTargetKey: String) -> Unit)? = null
     var onDeckOpenedByNadir: (() -> Unit)? = null
     var onDeckDismissedByHeadShake: (() -> Unit)? = null
 
@@ -101,6 +101,12 @@ class ChaosVrGlRenderer(
     @Volatile var deckState: CardooInputRouter.DeckRenderState = CardooInputRouter.DeckRenderState()
     @Volatile var gazedDeckTile: Int = -1
         private set
+    @Volatile var gazedDeckTarget: Pair<Int, String>? = null
+        private set
+
+    fun clearGazedDeckTarget() {
+        gazedDeckTarget = null
+    }
     @Volatile private var deckDwellProgress: Float = 0f
     @Volatile var gazedVoxelHit: VoxelHit? = null
         private set
@@ -1193,6 +1199,7 @@ class ChaosVrGlRenderer(
             gazeRecenterProgress = 0f
             deckDwellProgress = 0f
             gazedDeckTile = -1
+            gazedDeckTarget = null
             wasDeckOpen = diegeticMenuOpen
             return
         }
@@ -1252,6 +1259,7 @@ class ChaosVrGlRenderer(
             if (headShakeDetector.update(true, yawDeg, nowMs)) {
                 deckDwellTracker.reset()
                 gazedDeckTile = -1
+                gazedDeckTarget = null
                 deckDwellProgress = 0f
                 onDeckDismissedByHeadShake?.invoke()
                 return
@@ -1271,8 +1279,11 @@ class ChaosVrGlRenderer(
                 outUv = deckHitUv,
             )
             val hitTile = if (hit) CardooInputRouter.hitTestDeckState(deckHitUv[0], deckHitUv[1], state) else -1
-            val dwellSnap = deckDwellTracker.update(true, hitTile, nowMs)
+            val dwellKey = CardooInputRouter.dwellTargetKey(hitTile, state)
+            val activeHitTile = if (dwellKey != null) hitTile else -1
+            val dwellSnap = deckDwellTracker.update(true, activeHitTile, nowMs, dwellKey)
             gazedDeckTile = dwellSnap.tileId
+            gazedDeckTarget = if (dwellSnap.tileId >= 0 && dwellKey != null) dwellSnap.tileId to dwellKey else null
             deckDwellProgress = dwellSnap.progress
             if (state != lastUploadedDeckState || gazedDeckTile != lastUploadedGazedTile) {
                 val db = deckBitmap
@@ -1292,12 +1303,13 @@ class ChaosVrGlRenderer(
                     }
                 }
             }
-            if (dwellSnap.firedTileId >= 0) {
-                onDeckTileActivated?.invoke(dwellSnap.firedTileId)
+            if (dwellSnap.firedTileId >= 0 && dwellKey != null) {
+                onDeckTileActivated?.invoke(dwellSnap.firedTileId, dwellKey)
             }
         } else {
             wasDeckOpen = false
             gazedDeckTile = -1
+            gazedDeckTarget = null
             deckDwellProgress = 0f
             deckDwellTracker.reset()
             headShakeDetector.reset()

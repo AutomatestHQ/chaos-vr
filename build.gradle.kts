@@ -77,11 +77,11 @@ subprojects {
 
 tasks.register("jacocoCoverageGate") {
     group = "verification"
-    description = "Enforces >= 88% combined line and instruction coverage across testable Kotlin modules."
+    description = "Enforces >= 92% combined line and instruction coverage across testable Kotlin modules."
     dependsOn(subprojects.map { "${it.path}:jacocoTestReport" })
 
     doLast {
-        val minRatio = 0.88
+        val minRatio = 0.92
         var totalLineCovered = 0L
         var totalLineMissed = 0L
         var totalInstrCovered = 0L
