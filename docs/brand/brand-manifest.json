@@ -1,33 +1,33 @@
 {
   "adaptiveIconMetrics": {
     "canvasDp": 108,
-    "maxVertexRadiusDp": 24.86,
-    "minAirGapMoatDp": 3.23,
+    "maxVertexRadiusDp": 24.65,
+    "minAirGapMoatDp": 3.38,
     "safeZoneLimitDp": 25.0,
     "translateDp": [
-      18,
-      18
+      0,
+      0
     ],
-    "viewportScale": 0.0703125
+    "viewportScale": 1.0
   },
   "canonicalName": "Chaos VR",
-  "designSystem": "Caliber Design System v2.0",
+  "designSystem": "Caliber Design System v2.1",
   "files": {
     "app/src/main/res/drawable/ic_launcher_background.xml": {
       "bytes": 365,
       "sha256": "a572a547252d1c1214217345f9523afa6624492b3cd7d6045d3b30937682f019"
     },
     "app/src/main/res/drawable/ic_launcher_foreground.xml": {
-      "bytes": 1558,
-      "sha256": "59de38590a24f22bca3dcf1647c9ae5f82e3a3e0a9d8a05f235abc4064ed7eed"
+      "bytes": 1435,
+      "sha256": "01249613cc89327c16853a15590cce52c0fad4c69816a3ac7d62785e6ed924a3"
     },
     "app/src/main/res/drawable/ic_launcher_monochrome.xml": {
-      "bytes": 1369,
-      "sha256": "8be671c4c1c426c72eaef21f6d842b185a1bf176ac6a3ffda620e3823d39d8ec"
+      "bytes": 1023,
+      "sha256": "2ce3edcf83f12eb440471d517171dfc6dba912b56062e66379da466d130cc8ed"
     },
     "app/src/main/res/drawable/ic_stat_chaosvr.xml": {
-      "bytes": 957,
-      "sha256": "7c235a740ed990f9fe34d1f757600e645a2a107868165ec52a21831085b2eaef"
+      "bytes": 869,
+      "sha256": "c44c0bd285be35338cb83ce8624718374d8144baac39130bf656a3ec575a8117"
     },
     "docs/brand/chaos-vr-lockup-dark.svg": {
       "bytes": 1740,

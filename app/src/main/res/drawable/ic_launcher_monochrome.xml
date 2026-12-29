@@ -5,26 +5,9 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Android 13-16 Material You true alpha-mask monochrome (CCW negative-space visor bay & voxel glints) -->
-    <group
-        android:translateX="18"
-        android:translateY="18"
-        android:scaleX="0.0703125"
-        android:scaleY="0.0703125">
-        <path
-            android:fillColor="#0F172A"
-            android:pathData="M 340 246 H 484 V 322 H 264 Z" />
-        <path
-            android:fillColor="#0F172A"
-            android:pathData="M 540 246 H 684 L 760 322 H 540 Z" />
-        <path
-            android:fillColor="#0F172A"
-            android:pathData="M 264 368 H 760 L 840 448 V 644 L 736 748 H 592 L 532 688 H 492 L 432 748 H 288 L 184 644 V 448 Z M 280 436 L 252 464 V 616 L 316 680 H 442 L 490 632 H 534 L 582 680 H 708 L 772 616 V 464 L 744 436 Z" />
-        <path
-            android:fillColor="#0F172A"
-            android:pathData="M 314 482 H 454 V 622 H 314 Z M 334 558 H 390 V 502 H 334 Z" />
-        <path
-            android:fillColor="#0F172A"
-            android:pathData="M 570 482 H 710 V 622 H 570 Z M 590 558 H 646 V 502 H 590 Z" />
-    </group>
+    <!-- Caliber v2.1 (caliber-v1): single-fill monochrome alpha mask; max_r = 24.65dp <= 25.00dp -->
+    <path
+        android:fillColor="#000000"
+        android:fillType="evenOdd"
+        android:pathData="M39.938,33.75L68.062,33.75L72,37.688L72,40.5L64.969,40.5L63,38.531L45,38.531L43.031,40.5L36,40.5L36,37.688Z M72,70.312L72,67.5L64.969,67.5L63,69.469L45,69.469L43.031,67.5L36,67.5L36,70.312L39.938,74.25L68.062,74.25Z M45,43.875L63,43.875L68.062,48.938L68.062,59.062L63,64.125L45,64.125L39.938,59.062L39.938,48.938Z M43.875,51.188L43.875,56.812L47.25,60.188L60.75,60.188L64.125,56.812L64.125,51.188L60.75,47.812L47.25,47.812Z M50.625,51.188L57.375,51.188L59.062,52.875L59.062,55.125L57.375,56.812L50.625,56.812L48.938,55.125L48.938,52.875Z"/>
 </vector>

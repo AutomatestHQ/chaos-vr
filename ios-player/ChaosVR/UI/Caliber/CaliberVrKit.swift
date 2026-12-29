@@ -1,0 +1,493 @@
+// SPDX-License-Identifier: MIT
+import SwiftUI
+import UIKit
+
+/// Caliber Design System v2.1 tokens and ProMotion 120Hz configuration for Chaos VR iOS/iPadOS.
+public enum CaliberVrTokens {
+    public static let designSystemVersion = "2.1"
+    public static let dataGeometry = "caliber-v1"
+    public static let productionTunerEnabled = false
+    public static let caDisableMinimumFrameDurationOnPhone = true
+
+    public static let lightBgL0Hex = "#FFFFFF"
+    public static let lightSurfaceL1Hex = "#F8FAFC"
+    public static let lightSurfaceL2Hex = "#E2E8F0"
+    public static let darkBgL0Hex = "#0F172A"
+    public static let darkSurfaceL1Hex = "#162033"
+    public static let darkSurfaceL2Hex = "#1E293B"
+    public static let borderInteractiveHex = "#64748B"
+    public static let titaniumRailHex = "#526378"
+    public static let deepNavyRailHex = "#00335C"
+    public static let emeraldLightHex = "#3C8527"
+    public static let emeraldDarkHex = "#4ADE32"
+    public static let garnetErrorHex = "#C4162A"
+
+    /// House default hit-target floor (48.0pt >= 44.0pt Apple HIG minimum).
+    public static let iosMinHitTargetPt: CGFloat = 48.0
+    public static let displayLineHeightMultiplier: CGFloat = 1.15
+    public static let numericFormat = "tabular-nums slashed-zero"
+    public static let maxPrimaryCtasPerSurface = 1
+    public static let syncFeedbackMaxMs = 100
+    public static let totalSettleMaxMs = 400
+    public static let scrimAlpha: Double = 0.56
+    public static let rubberBandCoefficient: CGFloat = 0.55
+
+    public static func accentHex(darkTheme: Bool) -> String {
+        darkTheme ? emeraldDarkHex : emeraldLightHex
+    }
+
+    public static func surfaceL2Hex(darkTheme: Bool) -> String {
+        darkTheme ? darkSurfaceL2Hex : lightSurfaceL2Hex
+    }
+
+    public static func concentricOuterRadius(innerRadius: CGFloat, padding: CGFloat) -> CGFloat {
+        max(0, innerRadius) + max(0, padding)
+    }
+}
+
+/// All 10 Caliber v2.1 motion & UX laws ([11]..[20]) adapted for 120Hz ProMotion SwiftUI.
+@MainActor
+public enum CaliberVrMotion {
+    public static let allLaws: [String] = [
+        "ConfirmPulse",
+        "SharedElementMorph",
+        "OpticalIconSwap",
+        "RubberBandBoundary",
+        "MaskedDirectionalReveal",
+        "StagedFocusScrim",
+        "FrequencyZeroGate",
+        "FittsHitTargetGuard",
+        "HicksProgressiveDisclosure",
+        "DohertyFlowBudget",
+    ]
+
+    public static var reduceMotionEnabled: Bool {
+        UIAccessibility.isReduceMotionEnabled
+    }
+
+    /// [11] ConfirmPulse: crisp 120Hz ProMotion spring matching Kotlin/Baker k = 520, safe scale floor (0.96).
+    public static func confirmPulseAnimation(reduceMotion: Bool? = nil) -> Animation? {
+        (reduceMotion ?? reduceMotionEnabled) ? nil : .spring(response: 0.276, dampingFraction: 0.72)
+    }
+
+    /// [12] SharedElementMorph: world-card transition duration (0ms under Reduce Motion).
+    public static func sharedElementDurationMs(reduceMotion: Bool? = nil) -> Int {
+        (reduceMotion ?? reduceMotionEnabled) ? 0 : 300
+    }
+
+    /// [13] OpticalIconSwap: 180ms optical transition (0ms under Reduce Motion).
+    public static func opticalIconSwapDurationMs(reduceMotion: Bool? = nil) -> Int {
+        (reduceMotion ?? reduceMotionEnabled) ? 0 : 180
+    }
+
+    /// [14] RubberBandBoundary: overflow-safe d' = sign(d) * r / (1 + r / |d|), r = c * R.
+    public static func rubberBandOffset(distance: CGFloat, range: CGFloat, c: CGFloat = CaliberVrTokens.rubberBandCoefficient) -> CGFloat {
+        guard distance.isFinite, range.isFinite, c.isFinite, range > 0, c > 0, distance != 0 else { return 0 }
+        let mag = abs(distance)
+        let r = c * range
+        guard r > 0, r.isFinite, mag > 0 else { return 0 }
+        let damped = r / (1.0 + r / mag)
+        return distance < 0 ? -damped : damped
+    }
+
+    /// [15] MaskedDirectionalReveal duration.
+    public static func maskedRevealDurationMs(reduceMotion: Bool? = nil) -> Int {
+        (reduceMotion ?? reduceMotionEnabled) ? 0 : 260
+    }
+
+    /// [16] StagedFocusScrim opacity.
+    public static let stagedFocusScrimOpacity: Double = CaliberVrTokens.scrimAlpha
+
+    /// [17] FrequencyZeroGate: 0ms for head-tracking, HUD telemetry ticks, or Reduce Motion.
+    public static func frequencyZeroDurationMs(
+        requestedMs: Int,
+        highFrequency: Bool,
+        reduceMotion: Bool? = nil
+    ) -> Int {
+        if highFrequency || (reduceMotion ?? reduceMotionEnabled) || requestedMs <= 0 { return 0 }
+        return requestedMs
+    }
+
+    /// [18] FittsHitTargetGuard: enforces 48pt house floor (>= 44pt Apple HIG) on iOS/iPadOS.
+    public static func enforceHitTargetPt(_ requested: CGFloat) -> CGFloat {
+        guard requested.isFinite, requested >= CaliberVrTokens.iosMinHitTargetPt else {
+            return CaliberVrTokens.iosMinHitTargetPt
+        }
+        return requested
+    }
+
+    /// [19] HicksProgressiveDisclosure: max 1 primary CTA per card or dialog.
+    public static func allowsPrimaryCtaCount(_ count: Int) -> Bool {
+        (0...CaliberVrTokens.maxPrimaryCtasPerSurface).contains(count)
+    }
+
+    /// [20] DohertyFlowBudget: <= 100ms feedback and <= 400ms total settle.
+    public static func withinDohertyBudget(feedbackMs: Int, settleMs: Int) -> Bool {
+        feedbackMs >= 0 && feedbackMs <= CaliberVrTokens.syncFeedbackMaxMs &&
+            settleMs >= feedbackMs && settleMs <= CaliberVrTokens.totalSettleMaxMs
+    }
+}
+
+/// All 8 required states for every CaliberKit SwiftUI component.
+public enum CaliberComponentState: String, CaseIterable, Sendable {
+    case `default` = "default"
+    case hover = "hover"
+    case focusVisible = "focus_visible"
+    case active = "active"
+    case disabled = "disabled"
+    case loading = "loading"
+    case empty = "empty"
+    case error = "error"
+}
+
+/// All 12 shared CaliberKit component identifiers.
+public enum CaliberComponentKind: String, CaseIterable, Sendable {
+    case squircleBadge = "CaliberSquircleBadge"
+    case actionButton = "CaliberActionButton"
+    case calmPill = "CaliberCalmPill"
+    case cardSurface = "CaliberCardSurface"
+    case sharedModalSheet = "CaliberSharedModalSheet"
+    case segmentedSwitch = "CaliberSegmentedSwitch"
+    case statusIndicator = "CaliberStatusIndicator"
+    case disclosurePanel = "CaliberDisclosurePanel"
+    case toastBanner = "CaliberToastBanner"
+    case searchCommandBar = "CaliberSearchCommandBar"
+    case metricTile = "CaliberMetricTile"
+    case emptyErrorState = "CaliberEmptyErrorState"
+}
+
+public struct CaliberStateStyle: Sendable {
+    public let state: CaliberComponentState
+    public let containerHex: String
+    public let borderHex: String
+    public let contentHex: String
+    public let opacity: Double
+    public let focusRingPt: CGFloat
+    public let motionMs: Int
+}
+
+public extension CaliberComponentKind {
+    @MainActor
+    func stateStyle(
+        for state: CaliberComponentState,
+        darkTheme: Bool = true,
+        reduceMotion: Bool? = nil
+    ) -> CaliberStateStyle {
+        let l1 = darkTheme ? CaliberVrTokens.darkSurfaceL1Hex : CaliberVrTokens.lightSurfaceL1Hex
+        let l2 = CaliberVrTokens.surfaceL2Hex(darkTheme: darkTheme)
+        let accent = CaliberVrTokens.accentHex(darkTheme: darkTheme)
+        let fg = darkTheme ? "#FFFFFF" : "#0F172A"
+        let muted = darkTheme ? "#CBD5E1" : "#475569"
+        let highFreq = (self == .metricTile || self == .statusIndicator)
+        let requestedMs = (self == .sharedModalSheet) ? 300 : 180
+        let ms = CaliberVrMotion.frequencyZeroDurationMs(
+            requestedMs: requestedMs,
+            highFrequency: highFreq,
+            reduceMotion: reduceMotion
+        )
+
+        switch state {
+        case .default:
+            return CaliberStateStyle(state: state, containerHex: l1, borderHex: CaliberVrTokens.borderInteractiveHex, contentHex: fg, opacity: 1.0, focusRingPt: 0.0, motionMs: ms)
+        case .hover:
+            return CaliberStateStyle(state: state, containerHex: l2, borderHex: CaliberVrTokens.borderInteractiveHex, contentHex: fg, opacity: 1.0, focusRingPt: 0.0, motionMs: ms)
+        case .focusVisible:
+            return CaliberStateStyle(state: state, containerHex: l2, borderHex: accent, contentHex: fg, opacity: 1.0, focusRingPt: 2.0, motionMs: ms)
+        case .active:
+            return CaliberStateStyle(state: state, containerHex: accent, borderHex: CaliberVrTokens.borderInteractiveHex, contentHex: darkTheme ? "#0F172A" : "#FFFFFF", opacity: 1.0, focusRingPt: 0.0, motionMs: ms)
+        case .disabled:
+            return CaliberStateStyle(state: state, containerHex: l1, borderHex: CaliberVrTokens.borderInteractiveHex, contentHex: muted, opacity: 0.52, focusRingPt: 0.0, motionMs: 0)
+        case .loading:
+            return CaliberStateStyle(state: state, containerHex: l2, borderHex: CaliberVrTokens.borderInteractiveHex, contentHex: muted, opacity: 0.88, focusRingPt: 0.0, motionMs: ms)
+        case .empty:
+            return CaliberStateStyle(state: state, containerHex: l1, borderHex: CaliberVrTokens.borderInteractiveHex, contentHex: muted, opacity: 1.0, focusRingPt: 0.0, motionMs: ms)
+        case .error:
+            return CaliberStateStyle(state: state, containerHex: CaliberVrTokens.garnetErrorHex, borderHex: CaliberVrTokens.borderInteractiveHex, contentHex: "#FFFFFF", opacity: 1.0, focusRingPt: 2.0, motionMs: ms)
+        }
+    }
+}
+
+private extension Color {
+    init(caliberHex hex: String) {
+        let cleaned = hex.trimmingCharacters(in: CharacterSet(charactersIn: "#"))
+        var value: UInt64 = 0
+        Scanner(string: cleaned).scanHexInt64(&value)
+        let r = Double((value >> 16) & 0xFF) / 255.0
+        let g = Double((value >> 8) & 0xFF) / 255.0
+        let b = Double(value & 0xFF) / 255.0
+        self.init(red: r, green: g, blue: b)
+    }
+}
+
+public extension View {
+    /// Applies shared-element geometry morphing with 48pt minimum hit target guard.
+    func caliberMatchedWorldCard(id: String, in namespace: Namespace.ID) -> some View {
+        self
+            .frame(minWidth: CaliberVrTokens.iosMinHitTargetPt, minHeight: CaliberVrTokens.iosMinHitTargetPt)
+            .matchedGeometryEffect(id: id, in: namespace)
+    }
+
+    @MainActor
+    internal func caliberStateChrome(
+        _ kind: CaliberComponentKind,
+        state: CaliberComponentState,
+        darkTheme: Bool,
+        cornerRadius: CGFloat = 12
+    ) -> some View {
+        let style = kind.stateStyle(for: state, darkTheme: darkTheme)
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let strokeWidth = style.focusRingPt > 0 ? style.focusRingPt : 1.0
+        let animation: Animation? = style.motionMs > 0
+            ? .easeInOut(duration: Double(style.motionMs) / 1000.0)
+            : nil
+        return self
+            .foregroundStyle(Color(caliberHex: style.contentHex))
+            .background(shape.fill(Color(caliberHex: style.containerHex)))
+            .overlay(shape.stroke(Color(caliberHex: style.borderHex), lineWidth: strokeWidth))
+            .opacity(style.opacity)
+            .disabled(state == .disabled || state == .loading)
+            .animation(animation, value: state)
+    }
+}
+
+/// 12 SwiftUI CaliberKit component shells covering all 8 states and 48x48pt house floor.
+public struct CaliberSquircleBadge: View {
+    @Environment(\.colorScheme) private var colorScheme
+    public let label: String
+    public let state: CaliberComponentState
+    public init(label: String, state: CaliberComponentState = .default) { self.label = label; self.state = state }
+    public var body: some View {
+        Text(label).font(.caption.weight(.semibold)).padding(8)
+            .frame(minWidth: CaliberVrTokens.iosMinHitTargetPt, minHeight: CaliberVrTokens.iosMinHitTargetPt)
+            .caliberStateChrome(.squircleBadge, state: state, darkTheme: colorScheme == .dark, cornerRadius: 12)
+    }
+}
+
+public struct CaliberActionButton: View {
+    @Environment(\.colorScheme) private var colorScheme
+    public let title: String
+    public let state: CaliberComponentState
+    public let action: () -> Void
+    public init(title: String, state: CaliberComponentState = .default, action: @escaping () -> Void) {
+        self.title = title; self.state = state; self.action = action
+    }
+    public var body: some View {
+        Button(action: action) {
+            Text(title)
+                .padding(.horizontal, 16)
+                .frame(minWidth: CaliberVrTokens.iosMinHitTargetPt, minHeight: CaliberVrTokens.iosMinHitTargetPt)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .caliberStateChrome(.actionButton, state: state, darkTheme: colorScheme == .dark, cornerRadius: 12)
+    }
+}
+
+public struct CaliberCalmPill: View {
+    @Environment(\.colorScheme) private var colorScheme
+    public let title: String
+    public let state: CaliberComponentState
+    public init(title: String, state: CaliberComponentState = .default) { self.title = title; self.state = state }
+    public var body: some View {
+        Text(title).padding(.horizontal, 12).padding(.vertical, 8)
+            .frame(minHeight: CaliberVrTokens.iosMinHitTargetPt)
+            .caliberStateChrome(.calmPill, state: state, darkTheme: colorScheme == .dark, cornerRadius: 24)
+    }
+}
+
+public struct CaliberCardSurface<Content: View>: View {
+    @Environment(\.colorScheme) private var colorScheme
+    public let state: CaliberComponentState
+    public let content: () -> Content
+    public init(state: CaliberComponentState = .default, @ViewBuilder content: @escaping () -> Content) {
+        self.state = state; self.content = content
+    }
+    public var body: some View {
+        content().padding(16)
+            .frame(minHeight: CaliberVrTokens.iosMinHitTargetPt, alignment: .leading)
+            .caliberStateChrome(.cardSurface, state: state, darkTheme: colorScheme == .dark, cornerRadius: 16)
+    }
+}
+
+public struct CaliberSharedModalSheet<Content: View>: View {
+    @Environment(\.colorScheme) private var colorScheme
+    public let state: CaliberComponentState
+    public let onDismiss: (() -> Void)?
+    public let content: () -> Content
+    public init(
+        state: CaliberComponentState = .default,
+        onDismiss: (() -> Void)? = nil,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.state = state
+        self.onDismiss = onDismiss
+        self.content = content
+    }
+    public var body: some View {
+        ZStack {
+            if let onDismiss {
+                Color(caliberHex: CaliberVrTokens.darkBgL0Hex)
+                    .opacity(CaliberVrMotion.stagedFocusScrimOpacity)
+                    .ignoresSafeArea()
+                    .contentShape(Rectangle())
+                    .onTapGesture { onDismiss() }
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityLabel("Dismiss")
+            } else {
+                Color(caliberHex: CaliberVrTokens.darkBgL0Hex)
+                    .opacity(CaliberVrMotion.stagedFocusScrimOpacity)
+                    .ignoresSafeArea()
+            }
+            content().padding(20)
+                .caliberStateChrome(.sharedModalSheet, state: state, darkTheme: colorScheme == .dark, cornerRadius: 20)
+        }
+    }
+}
+
+public struct CaliberSegmentedSwitch: View {
+    @Environment(\.colorScheme) private var colorScheme
+    public let options: [String]
+    @Binding public var selection: Int
+    public let state: CaliberComponentState
+    public init(options: [String], selection: Binding<Int>, state: CaliberComponentState = .default) {
+        self.options = options; self._selection = selection; self.state = state
+    }
+    public var body: some View {
+        HStack {
+            ForEach(options.indices, id: \.self) { idx in
+                Button(action: { selection = idx }) {
+                    Text(options[idx])
+                        .frame(minWidth: CaliberVrTokens.iosMinHitTargetPt, minHeight: CaliberVrTokens.iosMinHitTargetPt)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(4)
+        .caliberStateChrome(.segmentedSwitch, state: state, darkTheme: colorScheme == .dark, cornerRadius: 12)
+    }
+}
+
+public struct CaliberStatusIndicator: View {
+    @Environment(\.colorScheme) private var colorScheme
+    public let text: String
+    public let state: CaliberComponentState
+    public init(text: String, state: CaliberComponentState = .default) { self.text = text; self.state = state }
+    public var body: some View {
+        Text(text).font(.caption).monospacedDigit()
+            .padding(.horizontal, 10)
+            .frame(minHeight: CaliberVrTokens.iosMinHitTargetPt)
+            .caliberStateChrome(.statusIndicator, state: state, darkTheme: colorScheme == .dark, cornerRadius: 12)
+    }
+}
+
+public struct CaliberDisclosurePanel<Content: View>: View {
+    @Environment(\.colorScheme) private var colorScheme
+    public let title: String
+    public let state: CaliberComponentState
+    public let content: () -> Content
+    public init(title: String, state: CaliberComponentState = .default, @ViewBuilder content: @escaping () -> Content) {
+        self.title = title; self.state = state; self.content = content
+    }
+    public var body: some View {
+        DisclosureGroup(title, content: content)
+            .padding(.horizontal, 12)
+            .frame(minHeight: CaliberVrTokens.iosMinHitTargetPt)
+            .caliberStateChrome(.disclosurePanel, state: state, darkTheme: colorScheme == .dark, cornerRadius: 12)
+    }
+}
+
+public struct CaliberToastBanner: View {
+    @Environment(\.colorScheme) private var colorScheme
+    public let message: String
+    public let state: CaliberComponentState
+    public init(message: String, state: CaliberComponentState = .default) { self.message = message; self.state = state }
+    public var body: some View {
+        Text(message).padding(12)
+            .frame(minHeight: CaliberVrTokens.iosMinHitTargetPt, alignment: .leading)
+            .caliberStateChrome(.toastBanner, state: state, darkTheme: colorScheme == .dark, cornerRadius: 12)
+    }
+}
+
+public struct CaliberSearchCommandBar: View {
+    @Environment(\.colorScheme) private var colorScheme
+    public let label: String
+    public let placeholder: String
+    @Binding public var query: String
+    public let state: CaliberComponentState
+    public init(
+        label: String,
+        placeholder: String = "",
+        query: Binding<String>,
+        state: CaliberComponentState = .default
+    ) {
+        self.label = label
+        self.placeholder = placeholder
+        self._query = query
+        self.state = state
+    }
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label).font(.caption)
+            TextField(placeholder, text: $query)
+                .accessibilityLabel(label)
+                .frame(minHeight: CaliberVrTokens.iosMinHitTargetPt)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .caliberStateChrome(.searchCommandBar, state: state, darkTheme: colorScheme == .dark, cornerRadius: 12)
+    }
+}
+
+public struct CaliberMetricTile: View {
+    @Environment(\.colorScheme) private var colorScheme
+    public let label: String
+    public let value: String
+    public let state: CaliberComponentState
+    public init(label: String, value: String, state: CaliberComponentState = .default) {
+        self.label = label; self.value = value; self.state = state
+    }
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label).font(.caption)
+            Text(value).font(.headline).monospacedDigit()
+        }
+        .padding(12)
+        .frame(minHeight: CaliberVrTokens.iosMinHitTargetPt, alignment: .leading)
+        .caliberStateChrome(.metricTile, state: state, darkTheme: colorScheme == .dark, cornerRadius: 12)
+    }
+}
+
+public struct CaliberEmptyErrorState: View {
+    @Environment(\.colorScheme) private var colorScheme
+    public let title: String
+    public let message: String
+    public let state: CaliberComponentState
+    public let primaryActionTitle: String?
+    public let primaryAction: (() -> Void)?
+    public init(
+        title: String,
+        message: String,
+        state: CaliberComponentState = .empty,
+        primaryActionTitle: String? = nil,
+        primaryAction: (() -> Void)? = nil
+    ) {
+        self.title = title
+        self.message = message
+        self.state = state
+        self.primaryActionTitle = primaryActionTitle
+        self.primaryAction = primaryAction
+    }
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title).font(.headline)
+            Text(message).font(.body)
+            if let primaryActionTitle, let primaryAction {
+                CaliberActionButton(title: primaryActionTitle, state: .default, action: primaryAction)
+            }
+        }
+        .padding(16)
+        .frame(minHeight: CaliberVrTokens.iosMinHitTargetPt, alignment: .leading)
+        .caliberStateChrome(.emptyErrorState, state: state, darkTheme: colorScheme == .dark, cornerRadius: 16)
+    }
+}
