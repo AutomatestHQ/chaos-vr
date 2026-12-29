@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import math
 import os
 import re
 import secrets
@@ -23,6 +24,17 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from .cvr3d_format import DEFAULT_MODEL_ID
+from .media_transcoder import (
+    CONTENT_TYPES,
+    HDR_TONEMAP_FILTER,
+    SUPPORTED_VIDEO_EXTS,
+    build_stream_ffmpeg_argv,
+    extract_subtitle_webvtt,
+    find_subtitle_sidecars,
+    normalize_rotation_deg,
+    plan_playback_strategy,
+    probe_media_streams,
+)
 from .rendezvous_beacon import (
     BEACON_FAILURE_RETRY_S,
     BEACON_PUBLISH_INTERVAL_S,
@@ -35,28 +47,6 @@ from .rendezvous_beacon import (
     validate_tunnel_url,
 )
 from .version_resolver import resolve_baker_version
-
-SUPPORTED_VIDEO_EXTS: frozenset[str] = frozenset({
-    ".mp4", ".mkv", ".webm", ".m4v", ".mov", ".avi", ".ts", ".m2ts",
-    ".flv", ".3gp", ".wmv", ".mpg", ".mpeg", ".ogv",
-})
-
-CONTENT_TYPES: dict[str, str] = {
-    ".mp4": "video/mp4",
-    ".m4v": "video/mp4",
-    ".mkv": "video/x-matroska",
-    ".webm": "video/webm",
-    ".mov": "video/quicktime",
-    ".avi": "video/x-msvideo",
-    ".ts": "video/mp2t",
-    ".m2ts": "video/mp2t",
-    ".flv": "video/x-flv",
-    ".3gp": "video/3gpp",
-    ".wmv": "video/x-ms-wmv",
-    ".mpg": "video/mpeg",
-    ".mpeg": "video/mpeg",
-    ".ogv": "video/ogg",
-}
 
 STREAM_CHUNK_BYTES = 256 * 1024
 DEFAULT_CERT_DIR = Path.home() / ".config" / "chaos-vr" / "companion-tls"
@@ -74,15 +64,32 @@ _SBS_MODES: frozenset[str] = frozenset({"VR360_SBS", "VR180_SBS", "HALF_SBS", "F
 _OU_MODES: frozenset[str] = frozenset({"VR360_OU", "HALF_OU", "FULL_OU"})
 
 
-def thumbnail_crop_filter(stereo_mode: str, width: int = 480, height: int = 270) -> str:
-    """Build an ffmpeg single-eye 16:9 crop+scale filter for SBS/OU/mono video frames."""
+def thumbnail_crop_filter(
+    stereo_mode: str,
+    width: int = 480,
+    height: int = 270,
+    *,
+    rotation_deg: int = 0,
+    hdr_format: str = "",
+) -> str:
+    """Build an ffmpeg single-eye 16:9 crop+scale filter handling SBS/OU/rotation/HDR safely."""
     mode = (stereo_mode or "").strip().upper()
-    scale_crop = f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}"
+    parts: list[str] = []
+    rot = normalize_rotation_deg(rotation_deg)
+    if rot == 90:
+        parts.append("transpose=1")
+    elif rot == 270:
+        parts.append("transpose=2")
+    elif rot == 180:
+        parts.append("transpose=2,transpose=2")
     if mode in _SBS_MODES:
-        return f"crop=iw/2:ih:0:0,{scale_crop}"
-    if mode in _OU_MODES:
-        return f"crop=iw:ih/2:0:0,{scale_crop}"
-    return scale_crop
+        parts.append("crop=iw/2:ih:0:0")
+    elif mode in _OU_MODES:
+        parts.append("crop=iw:ih/2:0:0")
+    if (hdr_format or "").strip().lower() in ("hdr10", "hlg", "dolby_vision"):
+        parts.append(HDR_TONEMAP_FILTER)
+    parts.append(f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}")
+    return ",".join(parts)
 
 
 def _probe_duration_s(path: Path) -> float:
@@ -873,6 +880,35 @@ class CompanionState:
             if not sha_val and st.st_size <= 64 * 1024 * 1024:
                 sha_val = self._cached_sha(path)
             encoded_name = urllib.parse.quote(path.name, safe="")
+            probe = probe_media_streams(path)
+            strategy = plan_playback_strategy(probe, requested_mode="auto")
+            audio_tracks = list(probe.get("audio_tracks") or [])
+            if audio_channels == 0 and audio_tracks and isinstance(audio_tracks[0], dict):
+                audio_channels = int(audio_tracks[0].get("channels") or 0)
+            embedded_subs = probe.get("subtitle_tracks") if isinstance(probe.get("subtitle_tracks"), list) else []
+            subtitle_tracks: list[dict[str, object]] = []
+            for tr in embedded_subs:
+                if not isinstance(tr, dict):
+                    continue
+                tr_idx = int(tr.get("index") or 0)
+                subtitle_tracks.append({
+                    **tr,
+                    "id": str(tr_idx),
+                    "fetch_path": f"/api/v1/subtitle/{kind}/{encoded_name}/{tr_idx}",
+                })
+            for sc in find_subtitle_sidecars(path):
+                sc_id = str(sc["id"])
+                subtitle_tracks.append({
+                    "index": len(subtitle_tracks),
+                    "id": sc_id,
+                    "filename": sc["filename"],
+                    "codec": sc["format"],
+                    "language": sc["language"],
+                    "title": sc["filename"],
+                    "default": False,
+                    "source": "sidecar",
+                    "fetch_path": f"/api/v1/subtitle/{kind}/{encoded_name}/{sc_id}",
+                })
             items.append({
                 "id": item_id,
                 "filename": path.name,
@@ -887,6 +923,15 @@ class CompanionState:
                 "download_path": f"/api/v1/media/{kind}/{encoded_name}",
                 "thumb_path": f"/api/v1/thumb/{kind}/{encoded_name}",
                 "sha256": sha_val,
+                "video_codec": str(probe.get("video_codec") or ""),
+                "rotation_deg": int(probe.get("rotation_deg") or 0),
+                "hdr_format": str(probe.get("hdr_format") or ""),
+                "audio_tracks": audio_tracks,
+                "subtitle_tracks": subtitle_tracks,
+                "chapters": list(probe.get("chapters") or []),
+                "recommended_mode": str(strategy["mode"]),
+                "stream_remux_path": f"/api/v1/stream/{kind}/{encoded_name}?mode=remux",
+                "stream_transcode_path": f"/api/v1/stream/{kind}/{encoded_name}?mode=transcode",
             })
         return items
 
@@ -932,8 +977,11 @@ class CompanionState:
             return None
         meta = self._read_meta(target)
         stereo = str(meta.get("stereo_mode") or detect_stereo_mode(target.name)).upper()
+        probe = probe_media_streams(target)
+        rot_deg = int(probe.get("rotation_deg") or 0)
+        hdr_fmt = str(probe.get("hdr_format") or "")
         cache_key = hashlib.sha256(
-            f"{kind}|{target.name}|{st.st_size}|{st.st_mtime_ns}|{stereo}".encode("utf-8")
+            f"{kind}|{target.name}|{st.st_size}|{st.st_mtime_ns}|{stereo}|{rot_deg}|{hdr_fmt}".encode("utf-8")
         ).hexdigest()[:24]
         out_path = self.thumbs_dir / f"{cache_key}.jpg"
         try:
@@ -969,8 +1017,8 @@ class CompanionState:
                 with self._thumb_lock:
                     if self._thumb_fail_until.get(cache_key, 0.0) > time.monotonic():
                         return None
-                vf = thumbnail_crop_filter(stereo, 480, 270)
-                dur = _probe_duration_s(target)
+                vf = thumbnail_crop_filter(stereo, 480, 270, rotation_deg=rot_deg, hdr_format=hdr_fmt)
+                dur = float(probe.get("duration_s") or 0.0) or _probe_duration_s(target)
                 seek_candidates = [max(1.0, dur * 0.15)] if dur > 2.0 else [8.0, 0.0]
                 if seek_candidates[0] > 0.0 and 0.0 not in seek_candidates:
                     seek_candidates.append(0.0)
@@ -1213,6 +1261,160 @@ def _make_handler(state: CompanionState) -> type[BaseHTTPRequestHandler]:
             if self.command != "HEAD":
                 self._write_bytes(data)
 
+        def _handle_stream(self, kind: str, filename: str, query: str) -> None:
+            if ".." in urllib.parse.unquote(filename):
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "forbidden_path"})
+                return
+            target = state.resolve_safe_file(kind, filename)
+            if target is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "media_not_found"})
+                return
+            params = urllib.parse.parse_qs(query, keep_blank_values=False)
+            mode = (params.get("mode", ["auto"])[0] or "auto").strip().lower()
+            tonemap = (params.get("tonemap", ["auto"])[0] or "auto").strip().lower()
+            audio_index: int | None = None
+            if "audio" in params:
+                raw_audio = params["audio"][0].strip()
+                if not re.fullmatch(r"\d+", raw_audio):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_audio_index"})
+                    return
+                audio_index = int(raw_audio)
+            start_s = 0.0
+            if "start" in params:
+                raw_start = params["start"][0].strip()
+                try:
+                    start_s = float(raw_start)
+                except ValueError:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_start"})
+                    return
+                if not math.isfinite(start_s) or start_s < 0.0:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_start"})
+                    return
+            probe = probe_media_streams(target)
+            try:
+                strategy = plan_playback_strategy(probe, requested_mode=mode)
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            if strategy["mode"] == "direct":
+                self._handle_media(kind, filename)
+                return
+            try:
+                argv = build_stream_ffmpeg_argv(
+                    target,
+                    strategy,
+                    audio_index=audio_index,
+                    tonemap=tonemap,
+                    start_s=start_s,
+                )
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            if not shutil.which("ffmpeg"):
+                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "ffmpeg_unavailable"})
+                return
+            path_only = urllib.parse.urlsplit(self.path).path
+            if self.command == "HEAD":
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "video/mp4")
+                self.send_header("Cache-Control", "no-store")
+                self._attach_server_proof(path_only)
+                self.end_headers()
+                return
+            try:
+                proc = subprocess.Popen(
+                    argv,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                )
+            except OSError:
+                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "ffmpeg_spawn_failed"})
+                return
+            try:
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "video/mp4")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Transfer-Encoding", "chunked")
+                self._attach_server_proof(path_only)
+                self.end_headers()
+                disconnected = False
+                if proc.stdout is not None:
+                    while True:
+                        chunk = proc.stdout.read(STREAM_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        frame = f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n"
+                        if not self._write_bytes(frame):
+                            disconnected = True
+                            break
+                if not disconnected:
+                    self._write_bytes(b"0\r\n\r\n")
+            finally:
+                if proc.stdout is not None:
+                    try:
+                        proc.stdout.close()
+                    except OSError:
+                        pass
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        try:
+                            proc.wait(timeout=3)
+                        except subprocess.TimeoutExpired:
+                            pass
+                else:
+                    try:
+                        proc.wait(timeout=1)
+                    except subprocess.TimeoutExpired:
+                        pass
+
+        def _handle_subtitle(self, kind: str, filename: str, track_ref: str) -> None:
+            decoded_ref = urllib.parse.unquote(track_ref).strip()
+            if ".." in urllib.parse.unquote(filename) or ".." in decoded_ref or "/" in decoded_ref or "\\" in decoded_ref:
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "forbidden_path"})
+                return
+            target = state.resolve_safe_file(kind, filename)
+            if target is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "media_not_found"})
+                return
+            try:
+                if re.fullmatch(r"\d+", decoded_ref):
+                    idx = int(decoded_ref)
+                    vtt_text = extract_subtitle_webvtt(target, track_index=idx)
+                elif (m := re.fullmatch(r"sidecar-(\d+)", decoded_ref)):
+                    sc_idx = int(m.group(1))
+                    sidecars = find_subtitle_sidecars(target)
+                    if sc_idx < 0 or sc_idx >= len(sidecars):
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": "subtitle_not_found"})
+                        return
+                    sc_path = Path(str(sidecars[sc_idx]["path"]))
+                    vtt_text = extract_subtitle_webvtt(target, sidecar_path=sc_path)
+                else:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_subtitle_track"})
+                    return
+            except FileNotFoundError:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "subtitle_not_found"})
+                return
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            except RuntimeError:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "subtitle_unavailable"})
+                return
+            raw = vtt_text.encode("utf-8")
+            path_only = urllib.parse.urlsplit(self.path).path
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/vtt; charset=utf-8")
+            self.send_header("Cache-Control", "private, max-age=300")
+            self.send_header("Content-Length", str(len(raw)))
+            self._attach_server_proof(path_only)
+            self.end_headers()
+            if self.command != "HEAD":
+                self._write_bytes(raw)
+
         def do_HEAD(self) -> None:
             parsed = urllib.parse.urlsplit(self.path)
             if not self._is_authorized():
@@ -1221,6 +1423,12 @@ def _make_handler(state: CompanionState) -> type[BaseHTTPRequestHandler]:
             parts = [p for p in parsed.path.split("/") if p]
             if len(parts) == 5 and parts[:3] == ["api", "v1", "media"]:
                 self._handle_media(parts[3], parts[4])
+                return
+            if len(parts) == 5 and parts[:3] == ["api", "v1", "stream"]:
+                self._handle_stream(parts[3], parts[4], parsed.query)
+                return
+            if len(parts) == 6 and parts[:3] == ["api", "v1", "subtitle"]:
+                self._handle_subtitle(parts[3], parts[4], parts[5])
                 return
             if len(parts) == 5 and parts[:3] == ["api", "v1", "thumb"]:
                 self._handle_thumb(parts[3], parts[4])
@@ -1254,6 +1462,12 @@ def _make_handler(state: CompanionState) -> type[BaseHTTPRequestHandler]:
             parts = [p for p in parsed.path.split("/") if p]
             if len(parts) == 5 and parts[:3] == ["api", "v1", "media"]:
                 self._handle_media(parts[3], parts[4])
+                return
+            if len(parts) == 5 and parts[:3] == ["api", "v1", "stream"]:
+                self._handle_stream(parts[3], parts[4], parsed.query)
+                return
+            if len(parts) == 6 and parts[:3] == ["api", "v1", "subtitle"]:
+                self._handle_subtitle(parts[3], parts[4], parts[5])
                 return
             if len(parts) == 5 and parts[:3] == ["api", "v1", "thumb"]:
                 self._handle_thumb(parts[3], parts[4])

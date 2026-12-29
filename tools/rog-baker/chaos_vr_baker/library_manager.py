@@ -14,6 +14,7 @@ import subprocess
 from pathlib import Path
 
 from .companion_server import SUPPORTED_VIDEO_EXTS, detect_stereo_mode
+from .media_transcoder import find_subtitle_sidecars
 from .cvr3d_format import DEFAULT_MODEL_ID, write_cvr3d_sidecar
 from .experiences import _enhance_clip, _probe_media, sync_experiences
 from .pipeline import bake_video_gpu, transfer_to_phone_adb
@@ -199,6 +200,7 @@ class ChaosVrLibraryManager:
             media_path.with_suffix(".cvr3d"),
             media_path.with_suffix(".meta.json"),
             media_path.with_name(f"{media_path.stem}.cvr3d"),
+            *[Path(str(item["path"])) for item in find_subtitle_sidecars(media_path)],
         ]
         seen: set[Path] = set()
         out: list[Path] = []

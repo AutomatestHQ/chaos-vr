@@ -26,9 +26,9 @@ CONFIGURE_FLAGS=(
   --enable-avformat
   --enable-avutil
   --enable-swresample
-  --enable-decoder=ac3,eac3,dca,opus,flac,ass,srt,subrip
-  --enable-demuxer=matroska,flac,ogg,srt,ass
-  --enable-parser=ac3,dca,opus,flac
+  --enable-decoder=ac3,eac3,dca,truehd,mlp,opus,flac,vorbis,aac,aac_latm,alac,mp2,mp3,wmav1,wmav2,wmapro,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_dvd,pcm_bluray,amrnb,amrwb,mpeg2video,mpeg4,msmpeg4v3,vc1,wmv1,wmv2,wmv3,vp8,vp9,h264,hevc,av1,prores,mjpeg,flv,theora,rv40,ass,srt,subrip,webvtt,pgssub,dvdsub
+  --enable-demuxer=matroska,mov,avi,asf,flv,mpegts,mpegps,ogg,flac,rm,mxf,dv,ivf,srt,ass,webvtt
+  --enable-parser=ac3,dca,opus,flac,aac,aac_latm,mpegaudio,mpegvideo,mpeg4video,vc1,vp8,vp9,h264,hevc,av1,vorbis,mlp
   --enable-protocol=file
 )
 
