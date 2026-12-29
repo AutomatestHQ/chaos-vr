@@ -548,8 +548,8 @@ class KidHubOverlay(
         viewModeBtn = makePill("VIEW: CINEMA HALL", "#162033", "#64748B", "#FFFFFF", "cinema_view_mode_btn") { onToggleCinemaViewMode() }
         reclineBtn = makePill("RECLINE: OFF", "#162033", "#64748B", "#FFFFFF", "cinema_recline_btn") { onToggleRecline() }
         stereoBtn = makePill("3D: 2D->3D", "#162033", "#64748B", "#FFFFFF", "cinema_stereo_mode_btn") { onCycleStereoMode() }
-        sgsrBtn = makePill("SUPER-RES: ON", "#1E293B", "#4ADE32", "#FFFFFF", "cinema_sgsr_btn", strokeDp = 2f) { onToggleSgsr() }
-        interpBtn = makePill("SMOOTH FPS: ON", "#1E293B", "#4ADE32", "#FFFFFF", "cinema_interp_btn", strokeDp = 2f) { onToggleInterp() }
+        sgsrBtn = makePill("SUPER-RES: ON", "#1E293B", "#64748B", "#4ADE32", "cinema_sgsr_btn") { onToggleSgsr() }
+        interpBtn = makePill("SMOOTH FPS: ON", "#1E293B", "#64748B", "#4ADE32", "cinema_interp_btn") { onToggleInterp() }
         surroundBtn = makePill("SURROUND: WARM", "#162033", "#64748B", "#FFFFFF", "cinema_surround_btn") { onCycleSurround() }
         val seekBackBtn = makePill("-15s", "#162033", "#64748B", "#FFFFFF", "cinema_seek_back_btn") {
             onSeekCinema(-CardooInputRouter.SEEK_STEP_MS)
@@ -561,7 +561,7 @@ class KidHubOverlay(
             onSeekCinema(CardooInputRouter.SEEK_STEP_MS)
         }
         val emeraldTint = ColorStateList.valueOf(Color.parseColor("#4ADE32"))
-        val slateTint = ColorStateList.valueOf(Color.parseColor("#64748B"))
+        val trackTint = ColorStateList.valueOf(Color.parseColor("#334155"))
         timelineText = TextView(context).apply {
             text = CinemaPreferencesState.formatTimelineLabel(0L, 0L)
             contentDescription = "cinema_timeline_text"
@@ -577,7 +577,7 @@ class KidHubOverlay(
             isEnabled = false
             progressTintList = emeraldTint
             thumbTintList = emeraldTint
-            progressBackgroundTintList = slateTint
+            progressBackgroundTintList = trackTint
             setOnTouchListener { _, event ->
                 when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN -> scrubCanceled = false
@@ -877,6 +877,8 @@ class KidHubOverlay(
                     text = badgeText
                     textSize = 11f
                     typeface = Typeface.DEFAULT_BOLD
+                    maxLines = 1
+                    ellipsize = android.text.TextUtils.TruncateAt.END
                     setPadding(0, (4f * density).toInt(), 0, 0)
                     setTextColor(Color.parseColor(badgeColor))
                 }
@@ -967,6 +969,8 @@ class KidHubOverlay(
                     text = badgeText
                     textSize = 11f
                     typeface = Typeface.DEFAULT_BOLD
+                    maxLines = 1
+                    ellipsize = android.text.TextUtils.TruncateAt.END
                     setPadding(0, (4f * density).toInt(), 0, 0)
                     setTextColor(Color.parseColor("#4ADE32"))
                 }
@@ -1163,7 +1167,7 @@ class KidHubOverlay(
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
                     setPadding((6f * density).toInt(), (4f * density).toInt(), (6f * density).toInt(), (4f * density).toInt())
-                    background = roundCard(Color.parseColor("#162033"), if (isReady) "#4ADE32" else "#334155", 10f, if (isReady) 2f else 1f)
+                    background = roundCard(Color.parseColor("#162033"), "#334155", 10f, 1f)
                     layoutParams = LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
                         rightMargin = (8f * density).toInt()
                     }
@@ -1212,11 +1216,12 @@ class KidHubOverlay(
         }
 
         viewModeBtn.text = if (immersiveFullscreen) "VIEW: FULL 3D" else "VIEW: CINEMA HALL"
+        viewModeBtn.setTextColor(Color.parseColor(if (immersiveFullscreen) "#4ADE32" else "#FFFFFF"))
         viewModeBtn.background = roundCard(
             Color.parseColor(if (immersiveFullscreen) "#1E293B" else "#162033"),
-            if (immersiveFullscreen) "#4ADE32" else "#64748B",
+            "#64748B",
             18f,
-            if (immersiveFullscreen) 2f else 1f,
+            1f,
         )
         styleToggle(reclineBtn, "RECLINE", reclineOn)
         stereoBtn.text = "3D: ${stereoMode.label}"
@@ -1440,11 +1445,12 @@ class KidHubOverlay(
 
     private fun styleToggle(view: TextView, prefix: String, on: Boolean) {
         view.text = "$prefix: ${if (on) "ON" else "OFF"}"
+        view.setTextColor(Color.parseColor(if (on) "#4ADE32" else "#CBD5E1"))
         view.background = roundCard(
             Color.parseColor(if (on) "#1E293B" else "#162033"),
-            if (on) "#4ADE32" else "#64748B",
+            "#64748B",
             18f,
-            if (on) 2f else 1f,
+            1f,
         )
     }
 
