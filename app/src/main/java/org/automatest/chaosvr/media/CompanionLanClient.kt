@@ -149,6 +149,14 @@ data class CompanionMediaItem(
     val downloadPath: String,
     val sha256: String,
     val thumbPath: String = "",
+    val rotationDeg: Int = 0,
+    val hdrFormat: String = "",
+    val recommendedMode: String = "direct",
+    val streamRemuxPath: String = "",
+    val streamTranscodePath: String = "",
+    val audioTracks: List<CompanionTrackInfo> = emptyList(),
+    val subtitleTracks: List<CompanionSubtitleTrackInfo> = emptyList(),
+    val chapters: List<CompanionChapterInfo> = emptyList(),
 )
 
 data class CompanionCatalog(
@@ -472,6 +480,68 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
      * Fetches an authenticated single-eye 16:9 JPEG poster from `/api/v1/thumb/<kind>/<file>`,
      * enforcing full LAN SPKI pin / Tunnel HMAC server proof and a strict byte cap (default 512 KB).
      */
+    /**
+     * Opens an authenticated chunked stream (/api/v1/stream/...) over pinned TLSv1.3 / HMAC-verified tunnel.
+     * Caller owns closing the returned InputStream and disconnecting the HttpsURLConnection.
+     */
+    fun openPinnedStream(streamPath: String): Pair<HttpsURLConnection, java.io.InputStream> {
+        require(MediaPlaybackPolicy.isValidRemoteStreamPath(streamPath)) { "Invalid stream path" }
+        val (conn, _) = openAuthenticatedConnection(streamPath)
+        val code = try {
+            conn.responseCode
+        } catch (err: Throwable) {
+            conn.disconnect()
+            throw err
+        }
+        if (code != 200 && code != 206) {
+            conn.disconnect()
+            throw IOException("Stream HTTP $code")
+        }
+        return try {
+            conn to conn.inputStream
+        } catch (err: Throwable) {
+            conn.disconnect()
+            throw err
+        }
+    }
+
+    /**
+     * Fetches an authenticated UTF-8 WebVTT subtitle payload from /api/v1/subtitle/<kind>/<file>/<ref>,
+     * enforcing full LAN SPKI pin / Tunnel HMAC proof and strict size cap.
+     */
+    fun fetchSubtitleWebVtt(subtitlePath: String, maxBytes: Int = MAX_SUBTITLE_BYTES): String {
+        require(MediaPlaybackPolicy.isValidRemoteSubtitlePath(subtitlePath)) { "Invalid subtitle path" }
+        require(maxBytes in 1..MAX_SUBTITLE_BYTES) { "Invalid subtitle cap" }
+        val (conn, _) = openAuthenticatedConnection(subtitlePath)
+        try {
+            val code = conn.responseCode
+            if (code != 200) {
+                throw IOException("Subtitle HTTP $code")
+            }
+            val declared = conn.contentLengthLong
+            if (declared > maxBytes.toLong()) {
+                throw IOException("Subtitle exceeded cap: $declared > $maxBytes")
+            }
+            val out = java.io.ByteArrayOutputStream()
+            conn.inputStream.use { input ->
+                val buf = ByteArray(16 * 1024)
+                var total = 0
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    total += n
+                    if (total > maxBytes) {
+                        throw IOException("Subtitle stream exceeded cap: $maxBytes")
+                    }
+                    out.write(buf, 0, n)
+                }
+            }
+            return out.toByteArray().toString(Charsets.UTF_8)
+        } finally {
+            conn.disconnect()
+        }
+    }
+
     fun fetchThumbnailBytes(thumbPath: String, maxBytes: Int = MAX_THUMB_BYTES): ByteArray {
         require(isValidRemoteThumbPath(thumbPath)) { "Invalid thumbnail path" }
         require(maxBytes in 1..MAX_THUMB_BYTES) { "Invalid thumbnail cap" }
@@ -660,6 +730,7 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
     companion object {
         const val DEFAULT_LAN_RETRY_COOLDOWN_MS = 30_000L
         const val MAX_THUMB_BYTES = 512 * 1024
+        const val MAX_SUBTITLE_BYTES = 2 * 1024 * 1024
         internal val DEFAULT_RETRY_BACKOFF_MS = longArrayOf(150L, 350L)
 
         fun isValidRemoteThumbPath(thumbPath: String): Boolean {
@@ -854,6 +925,81 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
                     downloadPath = downloadPath,
                     sha256 = obj["sha256"]?.toString().orEmpty(),
                     thumbPath = obj["thumb_path"]?.toString().orEmpty(),
+                    rotationDeg = UniversalMediaFormatRegistry.normalizeRotationDeg(
+                        (obj["rotation_deg"] as? Number)?.toInt() ?: 0,
+                    ),
+                    hdrFormat = obj["hdr_format"]?.toString().orEmpty(),
+                    recommendedMode = obj["recommended_mode"]?.toString().orEmpty().ifEmpty { "direct" },
+                    streamRemuxPath = obj["stream_remux_path"]?.toString().orEmpty(),
+                    streamTranscodePath = obj["stream_transcode_path"]?.toString().orEmpty(),
+                    audioTracks = parseAudioTracks(obj["audio_tracks"] as? List<Any?>),
+                    subtitleTracks = parseSubtitleTracks(obj["subtitle_tracks"] as? List<Any?>),
+                    chapters = parseChapters(obj["chapters"] as? List<Any?>),
+                )
+            }
+            return out
+        }
+
+        @Suppress("UNCHECKED_CAST")
+        private fun parseAudioTracks(list: List<Any?>?): List<CompanionTrackInfo> {
+            if (list == null) return emptyList()
+            val out = mutableListOf<CompanionTrackInfo>()
+            for ((pos, raw) in list.withIndex()) {
+                val obj = raw as? Map<String, Any?> ?: continue
+                val idx = (obj["index"] as? Number)?.toInt() ?: pos
+                out += CompanionTrackInfo(
+                    index = idx.coerceAtLeast(0),
+                    codec = obj["codec"]?.toString().orEmpty(),
+                    channels = ((obj["channels"] as? Number)?.toInt() ?: 2).coerceAtLeast(0),
+                    language = obj["language"]?.toString().orEmpty(),
+                    title = obj["title"]?.toString().orEmpty(),
+                    isDefault = (obj["default"] as? Boolean) ?: false,
+                )
+            }
+            return out
+        }
+
+        @Suppress("UNCHECKED_CAST")
+        private fun parseSubtitleTracks(list: List<Any?>?): List<CompanionSubtitleTrackInfo> {
+            if (list == null) return emptyList()
+            val out = mutableListOf<CompanionSubtitleTrackInfo>()
+            for ((pos, raw) in list.withIndex()) {
+                val obj = raw as? Map<String, Any?> ?: continue
+                val fetchPath = obj["fetch_path"]?.toString().orEmpty()
+                if (fetchPath.isNotEmpty() && !MediaPlaybackPolicy.isValidRemoteSubtitlePath(fetchPath)) continue
+                val rawIdx = (obj["index"] as? Number)?.toInt()
+                val isSidecar = (obj["sidecar"] as? Boolean) ?: fetchPath.contains("/sidecar-")
+                out += CompanionSubtitleTrackInfo(
+                    id = obj["id"]?.toString().orEmpty().ifEmpty { if (isSidecar) "sidecar-$pos" else "$pos" },
+                    index = rawIdx,
+                    codec = obj["codec"]?.toString().orEmpty(),
+                    language = obj["language"]?.toString().orEmpty(),
+                    title = obj["title"]?.toString().orEmpty(),
+                    isSidecar = isSidecar,
+                    fetchPath = fetchPath,
+                )
+            }
+            return out
+        }
+
+        @Suppress("UNCHECKED_CAST")
+        private fun parseChapters(list: List<Any?>?): List<CompanionChapterInfo> {
+            if (list == null) return emptyList()
+            val out = mutableListOf<CompanionChapterInfo>()
+            for ((pos, raw) in list.withIndex()) {
+                val obj = raw as? Map<String, Any?> ?: continue
+                val startSec = (obj["start_s"] as? Number)?.toDouble()
+                    ?: ((obj["start_ms"] as? Number)?.toDouble()?.div(1000.0))
+                    ?: continue
+                if (!startSec.isFinite() || startSec < 0.0) continue
+                val endSec = (obj["end_s"] as? Number)?.toDouble()
+                    ?: ((obj["end_ms"] as? Number)?.toDouble()?.div(1000.0))
+                    ?: startSec
+                out += CompanionChapterInfo(
+                    id = obj["id"]?.toString().orEmpty().ifEmpty { "ch-$pos" },
+                    title = obj["title"]?.toString().orEmpty().ifEmpty { "Chapter ${pos + 1}" },
+                    startMs = (startSec * 1000.0).toLong().coerceAtLeast(0L),
+                    endMs = (endSec.coerceAtLeast(startSec) * 1000.0).toLong().coerceAtLeast(0L),
                 )
             }
             return out

@@ -94,4 +94,25 @@ class CinemaLibraryManagerTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun supportsAll33ExtensionsAndPairsSubtitleSidecars() {
+        assertEquals(33, CinemaLibraryManager.SUPPORTED_EXTENSIONS.size)
+        for (ext in listOf("mk3d", "3g2", "3gpp", "divx", "xvid", "mts", "m2t", "vob", "m2v", "f4v", "asf", "ogg", "rm", "rmvb", "mxf", "dv", "insv", "360", "lrv")) {
+            assertTrue("Missing extension $ext", ext in CinemaLibraryManager.SUPPORTED_EXTENSIONS)
+        }
+        val dir = Files.createTempDirectory("chaosvr-subs-test").toFile()
+        try {
+            val movie = File(dir, "dune.sbs.mkv").apply { writeBytes(ByteArray(128)) }
+            val arSub = File(dir, "dune.ar.srt").apply { writeText("1\n00:00:01,000 --> 00:00:02,000\nمرحبا\n") }
+            val enSub = File(dir, "dune.sbs.en.vtt").apply { writeText("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHello\n") }
+            File(dir, "other.en.srt").writeText("ignored")
+            val scanned = CinemaLibraryManager.scanMoviesDir(dir)
+            assertEquals(1, scanned.size)
+            assertEquals(movie.name, scanned[0].videoFile.name)
+            assertEquals(setOf(arSub.name, enSub.name), scanned[0].subtitleSidecars.map { it.name }.toSet())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

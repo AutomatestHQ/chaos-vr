@@ -8,6 +8,10 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.SurfaceTexture
 import android.graphics.Typeface
+import android.text.Layout
+import android.text.StaticLayout
+import android.text.TextDirectionHeuristics
+import android.text.TextPaint
 import android.opengl.GLES11Ext
 import android.opengl.GLES30
 import android.opengl.GLSurfaceView
@@ -18,6 +22,7 @@ import org.automatest.chaosvr.media.CardooInputRouter
 import org.automatest.chaosvr.media.ChaosPillar
 import org.automatest.chaosvr.media.CinemaStereoMode
 import org.automatest.chaosvr.media.ExperienceCatalog
+import org.automatest.chaosvr.media.MediaPlaybackPolicy
 import org.automatest.chaosvr.optics.KidIpdController
 import org.automatest.chaosvr.worlds.VoxelHit
 import org.automatest.chaosvr.worlds.VoxelSandboxGrid
@@ -97,7 +102,19 @@ class ChaosVrGlRenderer(
         }
     @Volatile var cinemaPlayingVideo: Boolean = false
     @Volatile var cinemaImmersiveFullscreen: Boolean = false
+    @Volatile var cinemaVideoWidth: Int = 16
+    @Volatile var cinemaVideoHeight: Int = 9
+    @Volatile var cinemaMetadataRotationDeg: Int = 0
+    @Volatile var cinemaManualRotationDeg: Int = 0
     @Volatile var diegeticMenuOpen: Boolean = false
+
+    fun setActiveSubtitleText(text: String?) {
+        val next = text?.trim().orEmpty()
+        if (next != lastRequestedSubtitleText) {
+            lastRequestedSubtitleText = next
+            pendingSubtitleText.set(next)
+        }
+    }
     @Volatile var deckState: CardooInputRouter.DeckRenderState = CardooInputRouter.DeckRenderState()
     @Volatile var gazedDeckTile: Int = -1
         private set
@@ -140,6 +157,27 @@ class ChaosVrGlRenderer(
     private val pendingToastText = AtomicReference<String?>(null)
     @Volatile private var toastStartNs = 0L
     private var toastHasTexture = false
+
+    // VR world-space stereo-safe subtitle quad at z = -2.6m (>= 2.5m comfort depth).
+    private var subVbo = 0
+    private var subVertCount = 0
+    private var subTexId = 0
+    private var subBitmap: Bitmap? = null
+    private var subCanvas: Canvas? = null
+    private val pendingSubtitleText = AtomicReference<String?>(null)
+    @Volatile private var lastRequestedSubtitleText: String = ""
+    private var subHasTexture = false
+    private val subBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(210, 15, 23, 42) }
+    private val subStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 2f
+        color = Color.parseColor("#64748B")
+    }
+    private val subTextPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#FFFFFF")
+        textSize = 40f
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+    }
 
     // Pre-allocated Paint / RectF objects reused across state-change redraws (zero per-frame allocs).
     private val deckRect = RectF()
@@ -641,6 +679,7 @@ class ChaosVrGlRenderer(
         // Dedicated 360/VR180 spherical playback skips theater geometry entirely for max immersion & FPS.
         if (activeWorldSlug == ExperienceCatalog.PLAYER_360_WORLD_SLUG) {
             drawSphericalExperience(eyeOffsetM, timeS, frameBlend)
+            drawSubtitleQuad(aspect, fovDeg, eyeOffsetM)
             if (diegeticMenuOpen) drawControlDeck()
             if (showReticle) {
                 drawFloatingToast(aspect, fovDeg, eyeOffsetM)
@@ -662,6 +701,7 @@ class ChaosVrGlRenderer(
             GLES30.glDisable(GLES30.GL_DEPTH_TEST)
             drawCinemaScreen(eyeOffsetM, timeS, frameBlend, fullscreen = true)
             GLES30.glEnable(GLES30.GL_DEPTH_TEST)
+            drawSubtitleQuad(aspect, fovDeg, eyeOffsetM)
             if (diegeticMenuOpen) drawControlDeck()
             if (showReticle) {
                 drawFloatingToast(aspect, fovDeg, eyeOffsetM)
@@ -864,6 +904,9 @@ class ChaosVrGlRenderer(
         }
 
         // 3b. Curved 1024x512 Canvas-textured 3D Stereo Control Deck (zero per-frame allocs)
+        if (currentScene.theme.slug == CINEMA_WORLD_SLUG) {
+            drawSubtitleQuad(aspect, fovDeg, eyeOffsetM)
+        }
         if (diegeticMenuOpen) {
             drawControlDeck()
         }
@@ -1022,6 +1065,15 @@ class ChaosVrGlRenderer(
         GLES30.glUniform1f(GLES30.glGetUniformLocation(cinemaScreenProgram, "uParallaxNorm"), (cinemaParallaxDeg / 1.5f) * 0.018f)
         GLES30.glUniform1i(GLES30.glGetUniformLocation(cinemaScreenProgram, "uHasVideo"), if (hasValidVideoFrame && cinemaPlayingVideo) 1 else 0)
         GLES30.glUniform1f(GLES30.glGetUniformLocation(cinemaScreenProgram, "uTime"), timeS)
+        val fit = MediaPlaybackPolicy.computeScreenAspectFit(
+            videoWidth = cinemaVideoWidth,
+            videoHeight = cinemaVideoHeight,
+            metadataRotationDeg = cinemaMetadataRotationDeg,
+            manualRotationDeg = cinemaManualRotationDeg,
+            screenAspect = if (fullscreen) (16f / 9f) else (16f / 9f),
+        )
+        GLES30.glUniform2f(GLES30.glGetUniformLocation(cinemaScreenProgram, "uContentScale"), fit.scaleX, fit.scaleY)
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(cinemaScreenProgram, "uRotationDeg"), fit.effectiveRotationDeg)
 
         val targetVbo = if (fullscreen) immersiveFullScreenVbo else cinemaScreenVbo
         val targetVerts = if (fullscreen) immersiveFullScreenVertCount else cinemaScreenVertCount
@@ -1071,6 +1123,8 @@ class ChaosVrGlRenderer(
         GLES30.glUniform1f(GLES30.glGetUniformLocation(cinemaScreenProgram, "uParallaxNorm"), (cinemaParallaxDeg / 1.5f) * 0.018f)
         GLES30.glUniform1i(GLES30.glGetUniformLocation(cinemaScreenProgram, "uHasVideo"), if (hasValidVideoFrame && cinemaPlayingVideo) 1 else 0)
         GLES30.glUniform1f(GLES30.glGetUniformLocation(cinemaScreenProgram, "uTime"), timeS)
+        GLES30.glUniform2f(GLES30.glGetUniformLocation(cinemaScreenProgram, "uContentScale"), 1f, 1f)
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(cinemaScreenProgram, "uRotationDeg"), 0)
 
         val stride = 5 * 4
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vbo)
@@ -1145,6 +1199,35 @@ class ChaosVrGlRenderer(
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
         GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, tb, 0)
         toastHasTexture = false
+
+        // World-space stereo-safe subtitle quad at z = -2.6m (>= 2.5m).
+        val shw = 0.92f
+        val shh = 0.1725f
+        val syc = -0.34f
+        val szt = -2.6f
+        val subVerts = floatArrayOf(
+            -shw, syc - shh, szt, 0f, 0f,
+            shw, syc - shh, szt, 1f, 0f,
+            shw, syc + shh, szt, 1f, 1f,
+            -shw, syc - shh, szt, 0f, 0f,
+            shw, syc + shh, szt, 1f, 1f,
+            -shw, syc + shh, szt, 0f, 1f,
+        )
+        subVbo = uploadFloatArray(subVerts)
+        subVertCount = subVerts.size / 5
+        val sb = Bitmap.createBitmap(1024, 192, Bitmap.Config.ARGB_8888)
+        subBitmap = sb
+        subCanvas = Canvas(sb)
+        val subIds = IntArray(1)
+        GLES30.glGenTextures(1, subIds, 0)
+        subTexId = subIds[0]
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, subTexId)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, sb, 0)
+        subHasTexture = false
     }
 
     private fun releaseDeckResources(deleteGlHandles: Boolean) {
@@ -1153,23 +1236,31 @@ class ChaosVrGlRenderer(
             if (toastVbo != 0) GLES30.glDeleteBuffers(1, intArrayOf(toastVbo), 0)
             if (deckTexId != 0) GLES30.glDeleteTextures(1, intArrayOf(deckTexId), 0)
             if (toastTexId != 0) GLES30.glDeleteTextures(1, intArrayOf(toastTexId), 0)
+            if (subVbo != 0) GLES30.glDeleteBuffers(1, intArrayOf(subVbo), 0)
+            if (subTexId != 0) GLES30.glDeleteTextures(1, intArrayOf(subTexId), 0)
         }
         deckVbo = 0
         toastVbo = 0
         deckTexId = 0
         toastTexId = 0
+        subVbo = 0
+        subTexId = 0
         deckBitmap?.recycle()
         toastBitmap?.recycle()
+        subBitmap?.recycle()
         deckBitmap = null
         deckCanvas = null
         toastBitmap = null
         toastCanvas = null
+        subBitmap = null
+        subCanvas = null
         lastUploadedDeckState = null
         lastUploadedGazedTile = -2
         deckDwellProgress = 0f
         deckGazedRect[0] = -1f; deckGazedRect[1] = -1f
         deckGazedRect[2] = -1f; deckGazedRect[3] = -1f
         toastHasTexture = false
+        subHasTexture = false
     }
 
     private fun updateHeadGesturesAndDeckState(nowNs: Long, timeS: Float) {
@@ -1188,6 +1279,24 @@ class ChaosVrGlRenderer(
                 GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, toastTexId)
                 GLUtils.texSubImage2D(GLES30.GL_TEXTURE_2D, 0, 0, 0, tb)
                 toastHasTexture = true
+            }
+        }
+
+        // Update VR subtitle texture only when active cue text changes (RTL Arabic + LTR English).
+        val newSub = pendingSubtitleText.getAndSet(null)
+        if (newSub != null) {
+            val sb = subBitmap
+            val sc = subCanvas
+            if (sb != null && sc != null && subTexId != 0) {
+                if (newSub.isEmpty()) {
+                    sc.drawColor(Color.TRANSPARENT, android.graphics.PorterDuff.Mode.CLEAR)
+                    subHasTexture = false
+                } else {
+                    drawSubtitleBitmap(sc, newSub)
+                    subHasTexture = true
+                }
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, subTexId)
+                GLUtils.texSubImage2D(GLES30.GL_TEXTURE_2D, 0, 0, 0, sb)
             }
         }
 
@@ -1397,6 +1506,63 @@ class ChaosVrGlRenderer(
         GLES30.glDisableVertexAttribArray(0)
         GLES30.glDisableVertexAttribArray(1)
         GLES30.glEnable(GLES30.GL_DEPTH_TEST)
+    }
+
+    private fun drawSubtitleQuad(aspect: Float, fovDeg: Float, eyeOffsetM: Float) {
+        if (!subHasTexture || subVbo == 0 || subTexId == 0 || deckProgram == 0) return
+        Matrix.perspectiveM(headViewTmp, 0, fovDeg, aspect, 0.15f, 20f)
+        Matrix.translateM(headViewTmp, 0, -eyeOffsetM, 0f, 0f)
+        GLES30.glDisable(GLES30.GL_DEPTH_TEST)
+        GLES30.glUseProgram(deckProgram)
+        GLES30.glUniformMatrix4fv(GLES30.glGetUniformLocation(deckProgram, "uMvp"), 1, false, headViewTmp, 0)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, subTexId)
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(deckProgram, "uDeckTex"), 0)
+        GLES30.glUniform4f(GLES30.glGetUniformLocation(deckProgram, "uGazedRect"), -1f, -1f, -1f, -1f)
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(deckProgram, "uDwellProgress"), 0f)
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(deckProgram, "uAlpha"), 1.0f)
+        val stride = 5 * 4
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, subVbo)
+        GLES30.glEnableVertexAttribArray(0)
+        GLES30.glVertexAttribPointer(0, 3, GLES30.GL_FLOAT, false, stride, 0)
+        GLES30.glEnableVertexAttribArray(1)
+        GLES30.glVertexAttribPointer(1, 2, GLES30.GL_FLOAT, false, stride, 12)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, subVertCount)
+        GLES30.glDisableVertexAttribArray(0)
+        GLES30.glDisableVertexAttribArray(1)
+        GLES30.glEnable(GLES30.GL_DEPTH_TEST)
+    }
+
+    private fun drawSubtitleBitmap(canvas: Canvas, text: String) {
+        val w = 1024f
+        val h = 192f
+        canvas.drawColor(Color.TRANSPARENT, android.graphics.PorterDuff.Mode.CLEAR)
+        val maxTextW = (w - 80f).toInt()
+        val direction = if (MediaPlaybackPolicy.containsRtlArabic(text)) {
+            TextDirectionHeuristics.FIRSTSTRONG_RTL
+        } else {
+            TextDirectionHeuristics.FIRSTSTRONG_LTR
+        }
+        val layout = StaticLayout.Builder.obtain(text, 0, text.length, subTextPaint, maxTextW)
+            .setAlignment(Layout.Alignment.ALIGN_CENTER)
+            .setTextDirection(direction)
+            .setLineSpacing(4f, 1.0f)
+            .setMaxLines(3)
+            .build()
+        val boxW = (0 until layout.lineCount).maxOfOrNull { layout.getLineWidth(it) }?.coerceAtMost(maxTextW.toFloat()) ?: 0f
+        val padX = 28f
+        val padY = 14f
+        val rectL = (w - boxW) * 0.5f - padX
+        val rectR = (w + boxW) * 0.5f + padX
+        val rectT = ((h - layout.height) * 0.5f - padY).coerceAtLeast(8f)
+        val rectB = ((h + layout.height) * 0.5f + padY).coerceAtMost(h - 8f)
+        toastRect.set(rectL, rectT, rectR, rectB)
+        canvas.drawRoundRect(toastRect, 18f, 18f, subBgPaint)
+        canvas.drawRoundRect(toastRect, 18f, 18f, subStrokePaint)
+        canvas.save()
+        canvas.translate((w - maxTextW) * 0.5f, (h - layout.height) * 0.5f)
+        layout.draw(canvas)
+        canvas.restore()
     }
 
     private fun drawDeckBitmap(canvas: Canvas, state: CardooInputRouter.DeckRenderState, gazedTileId: Int) {
@@ -2277,6 +2443,8 @@ uniform int uInterpOn;
 uniform float uParallaxNorm;
 uniform int uHasVideo;
 uniform float uTime;
+uniform vec2 uContentScale;
+uniform int uRotationDeg;
 out vec4 outColor;
 
 float lumaOf(vec3 c) {
@@ -2377,32 +2545,45 @@ vec3 sampleSgsr(vec2 uv) {
 }
 
 void main() {
-    vec2 sampleUv = vUv;
+    vec2 fitUv = (vUv - 0.5) / max(uContentScale, vec2(0.05)) + 0.5;
+    if (fitUv.x < 0.0 || fitUv.x > 1.0 || fitUv.y < 0.0 || fitUv.y > 1.0) {
+        outColor = vec4(0.059, 0.090, 0.165, 1.0);
+        return;
+    }
+    vec2 rotUv = fitUv;
+    if (uRotationDeg == 90) {
+        rotUv = vec2(fitUv.y, 1.0 - fitUv.x);
+    } else if (uRotationDeg == 180) {
+        rotUv = vec2(1.0 - fitUv.x, 1.0 - fitUv.y);
+    } else if (uRotationDeg == 270) {
+        rotUv = vec2(1.0 - fitUv.y, fitUv.x);
+    }
+    vec2 sampleUv = rotUv;
     bool isAnaglyph = (uStereoMode == 5);
     if (uStereoMode == 1 || uStereoMode == 2 || uStereoMode == 6 || uStereoMode == 9) {
         // FULL_SBS (1), HALF_SBS (2), VR180_SBS (6), VR360_SBS (9): left half L, right half R.
         if (uEye > 0.5) {
-            sampleUv.x = 0.5 + vUv.x * 0.5;
+            sampleUv.x = 0.5 + rotUv.x * 0.5;
         } else {
-            sampleUv.x = vUv.x * 0.5;
+            sampleUv.x = rotUv.x * 0.5;
         }
     } else if (uStereoMode == 3 || uStereoMode == 4 || uStereoMode == 8) {
         // FULL_OU (3), HALF_OU (4), VR360_OU (8): top half L, bottom half R.
         if (uEye > 0.5) {
-            sampleUv.y = vUv.y * 0.5;
+            sampleUv.y = rotUv.y * 0.5;
         } else {
-            sampleUv.y = 0.5 + vUv.y * 0.5;
+            sampleUv.y = 0.5 + rotUv.y * 0.5;
         }
     } else if (uStereoMode == 0 && abs(uEye) > 0.5) {
         // Real-time 2D->3D DIBR warp (<= 1.5 deg comfort cap) with background-biased disocclusion fill.
-        vec3 c0 = sampleVideoInterp(vUv);
-        float d0 = depthProxy(vUv, c0);
+        vec3 c0 = sampleVideoInterp(rotUv);
+        float d0 = depthProxy(rotUv, c0);
         float shift = uEye * uParallaxNorm * (d0 - 0.35);
-        vec2 shifted = clamp(vec2(vUv.x - shift, vUv.y), 0.0, 1.0);
+        vec2 shifted = clamp(vec2(rotUv.x - shift, rotUv.y), 0.0, 1.0);
         vec3 c1 = sampleVideoInterp(shifted);
         float d1 = depthProxy(shifted, c1);
         if (d1 < d0 - 0.15) {
-            sampleUv = clamp(vec2(vUv.x - shift * 0.35, vUv.y), 0.0, 1.0);
+            sampleUv = clamp(vec2(rotUv.x - shift * 0.35, rotUv.y), 0.0, 1.0);
         } else {
             sampleUv = shifted;
         }

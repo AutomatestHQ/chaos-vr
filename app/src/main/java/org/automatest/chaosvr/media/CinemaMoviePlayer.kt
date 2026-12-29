@@ -3,17 +3,30 @@ package org.automatest.chaosvr.media
 
 import android.content.Context
 import android.media.MediaDataSource
-import android.media.MediaPlayer
 import android.net.Uri
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.view.Surface
+import androidx.annotation.OptIn
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
+import androidx.media3.common.VideoSize
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import org.automatest.chaosvr.gl.ImuSensorDriver
 import java.io.File
 import java.util.concurrent.Executor
-import java.util.concurrent.LinkedBlockingQueue
-import java.util.concurrent.ThreadFactory
-import java.util.concurrent.ThreadPoolExecutor
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Pure-JVM thread-safe playback coordinator guarding surface attachment, pending-play queuing
@@ -113,10 +126,6 @@ class CinemaPlaybackCoordinator<S, R> {
         true
     }
 
-    /**
-     * Dispatches [task] onto [executor] off the calling thread, executing it only if [token] is
-     * still the active generation; otherwise runs [onSkipped].
-     */
     fun dispatchIfCurrent(
         executor: Executor,
         token: Long,
@@ -132,11 +141,6 @@ class CinemaPlaybackCoordinator<S, R> {
         }
     }
 
-    /**
-     * Runs multi-channel surround extractor/decoder startup strictly off the calling thread.
-     * Invokes [onAttached] only if [startSurround] succeeds and [token] is still current;
-     * invokes [onStaleStop] if [startSurround] succeeded after [token] was superseded/invalidated.
-     */
     fun dispatchSurroundAttach(
         executor: Executor,
         token: Long,
@@ -191,9 +195,12 @@ class CinemaPlaybackCoordinator<S, R> {
 }
 
 /**
- * Hardware-accelerated local & streamed movie player outputting directly onto ChaosVrGlRenderer's
- * SurfaceTexture, paired with head-tracked multi-channel HRTF surround audio.
+ * Media3 ExoPlayer-backed universal movie/experience player outputting onto ChaosVrGlRenderer's
+ * SurfaceTexture with a unified HRTF <= 82 dBA audio clock, automatic direct->remux->transcode
+ * fallback over pinned TLSv1.3, rotation metadata, HDR policy, audio track & chapter controls,
+ * and subtitle cue lookup.
  */
+@OptIn(UnstableApi::class)
 class CinemaMoviePlayer(
     private val context: Context,
     private val imuDriver: ImuSensorDriver,
@@ -206,78 +213,114 @@ class CinemaMoviePlayer(
             val title: String,
             val startPositionMs: Long = 0L,
         ) : PendingRequest()
+
         data class Stream(
             val dataSourceFactory: () -> MediaDataSource,
             val title: String,
             val startPositionMs: Long = 0L,
         ) : PendingRequest()
+
+        data class Companion(
+            val client: CompanionLanClient,
+            val item: CompanionMediaItem,
+            val startPositionMs: Long = 0L,
+            val mode: PlaybackStreamMode,
+            val attemptIndex: Int = 0,
+            val audioTrackIndex: Int = 0,
+        ) : PendingRequest()
     }
 
-    private val surroundDecoder = SurroundAudioDecoder(context, imuDriver)
+    private data class EmbeddedAudioOption(
+        val groupIndex: Int,
+        val trackIndex: Int,
+        val label: String,
+        val channels: Int,
+    )
+
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val coordinator = CinemaPlaybackCoordinator<Surface, PendingRequest>()
-    private val playerLock = Any()
-    private val surroundStateLock = Any()
-    private var surroundOwnerGen: Long = 0L
+    private val hrtfProcessor = HrtfAcousticAudioProcessor(imuDriver)
 
-    private val streamExecutor = newDaemonPool("chaosvr-stream-open", maxThreads = 2)
-    private val surroundExecutor = newDaemonPool("chaosvr-surround-init", maxThreads = 1)
+    private var exoPlayer: ExoPlayer? = null
+    private var activeSurface: Surface? = null
+    private var activeCompanionReq: PendingRequest.Companion? = null
+    private var activeSubtitleTrack: SubtitleTrack? = null
+    private var embeddedAudioOptions: List<EmbeddedAudioOption> = emptyList()
+    private var embeddedAudioSelectedIdx: Int = 0
+    private var lastTracks: Tracks = Tracks.EMPTY
+    private var resumeAnnouncedForGen: Long = 0L
 
-    private var mediaPlayer: MediaPlayer? = null
-    private var activeVideoSource: MediaDataSource? = null
-    private var activeAudioSource: MediaDataSource? = null
+    @Volatile private var cachedPositionMs: Long = 0L
+    @Volatile private var cachedDurationMs: Long = 0L
+    @Volatile private var cachedPlaying: Boolean = false
+    @Volatile private var cachedRotationDeg: Int = 0
+    @Volatile private var cachedAudioLabel: String = "DEFAULT"
+    @Volatile private var cachedChapters: List<CompanionChapterInfo> = emptyList()
+    @Volatile private var cachedHdrPolicy: HdrPlaybackPolicy =
+        MediaPlaybackPolicy.resolveHdrPolicy(Build.VERSION.SDK_INT, null, null)
 
     @Volatile var onError: ((what: Int, extra: Int) -> Unit)? = null
     @Volatile var onInfo: ((what: Int, extra: Int) -> Unit)? = null
     @Volatile var onCompletion: ((title: String?) -> Unit)? = null
     @Volatile var onVideoSizeChanged: ((width: Int, height: Int) -> Unit)? = null
+    @Volatile var onVideoMetadataChanged: ((width: Int, height: Int, rotationDeg: Int) -> Unit)? = null
     @Volatile var onBufferingChanged: ((buffering: Boolean) -> Unit)? = null
     @Volatile var onResumeApplied: ((title: String, positionMs: Long) -> Unit)? = null
+    @Volatile var onFallbackModeChanged: ((mode: PlaybackStreamMode, title: String) -> Unit)? = null
+
+    private val positionSyncRunnable = object : Runnable {
+        override fun run() {
+            val player = exoPlayer
+            if (player != null) {
+                cachedPositionMs = player.currentPosition.coerceAtLeast(0L)
+                val dur = player.duration
+                cachedDurationMs = if (dur > 0L && dur != C.TIME_UNSET) dur else 0L
+                cachedPlaying = player.isPlaying
+                if (player.isPlaying) {
+                    mainHandler.postDelayed(this, 200L)
+                }
+            }
+        }
+    }
 
     var looping: Boolean
         get() = coordinator.looping
         set(value) {
             coordinator.looping = value
-            surroundDecoder.looping = value
-            synchronized(playerLock) {
-                try {
-                    mediaPlayer?.isLooping = value
-                } catch (_: Throwable) {
-                }
+            runOnMain {
+                exoPlayer?.repeatMode = if (value) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
             }
         }
 
     fun attachSurface(surface: Surface) {
         val (attached, queued) = coordinator.attachSurface(surface)
-        if (queued != null) {
-            when (val req = queued.request) {
-                is PendingRequest.Local -> openLocalWithGeneration(
-                    attached,
-                    queued.generation,
-                    req,
-                    notifyOnError = true,
-                )
-                is PendingRequest.Stream -> {
-                    // Dispatch queued stream setup strictly off the GL/UI thread (never do HEAD/Range I/O on main/GL thread).
-                    coordinator.dispatchIfCurrent(
-                        executor = streamExecutor,
-                        token = queued.generation,
-                        task = { openStreamWithGeneration(attached, queued.generation, req) },
-                    )
-                }
-            }
-            return
-        }
-        synchronized(playerLock) {
-            try {
-                mediaPlayer?.setSurface(attached)
-            } catch (_: Throwable) {
+        runOnMain {
+            activeSurface = attached
+            exoPlayer?.setVideoSurface(attached)
+            if (queued != null) {
+                dispatchPendingOnMain(attached, queued.generation, queued.request)
             }
         }
     }
 
     fun setRoomPreset(presetIndex: Int) {
-        surroundDecoder.roomPresetIndex = presetIndex.coerceIn(0, 2)
+        hrtfProcessor.roomPresetIndex = presetIndex.coerceIn(0, 2)
     }
+
+    fun setSubtitleTrack(track: SubtitleTrack?) {
+        activeSubtitleTrack = track
+    }
+
+    fun activeSubtitleCueText(): String {
+        val track = activeSubtitleTrack ?: return ""
+        return MediaPlaybackPolicy.formatSubtitleDisplay(track.activeCueAt(positionMs()))
+    }
+
+    fun activeRotationDeg(): Int = cachedRotationDeg
+
+    fun activeAudioLabel(): String = cachedAudioLabel
+
+    fun activeHdrPolicy(): HdrPlaybackPolicy = cachedHdrPolicy
 
     fun openAndPlay(
         file: File? = null,
@@ -290,70 +333,16 @@ class CinemaMoviePlayer(
 
         val req = PendingRequest.Local(file, uri, title, startPositionMs.coerceAtLeast(0L))
         val decision = coordinator.beginOpenOrQueue(req)
-        // Release prior resources AFTER advancing generation so stale listeners cannot restart playback.
-        releaseResourcesOnly()
+        resetCachedPlayback()
+        runOnMain { releasePlayerOnMain() }
         val ready = when (decision) {
             is CinemaPlaybackCoordinator.OpenDecision.Queued -> return true
             is CinemaPlaybackCoordinator.OpenDecision.Ready -> decision
         }
-        return openLocalWithGeneration(ready.surface, ready.generation, req)
+        runOnMain { dispatchPendingOnMain(ready.surface, ready.generation, req) }
+        return true
     }
 
-    private fun openLocalWithGeneration(
-        surface: Surface,
-        gen: Long,
-        req: PendingRequest.Local,
-        notifyOnError: Boolean = false,
-    ): Boolean {
-        if (!coordinator.isCurrent(gen)) return false
-        val hasLocalFile = req.file != null && req.file.isFile
-        if (!hasLocalFile && req.uri == null) {
-            if (notifyOnError && releaseIfCurrent(gen)) {
-                onError?.invoke(MediaPlayer.MEDIA_ERROR_UNKNOWN, MediaPlayer.MEDIA_ERROR_IO)
-                onStateChanged(false, null, 0)
-            }
-            return false
-        }
-
-        var mp: MediaPlayer? = null
-        var installed = false
-        return try {
-            mp = MediaPlayer()
-            when {
-                hasLocalFile -> mp.setDataSource(requireNotNull(req.file).absolutePath)
-                req.uri != null -> mp.setDataSource(context, req.uri)
-            }
-            configurePlayer(mp, surface, gen, req.title, req.startPositionMs) { resumeMs ->
-                surroundDecoder.looping = coordinator.looping
-                surroundDecoder.start(req.file, req.uri, initialSeekMs = resumeMs)
-            }
-            val displaced = installPlayerIfCurrent(gen, mp, videoDs = null, audioDs = null)
-            if (displaced == null) {
-                safeReleaseMediaPlayer(mp)
-                return false
-            }
-            installed = true
-            releaseDisplaced(displaced)
-            mp.prepareAsync()
-            true
-        } catch (_: Throwable) {
-            if (!installed) {
-                safeReleaseMediaPlayer(mp)
-            }
-            if (releaseIfCurrent(gen)) {
-                if (notifyOnError) {
-                    onError?.invoke(MediaPlayer.MEDIA_ERROR_UNKNOWN, MediaPlayer.MEDIA_ERROR_IO)
-                }
-                onStateChanged(false, null, 0)
-            }
-            false
-        }
-    }
-
-    /**
-     * Streams video and multi-channel surround audio directly over a pinned TLSv1.3 MediaDataSource,
-     * sharing one SharedRangeChunkStore across video and audio extractors when available.
-     */
     fun openAndPlayStream(
         dataSourceFactory: () -> MediaDataSource,
         title: String,
@@ -361,379 +350,439 @@ class CinemaMoviePlayer(
     ): Boolean {
         val req = PendingRequest.Stream(dataSourceFactory, title, startPositionMs.coerceAtLeast(0L))
         val decision = coordinator.beginOpenOrQueue(req)
-        // Release prior resources AFTER advancing generation so stale listeners cannot restart playback.
-        releaseResourcesOnly()
+        resetCachedPlayback()
+        runOnMain { releasePlayerOnMain() }
         val ready = when (decision) {
             is CinemaPlaybackCoordinator.OpenDecision.Queued -> return true
             is CinemaPlaybackCoordinator.OpenDecision.Ready -> decision
         }
-        // Always dispatch MediaDataSource setup off the calling thread to prevent NetworkOnMainThreadException.
-        coordinator.dispatchIfCurrent(
-            executor = streamExecutor,
-            token = ready.generation,
-            task = { openStreamWithGeneration(ready.surface, ready.generation, req) },
-        )
+        runOnMain { dispatchPendingOnMain(ready.surface, ready.generation, req) }
         return true
     }
 
-    private fun openStreamWithGeneration(
-        surface: Surface,
-        gen: Long,
-        req: PendingRequest.Stream,
+    fun openAndPlayCompanion(
+        client: CompanionLanClient,
+        item: CompanionMediaItem,
+        startPositionMs: Long = 0L,
+        initialMode: PlaybackStreamMode? = null,
+        audioTrackIndex: Int = 0,
+        attemptIndex: Int = 0,
+        keepSubtitles: Boolean = false,
     ): Boolean {
-        if (!coordinator.isCurrent(gen)) return false
-        var mp: MediaPlayer? = null
-        var videoDs: MediaDataSource? = null
-        var audioDs: MediaDataSource? = null
-        var installed = false
-        return try {
-            videoDs = req.dataSourceFactory()
-            audioDs = if (videoDs is PinnedHttpsMediaDataSource) {
-                videoDs.forkSharedView()
-            } else {
-                req.dataSourceFactory()
+        val hdrPolicy = MediaPlaybackPolicy.resolveHdrPolicy(Build.VERSION.SDK_INT, item.hdrFormat)
+        cachedHdrPolicy = hdrPolicy
+        cachedRotationDeg = UniversalMediaFormatRegistry.normalizeRotationDeg(item.rotationDeg)
+        cachedChapters = item.chapters
+        val resolvedMode = initialMode ?: MediaPlaybackPolicy.initialStreamMode(item.recommendedMode, hdrPolicy)
+        val req = PendingRequest.Companion(
+            client = client,
+            item = item,
+            startPositionMs = startPositionMs.coerceAtLeast(0L),
+            mode = resolvedMode,
+            attemptIndex = attemptIndex,
+            audioTrackIndex = audioTrackIndex.coerceIn(0, 63),
+        )
+        val decision = coordinator.beginOpenOrQueue(req)
+        resetCachedPlayback(keepChapters = true, keepRotation = true, keepHdr = true, keepSubtitles = keepSubtitles)
+        runOnMain { releasePlayerOnMain() }
+        val ready = when (decision) {
+            is CinemaPlaybackCoordinator.OpenDecision.Queued -> return true
+            is CinemaPlaybackCoordinator.OpenDecision.Ready -> decision
+        }
+        runOnMain { dispatchPendingOnMain(ready.surface, ready.generation, req) }
+        return true
+    }
+
+    private fun dispatchPendingOnMain(surface: Surface, gen: Long, req: PendingRequest) {
+        if (!coordinator.isCurrent(gen)) return
+        activeSurface = surface
+        when (req) {
+            is PendingRequest.Local -> {
+                activeCompanionReq = null
+                cachedChapters = emptyList()
+                cachedRotationDeg = 0
+                cachedHdrPolicy = MediaPlaybackPolicy.resolveHdrPolicy(Build.VERSION.SDK_INT, null, null)
+                val targetUri = when {
+                    req.file != null && req.file.isFile -> Uri.fromFile(req.file)
+                    req.uri != null -> req.uri
+                    else -> {
+                        if (coordinator.invalidateIfCurrent(gen, clearPending = false)) {
+                            onError?.invoke(-1, -1004)
+                            onStateChanged(false, null, 0)
+                        }
+                        return
+                    }
+                }
+                startExoPlayerOnMain(
+                    surface = surface,
+                    gen = gen,
+                    title = req.title,
+                    startPositionMs = req.startPositionMs,
+                    mediaUri = targetUri,
+                    dataSourceFactory = DefaultDataSource.Factory(context),
+                )
             }
-            if (!coordinator.isCurrent(gen)) {
-                safeCloseDataSource(videoDs)
-                safeCloseDataSource(audioDs)
-                return false
+            is PendingRequest.Stream -> {
+                activeCompanionReq = null
+                startExoPlayerOnMain(
+                    surface = surface,
+                    gen = gen,
+                    title = req.title,
+                    startPositionMs = req.startPositionMs,
+                    mediaUri = Uri.parse("chaosvr://stream/legacy"),
+                    dataSourceFactory = LegacyMediaDataSourceAdapter.Factory(req.dataSourceFactory),
+                )
             }
-            val streamAudio = audioDs
-            mp = MediaPlayer()
-            mp.setDataSource(videoDs)
-            if (!coordinator.isCurrent(gen)) {
-                safeReleaseMediaPlayer(mp)
-                safeCloseDataSource(videoDs)
-                safeCloseDataSource(audioDs)
-                return false
+            is PendingRequest.Companion -> {
+                activeCompanionReq = req
+                val requestPath = try {
+                    MediaPlaybackPolicy.buildStreamRequestPath(
+                        directPath = req.item.streamPath,
+                        mode = req.mode,
+                        startPositionMs = req.startPositionMs,
+                        audioTrackIndex = req.audioTrackIndex,
+                        remuxPath = req.item.streamRemuxPath,
+                        transcodePath = req.item.streamTranscodePath,
+                    )
+                } catch (_: Throwable) {
+                    if (coordinator.invalidateIfCurrent(gen, clearPending = false)) {
+                        onError?.invoke(-1, -1004)
+                        onStateChanged(false, null, 0)
+                    }
+                    return
+                }
+                // For remote remux/transcode streams starting at startPositionMs, server seeks cleanly.
+                val clientStartMs = if (req.mode == PlaybackStreamMode.DIRECT) req.startPositionMs else 0L
+                val factory = PinnedHttpsExoDataSource.Factory(
+                    client = req.client,
+                    requestPath = requestPath,
+                    knownSizeBytes = req.item.sizeBytes,
+                    mode = req.mode,
+                )
+                cachedAudioLabel = req.item.audioTracks.firstOrNull { it.index == req.audioTrackIndex }?.displayLabel()
+                    ?: "DEFAULT"
+                startExoPlayerOnMain(
+                    surface = surface,
+                    gen = gen,
+                    title = req.item.title,
+                    startPositionMs = clientStartMs,
+                    mediaUri = Uri.parse("chaosvr://companion${requestPath.substringBefore('?')}"),
+                    dataSourceFactory = factory,
+                )
             }
-            configurePlayer(mp, surface, gen, req.title, req.startPositionMs) { resumeMs ->
-                surroundDecoder.looping = coordinator.looping
-                surroundDecoder.startStream(streamAudio, initialSeekMs = resumeMs)
-            }
-            val displaced = installPlayerIfCurrent(gen, mp, videoDs, audioDs)
-            if (displaced == null) {
-                safeReleaseMediaPlayer(mp)
-                safeCloseDataSource(videoDs)
-                safeCloseDataSource(audioDs)
-                return false
-            }
-            installed = true
-            releaseDisplaced(displaced)
-            mp.prepareAsync()
-            true
-        } catch (_: Throwable) {
-            if (!installed) {
-                safeReleaseMediaPlayer(mp)
-                safeCloseDataSource(videoDs)
-                safeCloseDataSource(audioDs)
-            }
-            if (releaseIfCurrent(gen)) {
-                onError?.invoke(MediaPlayer.MEDIA_ERROR_UNKNOWN, MediaPlayer.MEDIA_ERROR_IO)
-                onStateChanged(false, null, 0)
-            }
-            false
         }
     }
 
-    private data class DisplacedResources(
-        val mediaPlayer: MediaPlayer?,
-        val videoSource: MediaDataSource?,
-        val audioSource: MediaDataSource?,
-    )
-
-    private fun installPlayerIfCurrent(
-        gen: Long,
-        mp: MediaPlayer,
-        videoDs: MediaDataSource?,
-        audioDs: MediaDataSource?,
-    ): DisplacedResources? = synchronized(playerLock) {
-        if (!coordinator.isCurrent(gen)) return@synchronized null
-        val prev = DisplacedResources(mediaPlayer, activeVideoSource, activeAudioSource)
-        mediaPlayer = mp
-        activeVideoSource = videoDs
-        activeAudioSource = audioDs
-        prev
-    }
-
-    private fun releaseDisplaced(prev: DisplacedResources) {
-        safeReleaseMediaPlayer(prev.mediaPlayer)
-        safeCloseDataSource(prev.videoSource)
-        safeCloseDataSource(prev.audioSource)
-    }
-
-    private fun configurePlayer(
-        mp: MediaPlayer,
+    private fun startExoPlayerOnMain(
         surface: Surface,
         gen: Long,
         title: String,
         startPositionMs: Long,
-        startSurround: (resumeMs: Long) -> Boolean,
+        mediaUri: Uri,
+        dataSourceFactory: androidx.media3.datasource.DataSource.Factory,
     ) {
-        mp.setSurface(surface)
-        mp.isLooping = coordinator.looping
-        mp.setOnVideoSizeChangedListener { _, width, height ->
-            if (coordinator.recordVideoSize(gen, width, height)) {
-                onVideoSizeChanged?.invoke(width, height)
-            }
-        }
-        mp.setOnInfoListener { _, what, extra ->
-            if (!coordinator.isCurrent(gen)) return@setOnInfoListener false
-            when (what) {
-                MediaPlayer.MEDIA_INFO_BUFFERING_START -> onBufferingChanged?.invoke(true)
-                MediaPlayer.MEDIA_INFO_BUFFERING_END -> onBufferingChanged?.invoke(false)
-            }
-            onInfo?.invoke(what, extra)
-            false
-        }
-        mp.setOnErrorListener { _, what, extra ->
-            if (!releaseIfCurrent(gen)) return@setOnErrorListener true
-            onBufferingChanged?.invoke(false)
-            onError?.invoke(what, extra)
-            onStateChanged(false, null, 0)
-            true
-        }
-        mp.setOnCompletionListener {
-            if (!coordinator.isCurrent(gen)) return@setOnCompletionListener
-            if (!coordinator.looping) {
-                val finishedTitle = coordinator.currentTitle()
-                surroundDecoder.stop()
-                onStateChanged(false, finishedTitle, 0)
-                onCompletion?.invoke(finishedTitle)
-            }
-        }
-        mp.setOnPreparedListener { prepared ->
-            if (!coordinator.isCurrent(gen)) {
-                safeReleaseMediaPlayer(prepared)
-                return@setOnPreparedListener
-            }
-            val durMs = try {
-                prepared.duration.toLong().coerceAtLeast(0L)
-            } catch (_: Throwable) {
-                0L
-            }
-            val resumeMs = CinemaPlaybackCoordinator.resolveResumeStartMs(startPositionMs, durMs)
-            if (!coordinator.markPrepared(gen, title)) {
-                safeReleaseMediaPlayer(prepared)
-                return@setOnPreparedListener
-            }
-            try {
-                // Start immediately at safe fallback volume (~ -18 dB) on the main thread;
-                // never block OnPreparedListener with network MediaExtractor.setDataSource() I/O.
-                prepared.setVolume(0.12f, 0.12f)
-                prepared.isLooping = coordinator.looping
-                if (resumeMs > 0L) {
-                    try {
-                        prepared.seekTo(resumeMs, MediaPlayer.SEEK_CLOSEST_SYNC)
-                        onResumeApplied?.invoke(title, resumeMs)
-                    } catch (_: Throwable) {
-                    }
-                }
-                prepared.start()
-                onStateChanged(true, title, 0)
-            } catch (_: Throwable) {
-                if (releaseIfCurrent(gen)) {
-                    onError?.invoke(MediaPlayer.MEDIA_ERROR_UNKNOWN, MediaPlayer.MEDIA_ERROR_IO)
-                    onStateChanged(false, null, 0)
-                }
-                return@setOnPreparedListener
-            }
+        releasePlayerOnMain()
+        if (!coordinator.isCurrent(gen)) return
 
-            // Attach multi-channel HRTF surround asynchronously on background daemon thread.
-            coordinator.dispatchSurroundAttach(
-                executor = surroundExecutor,
-                token = gen,
-                startSurround = {
-                    synchronized(surroundStateLock) {
-                        if (!coordinator.isCurrent(gen)) return@dispatchSurroundAttach false
-                        surroundOwnerGen = gen
-                    }
-                    startSurround(resumeMs)
-                },
-                onAttached = {
-                    var attachedPlaying: Boolean? = null
-                    synchronized(playerLock) {
-                        if (coordinator.isCurrent(gen) && mediaPlayer === prepared) {
-                            try {
-                                val curPos = prepared.currentPosition.toLong().coerceAtLeast(0L)
-                                if (curPos > resumeMs + 300L) {
-                                    surroundDecoder.seekToMs(curPos)
+        val renderersFactory = object : DefaultRenderersFactory(context) {
+            override fun buildAudioSink(
+                ctx: Context,
+                enableFloatOutput: Boolean,
+                enableAudioTrackPlaybackParams: Boolean,
+            ): AudioSink = DefaultAudioSink.Builder(ctx)
+                .setAudioProcessors(arrayOf(hrtfProcessor))
+                .setEnableFloatOutput(false)
+                .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                .build()
+        }.setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
+
+        val player = ExoPlayer.Builder(context, renderersFactory)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
+            .build()
+        exoPlayer = player
+        player.setAudioAttributes(
+            AudioAttributes.Builder()
+                .setUsage(C.USAGE_MEDIA)
+                .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+                .build(),
+            /* handleAudioFocus = */ true,
+        )
+        player.repeatMode = if (coordinator.looping) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
+        player.setVideoSurface(surface)
+        player.addListener(object : Player.Listener {
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (!coordinator.isCurrent(gen)) return
+                when (playbackState) {
+                    Player.STATE_BUFFERING -> onBufferingChanged?.invoke(true)
+                    Player.STATE_READY -> {
+                        onBufferingChanged?.invoke(false)
+                        val dur = player.duration.let { if (it > 0L && it != C.TIME_UNSET) it else 0L }
+                        cachedDurationMs = dur
+                        cachedPositionMs = player.currentPosition.coerceAtLeast(0L)
+                        if (coordinator.markPrepared(gen, title)) {
+                            if (startPositionMs > 0L && resumeAnnouncedForGen != gen) {
+                                val resolved = CinemaPlaybackCoordinator.resolveResumeStartMs(startPositionMs, dur)
+                                if (resolved > 0L) {
+                                    resumeAnnouncedForGen = gen
+                                    onResumeApplied?.invoke(title, resolved)
                                 }
-                                val playingNow = prepared.isPlaying
-                                if (!playingNow) {
-                                    surroundDecoder.setPaused(true)
-                                }
-                                prepared.setVolume(0f, 0f)
-                                attachedPlaying = playingNow
-                            } catch (_: Throwable) {
                             }
+                            onStateChanged(player.isPlaying, title, hrtfProcessor.activeInputChannels)
                         }
                     }
-                    val playingState = attachedPlaying
-                    if (playingState != null) {
-                        onStateChanged(playingState, title, surroundDecoder.channelCount())
-                    } else {
-                        stopSurroundIfOwner(gen)
+                    Player.STATE_ENDED -> {
+                        onBufferingChanged?.invoke(false)
+                        cachedPlaying = false
+                        if (!coordinator.looping) {
+                            onStateChanged(false, coordinator.currentTitle(), 0)
+                            onCompletion?.invoke(coordinator.currentTitle())
+                        }
                     }
-                },
-                onStaleStop = {
-                    stopSurroundIfOwner(gen)
-                },
-            )
+                    Player.STATE_IDLE -> Unit
+                }
+            }
+
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                if (!coordinator.isCurrent(gen)) return
+                cachedPlaying = isPlaying
+                cachedPositionMs = player.currentPosition.coerceAtLeast(0L)
+                mainHandler.removeCallbacks(positionSyncRunnable)
+                if (isPlaying) {
+                    mainHandler.post(positionSyncRunnable)
+                }
+                if (coordinator.isPrepared()) {
+                    onStateChanged(isPlaying, coordinator.currentTitle() ?: title, hrtfProcessor.activeInputChannels)
+                }
+            }
+
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                if (!coordinator.isCurrent(gen)) return
+                if (videoSize.width > 0 && videoSize.height > 0) {
+                    val metaRot = UniversalMediaFormatRegistry.normalizeRotationDeg(
+                        @Suppress("DEPRECATION")
+                        if (videoSize.unappliedRotationDegrees != 0) videoSize.unappliedRotationDegrees
+                        else cachedRotationDeg,
+                    )
+                    cachedRotationDeg = metaRot
+                    if (coordinator.recordVideoSize(gen, videoSize.width, videoSize.height)) {
+                        onVideoSizeChanged?.invoke(videoSize.width, videoSize.height)
+                        onVideoMetadataChanged?.invoke(videoSize.width, videoSize.height, metaRot)
+                    }
+                }
+            }
+
+            override fun onTracksChanged(tracks: Tracks) {
+                if (!coordinator.isCurrent(gen)) return
+                lastTracks = tracks
+                val opts = mutableListOf<EmbeddedAudioOption>()
+                tracks.groups.forEachIndexed { gIdx, group ->
+                    if (group.type == C.TRACK_TYPE_AUDIO) {
+                        for (tIdx in 0 until group.length) {
+                            val fmt = group.getTrackFormat(tIdx)
+                            val lang = fmt.language?.uppercase().orEmpty()
+                            val label = fmt.label?.takeIf { it.isNotBlank() }
+                                ?: listOfNotNull(
+                                    lang.ifEmpty { null },
+                                    fmt.sampleMimeType?.substringAfter('/')?.uppercase(),
+                                    if (fmt.channelCount > 0) "${fmt.channelCount}ch" else null,
+                                ).joinToString(" ").ifEmpty { "Track ${opts.size + 1}" }
+                            opts += EmbeddedAudioOption(gIdx, tIdx, label, fmt.channelCount.coerceAtLeast(0))
+                        }
+                    }
+                }
+                embeddedAudioOptions = opts
+                if (opts.isNotEmpty() && activeCompanionReq?.mode != PlaybackStreamMode.TRANSCODE) {
+                    cachedAudioLabel = opts.getOrNull(embeddedAudioSelectedIdx)?.label ?: opts.first().label
+                }
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                if (!coordinator.isCurrent(gen)) return
+                val compReq = activeCompanionReq
+                if (compReq != null) {
+                    val nextMode = MediaPlaybackPolicy.fallbackModeAfterError(compReq.mode, compReq.attemptIndex)
+                    if (nextMode != null) {
+                        val resumeAt = cachedPositionMs.coerceAtLeast(compReq.startPositionMs)
+                        onFallbackModeChanged?.invoke(nextMode, compReq.item.title)
+                        val surf = activeSurface
+                        if (surf != null) {
+                            val nextReq = compReq.copy(
+                                mode = nextMode,
+                                startPositionMs = resumeAt,
+                                attemptIndex = compReq.attemptIndex + 1,
+                            )
+                            mainHandler.post {
+                                if (coordinator.isCurrent(gen)) {
+                                    openAndPlayCompanion(
+                                        client = nextReq.client,
+                                        item = nextReq.item,
+                                        startPositionMs = nextReq.startPositionMs,
+                                        initialMode = nextReq.mode,
+                                        audioTrackIndex = nextReq.audioTrackIndex,
+                                        attemptIndex = nextReq.attemptIndex,
+                                        keepSubtitles = true,
+                                    )
+                                }
+                            }
+                            return
+                        }
+                    }
+                }
+                onBufferingChanged?.invoke(false)
+                if (coordinator.invalidateIfCurrent(gen, clearPending = false)) {
+                    releasePlayerOnMain()
+                    onError?.invoke(error.errorCode, -1010)
+                    onStateChanged(false, null, 0)
+                }
+            }
+        })
+
+        val mediaItem = MediaItem.fromUri(mediaUri)
+        if (startPositionMs > 0L) {
+            player.setMediaItem(mediaItem, startPositionMs)
+        } else {
+            player.setMediaItem(mediaItem)
         }
+        player.playWhenReady = true
+        player.prepare()
     }
 
-    fun durationMs(): Long {
-        if (!coordinator.isPrepared()) return 0L
-        return synchronized(playerLock) {
-            try {
-                mediaPlayer?.duration?.toLong()?.coerceAtLeast(0L) ?: 0L
-            } catch (_: Throwable) {
-                0L
-            }
-        }
-    }
+    fun durationMs(): Long = cachedDurationMs
 
-    fun positionMs(): Long {
-        if (!coordinator.isPrepared()) return 0L
-        return synchronized(playerLock) {
-            try {
-                mediaPlayer?.currentPosition?.toLong()?.coerceAtLeast(0L) ?: 0L
-            } catch (_: Throwable) {
-                0L
-            }
-        }
-    }
+    fun positionMs(): Long = cachedPositionMs
 
     fun seekTo(positionMs: Long): Boolean {
         if (!coordinator.isPrepared()) return false
-        val target = CinemaPlaybackCoordinator.clampSeekTarget(positionMs, durationMs())
-        val sought = synchronized(playerLock) {
-            val mp = mediaPlayer ?: return@synchronized false
-            try {
-                mp.seekTo(target, MediaPlayer.SEEK_CLOSEST_SYNC)
-                true
-            } catch (_: Throwable) {
-                false
+        val target = CinemaPlaybackCoordinator.clampSeekTarget(positionMs, cachedDurationMs)
+        cachedPositionMs = target
+        runOnMain {
+            val comp = activeCompanionReq
+            if (comp != null && comp.mode != PlaybackStreamMode.DIRECT && cachedDurationMs <= 0L) {
+                openAndPlayCompanion(
+                    client = comp.client,
+                    item = comp.item,
+                    startPositionMs = target,
+                    initialMode = comp.mode,
+                    audioTrackIndex = comp.audioTrackIndex,
+                    attemptIndex = comp.attemptIndex,
+                    keepSubtitles = true,
+                )
+            } else {
+                exoPlayer?.seekTo(target)
             }
         }
-        if (sought) {
-            surroundDecoder.seekToMs(target)
-        }
-        return sought
+        return true
     }
 
     fun seekBy(deltaMs: Long): Boolean {
         if (!coordinator.isPrepared()) return false
-        val target = CinemaPlaybackCoordinator.computeSeekByTarget(positionMs(), deltaMs, durationMs())
+        val target = CinemaPlaybackCoordinator.computeSeekByTarget(cachedPositionMs, deltaMs, cachedDurationMs)
         return seekTo(target)
+    }
+
+    fun jumpToChapter(next: Boolean): String? {
+        val chapters = cachedChapters
+        if (chapters.isEmpty()) return null
+        val targetMs = if (next) {
+            MediaPlaybackPolicy.nextChapterStartMs(chapters, cachedPositionMs)
+        } else {
+            MediaPlaybackPolicy.prevChapterStartMs(chapters, cachedPositionMs)
+        } ?: return null
+        seekTo(targetMs)
+        return chapters.firstOrNull { it.startMs == targetMs }?.title ?: "Chapter"
+    }
+
+    fun cycleAudioTrack(): String {
+        val comp = activeCompanionReq
+        if (comp != null && comp.mode != PlaybackStreamMode.DIRECT && comp.item.audioTracks.size > 1) {
+            val curPos = comp.item.audioTracks.indexOfFirst { it.index == comp.audioTrackIndex }.coerceAtLeast(0)
+            val nextTrack = comp.item.audioTracks[(curPos + 1) % comp.item.audioTracks.size]
+            cachedAudioLabel = nextTrack.displayLabel()
+            openAndPlayCompanion(
+                client = comp.client,
+                item = comp.item,
+                startPositionMs = cachedPositionMs,
+                initialMode = comp.mode,
+                audioTrackIndex = nextTrack.index,
+                attemptIndex = comp.attemptIndex,
+                keepSubtitles = true,
+            )
+            return cachedAudioLabel
+        }
+        val opts = embeddedAudioOptions
+        if (opts.size <= 1) return cachedAudioLabel
+        embeddedAudioSelectedIdx = (embeddedAudioSelectedIdx + 1) % opts.size
+        val picked = opts[embeddedAudioSelectedIdx]
+        cachedAudioLabel = picked.label
+        runOnMain {
+            val player = exoPlayer ?: return@runOnMain
+            val group = lastTracks.groups.getOrNull(picked.groupIndex) ?: return@runOnMain
+            player.trackSelectionParameters = player.trackSelectionParameters
+                .buildUpon()
+                .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+                .addOverride(TrackSelectionOverride(group.mediaTrackGroup, picked.trackIndex))
+                .build()
+        }
+        return picked.label
     }
 
     fun togglePlayPause(): Boolean {
         if (!coordinator.isPrepared()) return false
-        val nowPlaying: Boolean = synchronized(playerLock) {
-            val mp = mediaPlayer ?: return false
-            try {
-                if (mp.isPlaying) {
-                    mp.pause()
-                    false
-                } else {
-                    mp.start()
-                    true
-                }
-            } catch (_: Throwable) {
-                return false
-            }
+        val targetPlaying = !cachedPlaying
+        cachedPlaying = targetPlaying
+        runOnMain {
+            val player = exoPlayer ?: return@runOnMain
+            if (targetPlaying) player.play() else player.pause()
         }
-        surroundDecoder.setPaused(!nowPlaying)
-        onStateChanged(nowPlaying, coordinator.currentTitle(), surroundDecoder.channelCount())
-        return nowPlaying
+        onStateChanged(targetPlaying, coordinator.currentTitle(), hrtfProcessor.activeInputChannels)
+        return targetPlaying
     }
 
-    fun isPlaying(): Boolean = synchronized(playerLock) {
-        try {
-            mediaPlayer?.isPlaying == true
-        } catch (_: Throwable) {
-            false
-        }
-    }
+    fun isPlaying(): Boolean = cachedPlaying
 
     fun release() {
         coordinator.invalidate(clearPending = true)
-        releaseResourcesOnly()
+        resetCachedPlayback()
+        runOnMain { releasePlayerOnMain() }
     }
 
-    private fun releaseIfCurrent(gen: Long): Boolean {
-        if (!coordinator.invalidateIfCurrent(gen, clearPending = false)) return false
-        releaseResourcesOnly()
-        return true
+    private fun resetCachedPlayback(
+        keepChapters: Boolean = false,
+        keepRotation: Boolean = false,
+        keepHdr: Boolean = false,
+        keepSubtitles: Boolean = false,
+    ) {
+        cachedPositionMs = 0L
+        cachedDurationMs = 0L
+        cachedPlaying = false
+        embeddedAudioOptions = emptyList()
+        embeddedAudioSelectedIdx = 0
+        lastTracks = Tracks.EMPTY
+        if (!keepChapters) cachedChapters = emptyList()
+        if (!keepRotation) cachedRotationDeg = 0
+        if (!keepHdr) cachedHdrPolicy = MediaPlaybackPolicy.resolveHdrPolicy(Build.VERSION.SDK_INT, null, null)
+        if (!keepSubtitles) activeSubtitleTrack = null
     }
 
-    private fun stopSurroundIfOwner(gen: Long) {
-        val shouldStop = synchronized(surroundStateLock) {
-            if (surroundOwnerGen == gen) {
-                surroundOwnerGen = 0L
-                true
-            } else {
-                false
+    private fun releasePlayerOnMain() {
+        mainHandler.removeCallbacks(positionSyncRunnable)
+        val player = exoPlayer
+        exoPlayer = null
+        if (player != null) {
+            try {
+                player.clearVideoSurface()
+                player.stop()
+                player.release()
+            } catch (_: Throwable) {
             }
         }
-        if (shouldStop) {
-            surroundDecoder.stop()
-        }
     }
 
-    private fun releaseResourcesOnly() {
-        synchronized(surroundStateLock) {
-            surroundOwnerGen = 0L
-        }
-        surroundDecoder.stop()
-        val displaced = synchronized(playerLock) {
-            val prev = DisplacedResources(mediaPlayer, activeVideoSource, activeAudioSource)
-            mediaPlayer = null
-            activeVideoSource = null
-            activeAudioSource = null
-            prev
-        }
-        releaseDisplaced(displaced)
-    }
-
-    private fun safeReleaseMediaPlayer(mp: MediaPlayer?) {
-        if (mp == null) return
-        try {
-            mp.stop()
-        } catch (_: Throwable) {
-        }
-        try {
-            mp.release()
-        } catch (_: Throwable) {
-        }
-    }
-
-    private fun safeCloseDataSource(ds: MediaDataSource?) {
-        if (ds == null) return
-        try {
-            ds.close()
-        } catch (_: Throwable) {
-        }
-    }
-
-    companion object {
-        private fun newDaemonPool(prefix: String, maxThreads: Int): ThreadPoolExecutor {
-            val seq = AtomicInteger(1)
-            val factory = ThreadFactory { runnable ->
-                Thread(runnable, "$prefix-${seq.getAndIncrement()}").apply { isDaemon = true }
-            }
-            return ThreadPoolExecutor(
-                maxThreads,
-                maxThreads,
-                15L,
-                TimeUnit.SECONDS,
-                LinkedBlockingQueue(),
-                factory,
-            ).apply {
-                allowCoreThreadTimeOut(true)
-            }
+    private fun runOnMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+        } else {
+            mainHandler.post(block)
         }
     }
 }

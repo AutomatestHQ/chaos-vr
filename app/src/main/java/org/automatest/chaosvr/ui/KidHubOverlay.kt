@@ -70,6 +70,10 @@ class KidHubOverlay(
     private val onSeekCinema: (Long) -> Unit = {},
     private val onScrubToCinema: (Long) -> Unit = {},
     private val onTogglePlayPauseCinema: () -> Unit = {},
+    private val onRotateCinema: () -> Unit = {},
+    private val onCycleAudioTrack: () -> Unit = {},
+    private val onCycleSubtitleTrack: () -> Unit = {},
+    private val onChapterStep: (Boolean) -> Unit = {},
     private val onPlayVr: () -> Unit,
     private val onToggleExplore: () -> Unit,
     private val onRecenter: () -> Unit,
@@ -170,6 +174,11 @@ class KidHubOverlay(
     private val sgsrBtn: TextView
     private val interpBtn: TextView
     private val surroundBtn: TextView
+    private val rotateBtn: TextView
+    private val audioTrackBtn: TextView
+    private val subtitleTrackBtn: TextView
+    private val chapterPrevBtn: TextView
+    private val chapterNextBtn: TextView
     private val timelineText: TextView
     private val timelineScrubber: SeekBar
     private val playVrBtn: TextView
@@ -552,6 +561,11 @@ class KidHubOverlay(
         sgsrBtn = makePill("SUPER-RES: ON", "#1E293B", "#64748B", "#4ADE32", "cinema_sgsr_btn") { onToggleSgsr() }
         interpBtn = makePill("SMOOTH FPS: ON", "#1E293B", "#64748B", "#4ADE32", "cinema_interp_btn") { onToggleInterp() }
         surroundBtn = makePill("SURROUND: WARM", "#162033", "#64748B", "#FFFFFF", "cinema_surround_btn") { onCycleSurround() }
+        rotateBtn = makePill("ROTATE: 0°", "#162033", "#64748B", "#FFFFFF", "cinema_rotate_btn") { onRotateCinema() }
+        audioTrackBtn = makePill("AUDIO: AUTO", "#162033", "#64748B", "#FFFFFF", "cinema_audio_track_btn") { onCycleAudioTrack() }
+        subtitleTrackBtn = makePill("SUBS: OFF", "#162033", "#64748B", "#CBD5E1", "cinema_subtitle_track_btn") { onCycleSubtitleTrack() }
+        chapterPrevBtn = makePill("CH <", "#162033", "#64748B", "#FFFFFF", "cinema_chapter_prev_btn") { onChapterStep(false) }
+        chapterNextBtn = makePill("CH >", "#162033", "#64748B", "#FFFFFF", "cinema_chapter_next_btn") { onChapterStep(true) }
         val seekBackBtn = makePill("-15s", "#162033", "#64748B", "#FFFFFF", "cinema_seek_back_btn") {
             onSeekCinema(-CardooInputRouter.SEEK_STEP_MS)
         }
@@ -641,6 +655,16 @@ class KidHubOverlay(
         formatRow.addView(interpBtn)
         formatRow.addView(gap(6))
         formatRow.addView(surroundBtn)
+        formatRow.addView(gap(6))
+        formatRow.addView(rotateBtn)
+        formatRow.addView(gap(6))
+        formatRow.addView(audioTrackBtn)
+        formatRow.addView(gap(6))
+        formatRow.addView(subtitleTrackBtn)
+        formatRow.addView(gap(6))
+        formatRow.addView(chapterPrevBtn)
+        formatRow.addView(gap(6))
+        formatRow.addView(chapterNextBtn)
         formatScroll.addView(formatRow)
 
         enjoyCard.addView(enjoyHeader)
@@ -1044,6 +1068,9 @@ class KidHubOverlay(
         resumePositionsMs: Map<String, Long> = emptyMap(),
         companionClient: CompanionLanClient? = null,
         failedDownloads: Map<String, String> = emptyMap(),
+        rotationDeg: Int = 0,
+        audioLabel: String = "AUTO",
+        subtitleLabel: String = "OFF",
     ) {
         companionStatusEnjoy.text = statusText
         companionStatusExp.text = statusText
@@ -1231,6 +1258,17 @@ class KidHubOverlay(
         styleToggle(sgsrBtn, "SUPER-RES", sgsrOn)
         styleToggle(interpBtn, "SMOOTH FPS", interpOn)
         surroundBtn.text = context.getString(R.string.hub_surround_fmt, surroundLabel)
+        rotateBtn.text = "ROTATE: ${rotationDeg}°"
+        audioTrackBtn.text = "AUDIO: $audioLabel"
+        subtitleTrackBtn.text = "SUBS: $subtitleLabel"
+        val subsOn = !subtitleLabel.equals("OFF", ignoreCase = true)
+        subtitleTrackBtn.setTextColor(Color.parseColor(if (subsOn) "#4ADE32" else "#CBD5E1"))
+        subtitleTrackBtn.background = roundCard(
+            Color.parseColor(if (subsOn) "#1E293B" else "#162033"),
+            "#64748B",
+            20f,
+            1f,
+        )
     }
 
     /**

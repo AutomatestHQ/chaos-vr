@@ -81,6 +81,10 @@ dependencies {
     implementation(project(":core-worlds"))
     implementation(project(":core-safety"))
     implementation(project(":core-copilot"))
+    implementation(libs.media3.exoplayer)
+    implementation(libs.media3.datasource)
+    implementation(libs.media3.extractor)
+    implementation(libs.media3.common)
 
     testImplementation(libs.junit)
 }
