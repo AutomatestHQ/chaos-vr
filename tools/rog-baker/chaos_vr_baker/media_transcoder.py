@@ -2,12 +2,17 @@
 """Universal format registry, stream probe, LGPL-2.1+ transcoder planner & WebVTT subtitle extractor."""
 from __future__ import annotations
 
+import copy
+import errno
 import json
 import math
+import os
 import re
 import shutil
+import stat
 import subprocess
 import threading
+import time
 from collections import OrderedDict
 from pathlib import Path
 
@@ -80,18 +85,22 @@ HDR_TONEMAP_FILTER = (
     "tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
 )
 MAX_SUBTITLE_BYTES = 8 * 1024 * 1024
+MAX_SUBTITLE_CUES = 50_000
+MAX_START_S = 604800.0
 MAX_PROBE_CACHE_ENTRIES = 256
 _MAX_AUDIO_TRACK_INDEX = 63
 
 _URI_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
-_ASS_OVERRIDE_RE = re.compile(r"\{[^}]*\}")
+_ASS_OVERRIDE_RE = re.compile(r"\{[^{}]*\}")
 _SRT_TIME_RE = re.compile(
-    r"^\s*(\d+):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d+):(\d{2}):(\d{2})[,.](\d{3})(?:\s.*)?$"
+    r"^\s*(\d+):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d+):(\d{2}):(\d{2})[,.](\d{3})(?:\s.*)?$",
+    re.ASCII,
 )
 _VTT_TIME_RE = re.compile(
-    r"^\s*(?:(\d+):)?(\d{2}):(\d{2})\.(\d{3})\s*-->\s*(?:(\d+):)?(\d{2}):(\d{2})\.(\d{3})(?:\s.*)?$"
+    r"^\s*(?:(\d+):)?(\d{2}):(\d{2})\.(\d{3})\s*-->\s*(?:(\d+):)?(\d{2}):(\d{2})\.(\d{3})(?:\s.*)?$",
+    re.ASCII,
 )
-_ASS_TIME_RE = re.compile(r"^\s*(\d+):(\d{2}):(\d{2})\.(\d{1,3})\s*$")
+_ASS_TIME_RE = re.compile(r"^\s*(\d+):(\d{2}):(\d{2})\.(\d{1,3})\s*$", re.ASCII)
 _LANG_TAG_RE = re.compile(r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})?$")
 _DEFAULT_ASS_COLS = ("Layer", "Start", "End", "Style", "Name", "MarginL", "MarginR", "MarginV", "Effect", "Text")
 
@@ -354,7 +363,7 @@ def probe_media_streams(path: Path) -> dict[str, object]:
         cached = _probe_cache.get(cache_key)
         if cached is not None:
             _probe_cache.move_to_end(cache_key)
-            return dict(cached)
+            return copy.deepcopy(cached)
 
     ffprobe = shutil.which("ffprobe")
     if not ffprobe:
@@ -387,7 +396,7 @@ def probe_media_streams(path: Path) -> dict[str, object]:
         _probe_cache.move_to_end(cache_key)
         while len(_probe_cache) > MAX_PROBE_CACHE_ENTRIES:
             _probe_cache.popitem(last=False)
-    return dict(parsed)
+    return copy.deepcopy(parsed)
 
 
 def clear_probe_cache() -> None:
@@ -499,8 +508,8 @@ def _validate_start_s(start_s: float | int) -> float:
     if isinstance(start_s, bool) or not isinstance(start_s, (int, float)):
         raise ValueError(f"Invalid start_s: {start_s!r}")
     val = float(start_s)
-    if not math.isfinite(val) or val < 0.0:
-        raise ValueError(f"start_s must be finite and >= 0: {start_s!r}")
+    if not math.isfinite(val) or val < 0.0 or val > MAX_START_S:
+        raise ValueError(f"start_s must be finite and in [0, {MAX_START_S}]: {start_s!r}")
     return val
 
 
@@ -622,16 +631,13 @@ def find_subtitle_sidecars(media_path: Path) -> list[dict[str, object]]:
             continue
         if not entry.name.startswith(prefix):
             continue
-        tail = entry.name[len(prefix):-len(ext)]
-        if tail == "":
+        mid = entry.name[len(stem):-len(ext)]
+        if mid == "":
             lang = ""
-        elif tail.startswith("."):
-            continue
+        elif mid.startswith(".") and _LANG_TAG_RE.fullmatch(mid[1:]):
+            lang = mid[1:].lower()
         else:
-            cand = tail.rstrip(".")
-            if "." in cand or not _LANG_TAG_RE.fullmatch(cand):
-                continue
-            lang = cand.lower()
+            continue
         idx = len(found)
         found.append({
             "id": f"sidecar-{idx}",
@@ -680,15 +686,26 @@ def _convert_text_subtitle_to_webvtt(raw: str, ext: str) -> str:
     text = raw.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     if ext == ".vtt":
         stripped = text.strip()
-        return (stripped if stripped.startswith("WEBVTT") else f"WEBVTT\n\n{stripped}") + "\n"
+        base = stripped if stripped.startswith("WEBVTT") else f"WEBVTT\n\n{stripped}"
+        out_blocks: list[str] = []
+        cue_count = 0
+        for block in re.split(r"\n{2,}", base):
+            if "-->" in block:
+                if cue_count >= MAX_SUBTITLE_CUES:
+                    break
+                cue_count += 1
+            out_blocks.append(block)
+        return "\n\n".join(out_blocks) + "\n"
 
     cues: list[tuple[int, int, str]] = []
     if ext == ".srt":
         for block in re.split(r"\n{2,}", text.strip()):
+            if len(cues) >= MAX_SUBTITLE_CUES:
+                break
             lines = block.split("\n")
             if not lines:
                 continue
-            t_idx = 1 if len(lines) > 1 and lines[0].strip().isdigit() else 0
+            t_idx = 1 if len(lines) > 1 and lines[0].strip().isascii() and lines[0].strip().isdigit() else 0
             m = _SRT_TIME_RE.fullmatch(lines[t_idx])
             if not m:
                 continue
@@ -704,6 +721,8 @@ def _convert_text_subtitle_to_webvtt(raw: str, ext: str) -> str:
         saw_section = False
         cols = _DEFAULT_ASS_COLS
         for raw_line in text.split("\n"):
+            if len(cues) >= MAX_SUBTITLE_CUES:
+                break
             line = raw_line.strip()
             if line.startswith("[") and line.endswith("]"):
                 saw_section = True
@@ -749,15 +768,26 @@ def extract_subtitle_webvtt(
 ) -> str:
     """Convert a sibling text subtitle sidecar or extract an embedded subtitle track to WebVTT."""
     if sidecar_path is not None:
+        if sidecar_path.parent.resolve() != path.parent.resolve():
+            raise ValueError("Subtitle sidecar must reside in the same directory as media")
         if sidecar_path.is_symlink() or not sidecar_path.is_file():
             raise FileNotFoundError(f"Subtitle sidecar not found: {sidecar_path.name}")
         ext = sidecar_path.suffix.lower()
         if ext not in _TEXT_SUBTITLE_EXTS:
             raise ValueError(f"Subtitle sidecar format cannot convert to WebVTT: {ext!r}")
-        size = sidecar_path.stat().st_size
-        if size > MAX_SUBTITLE_BYTES:
-            raise ValueError("Subtitle sidecar exceeds maximum allowed size")
-        with sidecar_path.open("rb") as fh:
+        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(str(sidecar_path), open_flags)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise FileNotFoundError(f"Subtitle sidecar symlink rejected: {sidecar_path.name}") from exc
+            raise FileNotFoundError(f"Subtitle sidecar not found: {sidecar_path.name}") from exc
+        with os.fdopen(fd, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                raise FileNotFoundError(f"Subtitle sidecar not a regular file: {sidecar_path.name}")
+            if st.st_size > MAX_SUBTITLE_BYTES:
+                raise ValueError("Subtitle sidecar exceeds maximum allowed size")
             raw_bytes = fh.read(MAX_SUBTITLE_BYTES + 1)
         if len(raw_bytes) > MAX_SUBTITLE_BYTES:
             raise ValueError("Subtitle sidecar exceeds maximum allowed size")
@@ -770,7 +800,7 @@ def extract_subtitle_webvtt(
     if not ffmpeg:
         raise RuntimeError("ffmpeg not found on PATH")
     safe_in = _validate_local_path(path.expanduser().resolve())
-    proc = subprocess.run(
+    proc = subprocess.Popen(
         [
             ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin",
             "-i", safe_in,
@@ -778,10 +808,73 @@ def extract_subtitle_webvtt(
             "-f", "webvtt",
             "pipe:1",
         ],
-        capture_output=True,
-        timeout=30,
-        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
     )
+    buf = bytearray()
+    exceeded = False
+    timed_out = False
+    completed_read = False
+    deadline = time.monotonic() + 30.0
+    try:
+        if proc.stdout is not None:
+            read_fn = getattr(proc.stdout, "read1", proc.stdout.read)
+            while True:
+                if time.monotonic() >= deadline:
+                    timed_out = True
+                    break
+                want = min(65536, (MAX_SUBTITLE_BYTES + 1) - len(buf))
+                chunk = read_fn(want)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                if len(buf) > MAX_SUBTITLE_BYTES:
+                    exceeded = True
+                    break
+        completed_read = not exceeded and not timed_out
+    finally:
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+        if completed_read:
+            remaining = max(0.1, deadline - time.monotonic())
+            try:
+                proc.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        try:
+                            proc.wait(timeout=3)
+                        except subprocess.TimeoutExpired:
+                            pass
+        elif proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    pass
+        else:
+            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
+    if exceeded:
+        raise ValueError("subtitle exceeds size limit")
+    if timed_out:
+        raise RuntimeError("Embedded subtitle extraction timed out")
     if proc.returncode != 0:
         raise RuntimeError("Embedded subtitle extraction failed")
-    return proc.stdout.decode("utf-8", errors="replace")
+    if buf.count(b"-->") > MAX_SUBTITLE_CUES:
+        raise ValueError("subtitle exceeds cue limit")
+    return buf.decode("utf-8", errors="replace")

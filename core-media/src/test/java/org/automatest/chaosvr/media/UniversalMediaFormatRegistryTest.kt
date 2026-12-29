@@ -102,6 +102,16 @@ class UniversalMediaFormatRegistryTest {
         )
         assertEquals(ContainerFormat.UNKNOWN, UniversalMediaFormatRegistry.sniffContainer(ByteArray(0)))
         assertEquals(ContainerFormat.UNKNOWN, UniversalMediaFormatRegistry.sniffContainer("nope".toByteArray()))
+        assertEquals(ContainerFormat.UNKNOWN, UniversalMediaFormatRegistry.sniffContainer(byteArrayOf(0x47)))
+        assertEquals(ContainerFormat.UNKNOWN, UniversalMediaFormatRegistry.sniffContainer("GIF89a".toByteArray(Charsets.US_ASCII)))
+        assertEquals(ContainerFormat.UNKNOWN, UniversalMediaFormatRegistry.sniffContainer("GET / HTTP/1.1".toByteArray(Charsets.US_ASCII)))
+        val shortTs = ByteArray(188)
+        shortTs[0] = 0x47
+        assertEquals(ContainerFormat.UNKNOWN, UniversalMediaFormatRegistry.sniffContainer(shortTs))
+        val minTs = ByteArray(189)
+        minTs[0] = 0x47
+        minTs[188] = 0x47
+        assertEquals(ContainerFormat.MPEG_TS, UniversalMediaFormatRegistry.sniffContainer(minTs))
     }
 
     @Test

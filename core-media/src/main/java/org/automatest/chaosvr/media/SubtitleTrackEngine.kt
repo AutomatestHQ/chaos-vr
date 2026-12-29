@@ -69,9 +69,11 @@ class SubtitleTrack(
 
 object SubtitleTrackEngine {
     const val MAX_RAW_SUBTITLE_CHARS = 8 * 1024 * 1024
+    const val MAX_SUBTITLE_CUES = 50_000
+    private const val MAX_HOURS = (Long.MAX_VALUE / 3_600_000L) - 1L
 
-    private val ASS_OVERRIDE_RE = Regex("""\{[^}]*\}""")
-    private val HTML_TAG_RE = Regex("""<[^>]*>""")
+    private val ASS_OVERRIDE_RE = Regex("""\{[^{}]*\}""")
+    private val HTML_TAG_RE = Regex("""</?[A-Za-z][A-Za-z0-9._-]*(?:\s[^<>]*)?>""")
     private val MULTI_BLANK_RE = Regex("""\n{2,}""")
     private val SRT_TIMING_RE = Regex(
         """^\s*(\d+):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d+):(\d{2}):(\d{2})[,.](\d{3})(?:\s.*)?$""",
@@ -124,6 +126,7 @@ object SubtitleTrackEngine {
     private fun parseSrt(text: String): List<SubtitleCue> {
         val cues = mutableListOf<SubtitleCue>()
         for (block in MULTI_BLANK_RE.split(text.trim())) {
+            if (cues.size >= MAX_SUBTITLE_CUES) break
             val lines = block.split('\n')
             if (lines.isEmpty()) continue
             var timingIdx = 0
@@ -148,11 +151,16 @@ object SubtitleTrackEngine {
         val cues = mutableListOf<SubtitleCue>()
         val blocks = MULTI_BLANK_RE.split(text.trim())
         for ((index, block) in blocks.withIndex()) {
+            if (cues.size >= MAX_SUBTITLE_CUES) break
             val lines = block.split('\n')
             if (lines.isEmpty()) continue
             val firstTrim = lines[0].trim()
             if (index == 0 && firstTrim.startsWith("WEBVTT")) continue
-            if (firstTrim.startsWith("NOTE") || firstTrim.startsWith("STYLE") || firstTrim.startsWith("REGION")) continue
+            if (
+                firstTrim == "NOTE" || firstTrim.startsWith("NOTE ") || firstTrim.startsWith("NOTE\t") ||
+                firstTrim == "STYLE" || firstTrim.startsWith("STYLE ") || firstTrim.startsWith("STYLE\t") ||
+                firstTrim == "REGION" || firstTrim.startsWith("REGION ") || firstTrim.startsWith("REGION\t")
+            ) continue
 
             val timingIdx = if (lines[0].contains("-->")) 0 else if (lines.size > 1 && lines[1].contains("-->")) 1 else continue
             val match = VTT_TIMING_RE.matchEntire(lines[timingIdx]) ?: continue
@@ -183,6 +191,7 @@ object SubtitleTrackEngine {
         var columns = DEFAULT_ASS_COLUMNS
         var sawSectionHeader = false
         for (rawLine in text.split('\n')) {
+            if (cues.size >= MAX_SUBTITLE_CUES) break
             val line = rawLine.trim()
             if (line.startsWith("[") && line.endsWith("]")) {
                 sawSectionHeader = true
@@ -234,8 +243,9 @@ object SubtitleTrackEngine {
         val m = mStr.toLongOrNull() ?: return null
         val s = sStr.toLongOrNull() ?: return null
         val ms = msStr.toLongOrNull() ?: return null
-        if (h < 0L || m !in 0L..59L || s !in 0L..59L || ms !in 0L..999L) return null
-        return ((h * 3600L) + (m * 60L) + s) * 1000L + ms
+        if (h !in 0L..MAX_HOURS || m !in 0L..59L || s !in 0L..59L || ms !in 0L..999L) return null
+        val total = ((h * 3600L) + (m * 60L) + s) * 1000L + ms
+        return if (total >= 0L) total else null
     }
 
     private fun cleanCueText(raw: String): String {

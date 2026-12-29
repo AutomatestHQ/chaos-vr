@@ -3,6 +3,7 @@ package org.automatest.chaosvr.media
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SubtitleTrackEngineTest {
@@ -98,5 +99,61 @@ class SubtitleTrackEngineTest {
         assertEquals("Short inner cue", track.activeCueAt(3500L)?.text)
         assertEquals("Long spanning cue", track.activeCueAt(6000L)?.text)
         assertNull(track.activeCueAt(10000L))
+    }
+
+    @Test
+    fun handlesRedosInputsMathOperatorsNoteIdsOverflowAndCueCap() {
+        val startNs = System.nanoTime()
+        val unclosedBraces = "{".repeat(30_000) + "ok"
+        val unclosedSpaces = "<a" + " ".repeat(30_000) + "end"
+        val unclosedTags = "<a ".repeat(10_000)
+        val srt = buildString {
+            append("1\n00:00:01,000 --> 00:00:02,000\n")
+            append("1 < 2 and 3 > 2\n\n")
+            append("2\n00:00:03,000 --> 00:00:04,000\n")
+            append(unclosedBraces).append("\n\n")
+            append("3\n00:00:05,000 --> 00:00:06,000\n")
+            append(unclosedSpaces).append("\n\n")
+            append("4\n00:00:07,000 --> 00:00:08,000\n")
+            append(unclosedTags).append("\n\n")
+            append("5\n2562047788015:00:00,000 --> 2562047788015:00:01,000\n")
+            append("overflow hours\n\n")
+            append("6\n99999999999999999:00:00,000 --> 99999999999999999:00:01,000\n")
+            append("huge hours\n")
+        }
+        val track = SubtitleTrackEngine.parse(srt)
+        val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+        assertTrue("ReDoS guard took ${elapsedMs}ms", elapsedMs < 2_000L)
+        assertEquals(4, track.cues.size)
+        assertEquals("1 < 2 and 3 > 2", track.cues[0].text)
+
+        val vtt = """
+            WEBVTT
+
+            NOTE
+            dropped bare note
+
+            NOTE-1
+            00:01.000 --> 00:02.000
+            kept cue id
+
+            NOTE\tdropped tab comment
+
+            STYLE-1
+            00:03.000 --> 00:04.000
+            kept style id
+        """.trimIndent().replace("\\t", "\t")
+        val vttTrack = SubtitleTrackEngine.parse(vtt)
+        assertEquals(2, vttTrack.cues.size)
+        assertEquals("kept cue id", vttTrack.cues[0].text)
+        assertEquals("kept style id", vttTrack.cues[1].text)
+
+        val manySrt = buildString {
+            for (i in 1..SubtitleTrackEngine.MAX_SUBTITLE_CUES + 1) {
+                append(i).append("\n00:00:01,000 --> 00:00:02,000\na\n\n")
+            }
+        }
+        val capped = SubtitleTrackEngine.parse(manySrt)
+        assertEquals(SubtitleTrackEngine.MAX_SUBTITLE_CUES, capped.cues.size)
     }
 }

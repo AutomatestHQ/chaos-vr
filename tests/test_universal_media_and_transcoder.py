@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import ssl
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -292,6 +294,222 @@ class UniversalMediaAndTranscoderTest(unittest.TestCase):
                 with self.assertRaises(urllib.error.HTTPError) as err_trav:
                     urllib.request.urlopen(trav_sub, context=ctx, timeout=5)
                 self.assertIn(err_trav.exception.code, (400, 403, 404))
+            finally:
+                srv.shutdown()
+
+    def test_redos_caps_rotation_symlink_ascii_and_semaphore_regressions(self) -> None:
+        # P1-1: unclosed '{' * 30000 runs in linear time
+        t0 = time.monotonic()
+        evil = "{" * 30000 + "hello"
+        self.assertEqual(media_transcoder._clean_sub_text(evil), evil)
+        self.assertLess(time.monotonic() - t0, 1.0)
+
+        # P1-3: embedded subtitle > 8MB aborted & reaped
+        class _EndlessStream:
+            def __init__(self, chunk: bytes) -> None:
+                self._chunk = chunk
+
+            def read(self, n: int = -1) -> bytes:
+                return self._chunk[:n] if n and n > 0 else self._chunk
+
+            def close(self) -> None:
+                pass
+
+        over_proc = mock.Mock()
+        over_proc.stdout = _EndlessStream(b"A" * 65536)
+        over_proc.poll.return_value = None
+        over_proc.wait.return_value = 0
+        with mock.patch("chaos_vr_baker.media_transcoder.shutil.which", return_value="/usr/bin/ffmpeg"), \
+             mock.patch("chaos_vr_baker.media_transcoder.subprocess.Popen", return_value=over_proc):
+            with self.assertRaises(ValueError):
+                media_transcoder.extract_subtitle_webvtt(Path("/tmp/big.mkv"), track_index=0)
+        over_proc.terminate.assert_called_once()
+        over_proc.wait.assert_called()
+
+        # P1-3 / P2-4: embedded subtitle > MAX_SUBTITLE_CUES rejected
+        too_many_vtt = ("WEBVTT\n\n" + "00:00:01.000 --> 00:00:02.000\nx\n\n" * (media_transcoder.MAX_SUBTITLE_CUES + 1)).encode("utf-8")
+        cue_proc = mock.Mock()
+        cue_proc.stdout = io.BytesIO(too_many_vtt)
+        cue_proc.returncode = 0
+        cue_proc.wait.return_value = 0
+        with mock.patch("chaos_vr_baker.media_transcoder.shutil.which", return_value="/usr/bin/ffmpeg"), \
+             mock.patch("chaos_vr_baker.media_transcoder.subprocess.Popen", return_value=cue_proc):
+            with self.assertRaises(ValueError):
+                media_transcoder.extract_subtitle_webvtt(Path("/tmp/many.mkv"), track_index=0)
+
+        # P2-4 / P3: sidecar cue cap, double-dot rejection, O_NOFOLLOW, cross-dir rejection, start_s cap, deepcopy cache
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            other = Path(tempfile.mkdtemp())
+            try:
+                movie = d / "movie.mkv"
+                movie.write_bytes(b"MKV")
+                (d / "movie.ar..srt").write_text("1\n00:00:01,000 --> 00:00:02,000\nno\n", encoding="utf-8")
+                valid_sc = d / "movie.ar.srt"
+                valid_sc.write_text("1\n00:00:01,000 --> 00:00:02,000\nok\n", encoding="utf-8")
+                sidecars = media_transcoder.find_subtitle_sidecars(movie)
+                self.assertEqual([s["filename"] for s in sidecars], ["movie.ar.srt"])
+
+                link_sc = d / "movie.en.srt"
+                link_sc.symlink_to(valid_sc)
+                with self.assertRaises(FileNotFoundError):
+                    media_transcoder.extract_subtitle_webvtt(movie, sidecar_path=link_sc)
+
+                cross_sc = other / "movie.fr.srt"
+                cross_sc.write_text("1\n00:00:01,000 --> 00:00:02,000\ncross\n", encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    media_transcoder.extract_subtitle_webvtt(movie, sidecar_path=cross_sc)
+
+                if hasattr(os, "O_NOFOLLOW"):
+                    seen_flags: list[int] = []
+                    real_open = os.open
+
+                    def _spy_open(p: str, flags: int, *args: object, **kwargs: object) -> int:
+                        seen_flags.append(flags)
+                        return real_open(p, flags, *args, **kwargs)  # type: ignore[arg-type]
+
+                    with mock.patch("chaos_vr_baker.media_transcoder.os.open", side_effect=_spy_open):
+                        media_transcoder.extract_subtitle_webvtt(movie, sidecar_path=valid_sc)
+                    self.assertTrue(any(f & os.O_NOFOLLOW for f in seen_flags))
+
+                many_srt = d / "many.srt"
+                many_srt.write_text(
+                    "\n\n".join(f"{i}\n00:00:01,000 --> 00:00:02,000\na" for i in range(1, media_transcoder.MAX_SUBTITLE_CUES + 2)),
+                    encoding="utf-8",
+                )
+                vtt_capped = media_transcoder.extract_subtitle_webvtt(d / "many.mkv", sidecar_path=many_srt)
+                self.assertEqual(vtt_capped.count("-->"), media_transcoder.MAX_SUBTITLE_CUES)
+
+                many_vtt = d / "many.vtt"
+                many_vtt.write_text(
+                    "WEBVTT\n\n" + "\n\n".join("00:00:01.000 --> 00:00:02.000\na" for _ in range(media_transcoder.MAX_SUBTITLE_CUES + 1)),
+                    encoding="utf-8",
+                )
+                vtt_pass_capped = media_transcoder.extract_subtitle_webvtt(d / "many.mkv", sidecar_path=many_vtt)
+                self.assertEqual(vtt_pass_capped.count("-->"), media_transcoder.MAX_SUBTITLE_CUES)
+
+                with self.assertRaises(ValueError):
+                    media_transcoder.build_stream_ffmpeg_argv(movie, "remux", start_s=604800.1)
+
+                # probe_media_streams returns deep copy
+                media_transcoder.clear_probe_cache()
+                fake_ffprobe = json.dumps({
+                    "format": {"format_name": "matroska", "duration": "10.0"},
+                    "streams": [{"index": 0, "codec_type": "audio", "codec_name": "aac", "channels": 2}],
+                })
+                mock_probe_res = mock.Mock(returncode=0, stdout=fake_ffprobe)
+                with mock.patch("chaos_vr_baker.media_transcoder.shutil.which", return_value="/usr/bin/ffprobe"), \
+                     mock.patch("chaos_vr_baker.media_transcoder.subprocess.run", return_value=mock_probe_res):
+                    p1 = media_transcoder.probe_media_streams(movie)
+                    p1["audio_tracks"].append({"codec": "corrupted"})  # type: ignore[union-attr]
+                    p2 = media_transcoder.probe_media_streams(movie)
+                self.assertEqual(len(p2["audio_tracks"]), 1)  # type: ignore[arg-type]
+            finally:
+                for child in other.iterdir():
+                    child.unlink()
+                other.rmdir()
+
+        # P1-2, P2-1, P3: thumbnail -noautorotate, symlink skip, re.ASCII, read1, semaphore 429
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cert_dir = root / "tls"
+            movies_dir = root / "movies"
+            exp_dir = root / "experiences"
+            thumbs_dir = root / "thumbs"
+            movies_dir.mkdir()
+            exp_dir.mkdir()
+            real_vid = movies_dir / "rot.mkv"
+            real_vid.write_bytes(b"MKVDATA")
+            (movies_dir / "sym.mkv").symlink_to(real_vid)
+
+            cert_path, _, _ = companion_server.ensure_pinned_tls_cert(cert_dir, san_ips=["127.0.0.1"])
+            srv = companion_server.CompanionServer(
+                movies_dir, exp_dir, host="127.0.0.1", port=0, cert_dir=cert_dir, thumbs_dir=thumbs_dir
+            )
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                # Symlink skipped in _list_dir
+                with mock.patch("chaos_vr_baker.companion_server.probe_media_streams", return_value={"rotation_deg": 90, "hdr_format": "", "duration_s": 10.0}):
+                    listed = srv.state._list_dir("movies")
+                    self.assertEqual([item["filename"] for item in listed], ["rot.mkv"])
+
+                    # Thumbnail includes -noautorotate before -i for 90 deg
+                    captured_cmds: list[list[str]] = []
+
+                    def _fake_thumb_run(cmd: list[str], **kwargs: object) -> mock.Mock:
+                        captured_cmds.append(list(cmd))
+                        Path(cmd[-1]).write_bytes(b"\xff\xd8\xff\xe0OK")
+                        return mock.Mock(returncode=0)
+
+                    with mock.patch("chaos_vr_baker.companion_server.shutil.which", return_value="/usr/bin/ffmpeg"), \
+                         mock.patch("chaos_vr_baker.companion_server.subprocess.run", side_effect=_fake_thumb_run):
+                        thumb = srv.state.get_or_create_thumbnail("movies", real_vid)
+                    self.assertIsNotNone(thumb)
+                    self.assertIn("-noautorotate", captured_cmds[0])
+                    self.assertLess(captured_cmds[0].index("-noautorotate"), captured_cmds[0].index("-i"))
+
+                ctx = ssl.create_default_context(cafile=str(cert_path))
+                ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+                base = f"https://127.0.0.1:{srv.port}"
+                hdrs = {"X-ChaosVR-Token": srv.token}
+
+                # re.ASCII rejects Unicode Arabic-Indic digit in audio/subtitle params
+                for bad_url in (
+                    f"{base}/api/v1/stream/movies/rot.mkv?mode=remux&audio=%D9%A1",
+                    f"{base}/api/v1/subtitle/movies/rot.mkv/%D9%A1",
+                    f"{base}/api/v1/stream/movies/rot.mkv?mode=remux&start=604801",
+                ):
+                    with self.assertRaises(urllib.error.HTTPError) as err:
+                        urllib.request.urlopen(urllib.request.Request(bad_url, headers=hdrs), context=ctx, timeout=5)
+                    self.assertEqual(err.exception.code, 400)
+
+                # read1 preferred on stream stdout
+                class _Read1Spy:
+                    def __init__(self, data: bytes) -> None:
+                        self._bio = io.BytesIO(data)
+                        self.read1_calls = 0
+
+                    def read1(self, n: int = -1) -> bytes:
+                        self.read1_calls += 1
+                        return self._bio.read(n)
+
+                    def read(self, n: int = -1) -> bytes:
+                        raise AssertionError("read() should not be called when read1() exists")
+
+                    def close(self) -> None:
+                        self._bio.close()
+
+                spy_out = _Read1Spy(b"LOWLAT")
+                r1_proc = mock.Mock(stdout=spy_out)
+                r1_proc.poll.return_value = 0
+                r1_proc.wait.return_value = 0
+                with mock.patch("chaos_vr_baker.companion_server.probe_media_streams", return_value={"rotation_deg": 0, "hdr_format": "", "duration_s": 10.0}), \
+                     mock.patch("chaos_vr_baker.companion_server.shutil.which", return_value="/usr/bin/ffmpeg"), \
+                     mock.patch("chaos_vr_baker.companion_server.subprocess.Popen", return_value=r1_proc):
+                    with urllib.request.urlopen(
+                        urllib.request.Request(f"{base}/api/v1/stream/movies/rot.mkv?mode=remux", headers=hdrs),
+                        context=ctx, timeout=5,
+                    ) as resp:
+                        self.assertEqual(resp.read(), b"LOWLAT")
+                self.assertGreaterEqual(spy_out.read1_calls, 1)
+
+                # Semaphore 429 when saturated
+                for _ in range(companion_server.MAX_CONCURRENT_STREAMS):
+                    self.assertTrue(srv.state._stream_sem.acquire(blocking=False))
+                try:
+                    with mock.patch("chaos_vr_baker.companion_server.probe_media_streams", return_value={"rotation_deg": 0, "hdr_format": "", "duration_s": 10.0}), \
+                         mock.patch("chaos_vr_baker.companion_server.shutil.which", return_value="/usr/bin/ffmpeg"):
+                        with self.assertRaises(urllib.error.HTTPError) as err_429:
+                            urllib.request.urlopen(
+                                urllib.request.Request(f"{base}/api/v1/stream/movies/rot.mkv?mode=remux", headers=hdrs),
+                                context=ctx, timeout=5,
+                            )
+                        self.assertEqual(err_429.exception.code, 429)
+                        self.assertEqual(err_429.exception.headers.get("Retry-After"), "2")
+                finally:
+                    for _ in range(companion_server.MAX_CONCURRENT_STREAMS):
+                        srv.state._stream_sem.release()
             finally:
                 srv.shutdown()
 

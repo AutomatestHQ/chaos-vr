@@ -122,7 +122,7 @@ object UniversalMediaFormatRegistry {
         if (startsWith(headerBytes, RMF_MAGIC)) return ContainerFormat.REALMEDIA
         if (startsWith(headerBytes, MXF_PARTITION_PREFIX)) return ContainerFormat.MXF
 
-        if (headerBytes[0] == 0x47.toByte() && (headerBytes.size < 189 || headerBytes[188] == 0x47.toByte())) {
+        if (headerBytes.size >= 189 && headerBytes[0] == 0x47.toByte() && headerBytes[188] == 0x47.toByte()) {
             return ContainerFormat.MPEG_TS
         }
         if (headerBytes.size >= 197 && headerBytes[4] == 0x47.toByte() && headerBytes[196] == 0x47.toByte()) {

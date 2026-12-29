@@ -6,7 +6,7 @@ set -euo pipefail
 
 FFMPEG_SRC="${1:-}"
 OUT_PREFIX="${2:-/tmp/chaosvr-ffmpeg-arm64}"
-ANDROID_NDK="${ANDROID_NDK_HOME:-${ANDROID_HOME:-$HOME/Android/Sdk}/ndk/27.2.12479018}"
+ANDROID_NDK="${ANDROID_NDK_HOME:-${ANDROID_HOME:-${HOME:-}/Android/Sdk}/ndk/27.2.12479018}"
 
 CONFIGURE_FLAGS=(
   --prefix="${OUT_PREFIX}"

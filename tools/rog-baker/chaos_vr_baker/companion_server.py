@@ -27,6 +27,7 @@ from .cvr3d_format import DEFAULT_MODEL_ID
 from .media_transcoder import (
     CONTENT_TYPES,
     HDR_TONEMAP_FILTER,
+    MAX_START_S,
     SUPPORTED_VIDEO_EXTS,
     build_stream_ffmpeg_argv,
     extract_subtitle_webvtt,
@@ -49,6 +50,7 @@ from .rendezvous_beacon import (
 from .version_resolver import resolve_baker_version
 
 STREAM_CHUNK_BYTES = 256 * 1024
+MAX_CONCURRENT_STREAMS = 4
 DEFAULT_CERT_DIR = Path.home() / ".config" / "chaos-vr" / "companion-tls"
 DEFAULT_THUMBS_DIR = Path.home() / ".cache" / "chaos-vr" / "thumbs"
 MAX_THUMB_BYTES = 512 * 1024
@@ -785,6 +787,7 @@ class CompanionState:
         self._thumb_fail_until: dict[str, float] = {}
         self._sha_cache: dict[tuple[str, int, int], str] = {}
         self._enhance_jobs: dict[str, dict[str, object]] = {}
+        self._stream_sem = threading.BoundedSemaphore(value=MAX_CONCURRENT_STREAMS)
 
     def tunnel_diagnostics(self) -> dict[str, object]:
         mgr = self.tunnel_manager
@@ -863,7 +866,7 @@ class CompanionState:
             return []
         items: list[dict[str, object]] = []
         for path in sorted(base.iterdir(), key=lambda p: p.name.lower()):
-            if not path.is_file() or path.name.startswith("."):
+            if path.is_symlink() or not path.is_file() or path.name.startswith("."):
                 continue
             ext = path.suffix.lower()
             if ext not in SUPPORTED_VIDEO_EXTS:
@@ -1026,16 +1029,21 @@ class CompanionState:
                 for seek_s in seek_candidates:
                     tmp_path = self.thumbs_dir / f".{cache_key}.{os.getpid()}.{secrets.token_hex(4)}.tmp.jpg"
                     try:
+                        cmd = [
+                            ffmpeg, "-y", "-nostdin", "-loglevel", "error",
+                            "-ss", f"{seek_s:.2f}",
+                        ]
+                        if normalize_rotation_deg(rot_deg) in (90, 180, 270):
+                            cmd.append("-noautorotate")
+                        cmd += [
+                            "-i", str(target),
+                            "-frames:v", "1",
+                            "-vf", vf,
+                            "-q:v", "4",
+                            str(tmp_path),
+                        ]
                         proc = subprocess.run(
-                            [
-                                ffmpeg, "-y", "-nostdin", "-loglevel", "error",
-                                "-ss", f"{seek_s:.2f}",
-                                "-i", str(target),
-                                "-frames:v", "1",
-                                "-vf", vf,
-                                "-q:v", "4",
-                                str(tmp_path),
-                            ],
+                            cmd,
                             capture_output=True,
                             timeout=20,
                             check=False,
@@ -1275,7 +1283,7 @@ def _make_handler(state: CompanionState) -> type[BaseHTTPRequestHandler]:
             audio_index: int | None = None
             if "audio" in params:
                 raw_audio = params["audio"][0].strip()
-                if not re.fullmatch(r"\d+", raw_audio):
+                if not re.fullmatch(r"\d+", raw_audio, flags=re.ASCII):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_audio_index"})
                     return
                 audio_index = int(raw_audio)
@@ -1287,7 +1295,7 @@ def _make_handler(state: CompanionState) -> type[BaseHTTPRequestHandler]:
                 except ValueError:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_start"})
                     return
-                if not math.isfinite(start_s) or start_s < 0.0:
+                if not math.isfinite(start_s) or start_s < 0.0 or start_s > MAX_START_S:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_start"})
                     return
             probe = probe_media_streams(target)
@@ -1321,55 +1329,70 @@ def _make_handler(state: CompanionState) -> type[BaseHTTPRequestHandler]:
                 self._attach_server_proof(path_only)
                 self.end_headers()
                 return
-            try:
-                proc = subprocess.Popen(
-                    argv,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                )
-            except OSError:
-                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "ffmpeg_spawn_failed"})
+            if not state._stream_sem.acquire(blocking=False):
+                raw = json.dumps({"error": "too_many_streams"}).encode("utf-8")
+                self.send_response(HTTPStatus.TOO_MANY_REQUESTS)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Retry-After", "2")
+                self.end_headers()
+                if self.command != "HEAD":
+                    self._write_bytes(raw)
                 return
             try:
-                self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", "video/mp4")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Transfer-Encoding", "chunked")
-                self._attach_server_proof(path_only)
-                self.end_headers()
-                disconnected = False
-                if proc.stdout is not None:
-                    while True:
-                        chunk = proc.stdout.read(STREAM_CHUNK_BYTES)
-                        if not chunk:
-                            break
-                        frame = f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n"
-                        if not self._write_bytes(frame):
-                            disconnected = True
-                            break
-                if not disconnected:
-                    self._write_bytes(b"0\r\n\r\n")
-            finally:
-                if proc.stdout is not None:
-                    try:
-                        proc.stdout.close()
-                    except OSError:
-                        pass
-                if proc.poll() is None:
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=3)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
+                try:
+                    proc = subprocess.Popen(
+                        argv,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
+                    )
+                except OSError:
+                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "ffmpeg_spawn_failed"})
+                    return
+                try:
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "video/mp4")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self._attach_server_proof(path_only)
+                    self.end_headers()
+                    disconnected = False
+                    if proc.stdout is not None:
+                        read_fn = getattr(proc.stdout, "read1", proc.stdout.read)
+                        while True:
+                            chunk = read_fn(STREAM_CHUNK_BYTES)
+                            if not chunk:
+                                break
+                            frame = f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n"
+                            if not self._write_bytes(frame):
+                                disconnected = True
+                                break
+                    if not disconnected:
+                        self._write_bytes(b"0\r\n\r\n")
+                finally:
+                    if proc.stdout is not None:
+                        try:
+                            proc.stdout.close()
+                        except OSError:
+                            pass
+                    if proc.poll() is None:
+                        proc.terminate()
                         try:
                             proc.wait(timeout=3)
                         except subprocess.TimeoutExpired:
+                            proc.kill()
+                            try:
+                                proc.wait(timeout=3)
+                            except subprocess.TimeoutExpired:
+                                pass
+                    else:
+                        try:
+                            proc.wait(timeout=1)
+                        except subprocess.TimeoutExpired:
                             pass
-                else:
-                    try:
-                        proc.wait(timeout=1)
-                    except subprocess.TimeoutExpired:
-                        pass
+            finally:
+                state._stream_sem.release()
 
         def _handle_subtitle(self, kind: str, filename: str, track_ref: str) -> None:
             decoded_ref = urllib.parse.unquote(track_ref).strip()
@@ -1381,10 +1404,10 @@ def _make_handler(state: CompanionState) -> type[BaseHTTPRequestHandler]:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "media_not_found"})
                 return
             try:
-                if re.fullmatch(r"\d+", decoded_ref):
+                if re.fullmatch(r"\d+", decoded_ref, flags=re.ASCII):
                     idx = int(decoded_ref)
                     vtt_text = extract_subtitle_webvtt(target, track_index=idx)
-                elif (m := re.fullmatch(r"sidecar-(\d+)", decoded_ref)):
+                elif (m := re.fullmatch(r"sidecar-(\d+)", decoded_ref, flags=re.ASCII)):
                     sc_idx = int(m.group(1))
                     sidecars = find_subtitle_sidecars(target)
                     if sc_idx < 0 or sc_idx >= len(sidecars):
