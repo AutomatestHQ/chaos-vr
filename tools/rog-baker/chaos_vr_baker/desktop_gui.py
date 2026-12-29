@@ -902,7 +902,8 @@ class ChaosVrCompanionApp:
             stat_card,
             text=(
                 f"SPDX Firewall ({SPDX_FIREWALL_POLICY}): Captures USB-C HDMI UVC (/dev/video*) or "
-                "user-installed external Remote Play windows at the OS layer only. Zero AGPL/GPL client code bundled or linked."
+                "user-installed external Remote Play windows at the OS layer only. Zero non-permissive client code bundled or linked. "
+                "(Local preview controller; paired phones stream via chaos-vr-companion.service /api/v1/remoteplay/*.)"
             ),
             bg=CARD_BG,
             fg=TEXT_MUTED,

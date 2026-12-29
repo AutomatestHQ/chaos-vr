@@ -4,6 +4,7 @@ package org.automatest.chaosvr
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
@@ -26,10 +27,12 @@ import android.view.Gravity
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.PixelCopy
 import android.view.Surface
 import android.view.View
 import android.view.WindowManager
 import android.widget.FrameLayout
+import java.nio.ByteBuffer
 import org.automatest.chaosvr.gl.ChaosVrGlRenderer
 import org.automatest.chaosvr.gl.ImuSensorDriver
 import org.automatest.chaosvr.media.CardooInputRouter
@@ -769,6 +772,13 @@ class MainActivity : Activity() {
         }
         imuDriver.start()
         glView.onResume()
+        if (remotePlayHost.isProjectionActive && session.remotePlayActive) {
+            renderer.remotePlayActive = true
+            renderer.remotePlayMode = session.remotePlayConfig.immersiveMode
+            renderer.vrStereoMode = true
+            scheduleRemotePlayBlackoutProbe()
+            syncOverlays()
+        }
         syncKeepScreenOn()
         handler.postDelayed(sessionTickRunnable, 1000L)
     }
@@ -800,7 +810,10 @@ class MainActivity : Activity() {
         if (::renderer.isInitialized) {
             renderer.resetGazeRecenter()
         }
-        stopRemotePlayRuntime()
+        handler.removeCallbacks(remotePlayBlackoutProbeRunnable)
+        if (!pendingProjectionStart && !remotePlayHost.isProjectionActive) {
+            stopRemotePlayRuntime()
+        }
         glView.onPause()
         imuDriver.stop()
         super.onPause()
@@ -844,7 +857,22 @@ class MainActivity : Activity() {
                             oesTexture = tex,
                         )
                         if (started) {
+                            if (!session.remotePlayActive) {
+                                session.startRemotePlaySession(session.remotePlayConfig.targetApp)
+                            }
+                            renderer.remotePlayActive = true
+                            renderer.remotePlayMode = session.remotePlayConfig.immersiveMode
+                            renderer.vrStereoMode = true
+                            syncKeepScreenOn()
+                            syncOverlays()
+                            scheduleRemotePlayBlackoutProbe()
                             remotePlayHost.launchTargetApp(session.remotePlayConfig.targetApp)
+                        } else {
+                            stopRemotePlayRuntime()
+                            session.exitVrMode()
+                            renderer.vrStereoMode = false
+                            syncOverlays()
+                            hubOverlay.showHint("Could not start single-app screen projection.")
                         }
                     }
                 }
@@ -962,7 +990,7 @@ class MainActivity : Activity() {
                 System.currentTimeMillis(),
                 deckOpen = true,
             )
-            return dispatchCardooKeyCommand(cmd, keyCode, event, repeat)
+            return dispatchCardooKeyCommand(cmd, repeat) || super.onKeyDown(keyCode, event)
         }
         val hasLongPress = CardooInputRouter.routeKeyLongPress(session.activePillar, keyCode) !=
             CardooInputRouter.CardooCommand.None
@@ -981,7 +1009,7 @@ class MainActivity : Activity() {
             System.currentTimeMillis(),
             deckOpen = false,
         )
-        return dispatchCardooKeyCommand(cmd, keyCode, event, repeat)
+        return dispatchCardooKeyCommand(cmd, repeat) || super.onKeyDown(keyCode, event)
     }
 
     override fun onKeyLongPress(keyCode: Int, event: KeyEvent?): Boolean {
@@ -994,7 +1022,7 @@ class MainActivity : Activity() {
         }
         pendingLongPressKeys.remove(keyCode)
         consumedLongPressKeys.add(keyCode)
-        return dispatchCardooKeyCommand(cmd, keyCode, event, repeat = 0)
+        return dispatchCardooKeyCommand(cmd, repeat = 0) || super.onKeyLongPress(keyCode, event)
     }
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
@@ -1012,15 +1040,13 @@ class MainActivity : Activity() {
                 nowMs = System.currentTimeMillis(),
                 deckOpen = false,
             )
-            return dispatchCardooKeyCommand(cmd, keyCode, event, repeat = 0)
+            return dispatchCardooKeyCommand(cmd, repeat = 0) || super.onKeyUp(keyCode, event)
         }
         return super.onKeyUp(keyCode, event)
     }
 
     private fun dispatchCardooKeyCommand(
         cmd: CardooInputRouter.CardooCommand,
-        keyCode: Int,
-        event: KeyEvent?,
         repeat: Int,
     ): Boolean = when (cmd) {
             CardooInputRouter.CardooCommand.CycleHotbar -> {
@@ -1143,7 +1169,7 @@ class MainActivity : Activity() {
                 audioEngine.playWorldSwitch()
                 true
             }
-            CardooInputRouter.CardooCommand.None -> if (repeat > 0) true else super.onKeyDown(keyCode, event)
+            CardooInputRouter.CardooCommand.None -> repeat > 0
     }
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
@@ -2771,10 +2797,12 @@ class MainActivity : Activity() {
                     remotePlayRttMs = rtt
                 },
                 headQuatProvider = { imuDriver.currentHeadQuaternion() },
+                onFrameLumaVariance = { variance -> renderer.reportRemotePlayFrameLumaVariance(variance) },
             )
             remotePlaySurface?.let { player.attachSurface(it) }
             remotePlayStreamPlayer = player
             player.start(session.remotePlayConfig)
+            scheduleRemotePlayBlackoutProbe()
         } else {
             pendingProjectionStart = true
             try {
@@ -2811,7 +2839,56 @@ class MainActivity : Activity() {
         hubOverlay.showHint("Switched target to ${next.displayName}. Tap ENTER VR GAMING.")
     }
 
+    private val remotePlayBlackoutProbeRunnable = object : Runnable {
+        override fun run() {
+            if (!isActivityResumed || !session.remotePlayActive || !::renderer.isInitialized || !renderer.remotePlayActive) {
+                return
+            }
+            try {
+                val probeW = 32
+                val probeH = 18
+                val bmp = Bitmap.createBitmap(probeW, probeH, Bitmap.Config.ARGB_8888)
+                PixelCopy.request(
+                    window,
+                    bmp,
+                    { copyResult ->
+                        try {
+                            if (copyResult == PixelCopy.SUCCESS && session.remotePlayActive) {
+                                val buf = ByteBuffer.allocate(bmp.byteCount)
+                                bmp.copyPixelsToBuffer(buf)
+                                buf.rewind()
+                                val variance = RemotePlayAndroidHost.computeRgbaLumaVariance(
+                                    buffer = buf,
+                                    width = probeW,
+                                    height = probeH,
+                                    rowStride = bmp.rowBytes,
+                                    pixelStride = 4,
+                                    sampleStep = 1,
+                                )
+                                renderer.reportRemotePlayFrameLumaVariance(variance)
+                            }
+                        } finally {
+                            bmp.recycle()
+                        }
+                    },
+                    handler,
+                )
+            } catch (_: Throwable) {
+                // Headless or transitioning surface; stall detector remains active in renderer.
+            }
+            if (isActivityResumed && session.remotePlayActive) {
+                handler.postDelayed(this, REMOTE_PLAY_BLACKOUT_PROBE_MS)
+            }
+        }
+    }
+
+    private fun scheduleRemotePlayBlackoutProbe() {
+        handler.removeCallbacks(remotePlayBlackoutProbeRunnable)
+        handler.postDelayed(remotePlayBlackoutProbeRunnable, REMOTE_PLAY_BLACKOUT_PROBE_START_DELAY_MS)
+    }
+
     private fun stopRemotePlayRuntime() {
+        handler.removeCallbacks(remotePlayBlackoutProbeRunnable)
         remotePlayStreamPlayer?.shutdown()
         remotePlayStreamPlayer = null
         remotePlayHost.release()
@@ -2971,5 +3048,7 @@ class MainActivity : Activity() {
         private const val REQ_PICK_MOVIE = 4102
         private const val OWNER_COMPANION_ASSET = "owner-companion.uri"
         private const val SCRUB_SETTLE_WINDOW_NS = 1_200_000_000L
+        private const val REMOTE_PLAY_BLACKOUT_PROBE_START_DELAY_MS = 1_500L
+        private const val REMOTE_PLAY_BLACKOUT_PROBE_MS = 120L
     }
 }

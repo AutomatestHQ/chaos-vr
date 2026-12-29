@@ -313,7 +313,7 @@ class RemotePlayEndToEndAcceptanceTest {
                     RemotePlayApiClient.PATH_STATUS -> FakeHttpsURLConnection(
                         url,
                         statusCode = 200,
-                        bodyBytes = """{"ready":true,"active":true,"fps":60,"rtt_ms":14,"target_app":"psplay.grill.com"}""".toByteArray(Charsets.UTF_8),
+                        bodyBytes = """{"available":true,"ready":true,"active":true,"fps":60,"rtt_ms":14,"target_app":"psplay.grill.com","projection":{"target":"psplay.grill.com","mode":"VR_180_PANINI_DOME"}}""".toByteArray(Charsets.UTF_8),
                     )
                     RemotePlayApiClient.PATH_STREAM -> FakeHttpsURLConnection(
                         url,
@@ -346,10 +346,52 @@ class RemotePlayEndToEndAcceptanceTest {
         assertTrue(api.stopSession())
         val startJson = postedBodies[RemotePlayApiClient.PATH_START].orEmpty()
         assertTrue(startJson.contains("\"capture_mode\":\"auto\""))
-        assertTrue(startJson.contains("\"codec\":\"h264\""))
+        assertTrue(startJson.contains("\"codec\":\"h264_nvenc\""))
+        assertTrue(startJson.contains("\"mode\":\"VR_180_PANINI_DOME\""))
+        assertTrue(startJson.contains("\"upscale\":\"BALANCED_4K_SGSR1\""))
         assertTrue(startJson.contains("\"depth_model_id\":\"depth-anything-v2-small-fp16\""))
         assertTrue(startJson.contains("\"depth_spdx_license\":\"Apache-2.0\""))
         assertTrue(startJson.contains("psplay.grill.com"))
+
+        // Verify JSON escaping in buildStartSessionJson and canonical Python status fallback (available + projection.target).
+        val escapedJson = api.buildStartSessionJson(
+            config = RemotePlaySessionConfig(),
+            captureMode = "win\"dow\\x\n\t\u0007",
+            codec = "h264",
+        )
+        assertTrue(escapedJson.contains("\"codec\":\"h264_nvenc\""))
+        assertTrue(escapedJson.contains("\\\"dow\\\\x\\n\\t\\u0007"))
+        val hevcJson = api.buildStartSessionJson(RemotePlaySessionConfig(), codec = "hevc")
+        assertTrue(hevcJson.contains("\"codec\":\"hevc_nvenc\""))
+        val pyStatusApi = RemotePlayApiClient(CompanionLanClient(cfg).apply {
+            connectionFactory = { url ->
+                FakeHttpsURLConnection(
+                    url,
+                    statusCode = 200,
+                    bodyBytes = """{"available":true,"active":true,"fps":60,"projection":{"target":"psplay.grill.com"}}""".toByteArray(Charsets.UTF_8),
+                )
+            }
+        })
+        val pyStatus = pyStatusApi.fetchStatus()
+        assertTrue(pyStatus.ready && pyStatus.active)
+        assertEquals("psplay.grill.com", pyStatus.targetApp)
+        assertEquals(-1, pyStatus.rttMs)
+
+        // Verify CVRP depth dimension resolution (4-byte !HH prefix, full-res, legacy 64x36, fail-closed invalid).
+        val prefixedDepth = ByteArray(4 + 64 * 36)
+        prefixedDepth[0] = 0; prefixedDepth[1] = 64; prefixedDepth[2] = 0; prefixedDepth[3] = 36
+        for (i in 0 until 64 * 36) prefixedDepth[4 + i] = (i % 256).toByte()
+        val resolvedPrefixed = CvrpPacketCodec.resolveDepthDimensions(prefixedDepth, 1280, 720)
+        assertNotNull(resolvedPrefixed)
+        assertEquals(64, resolvedPrefixed!!.second)
+        assertEquals(36, resolvedPrefixed.third)
+        assertEquals(64 * 36, resolvedPrefixed.first.size)
+        val resolvedFull = CvrpPacketCodec.resolveDepthDimensions(ByteArray(16 * 16), 16, 16)
+        assertEquals(16, resolvedFull!!.second)
+        val resolvedLegacy = CvrpPacketCodec.resolveDepthDimensions(ByteArray(64 * 36), 1920, 1080)
+        assertEquals(64, resolvedLegacy!!.second)
+        assertNull(CvrpPacketCodec.resolveDepthDimensions(ByteArray(13), 1280, 720))
+        assertNull(CvrpPacketCodec.resolveDepthDimensions(ByteArray(0), 1280, 720))
         val inputJson = postedBodies[RemotePlayApiClient.PATH_INPUT].orEmpty()
         assertTrue(inputJson.contains("\"vid\":1356"))
         assertTrue(inputJson.contains("\"sticks\":{"))

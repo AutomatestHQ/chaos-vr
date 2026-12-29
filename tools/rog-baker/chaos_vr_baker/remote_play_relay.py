@@ -152,6 +152,10 @@ def _validate_stream_params(
   if mode not in CAPTURE_MODES:
     raise ValueError(f"Unsupported capture_mode: {capture_mode!r}")
   eff_codec = (codec or "").strip().lower()
+  if eff_codec == "h264":
+    eff_codec = "h264_nvenc"
+  elif eff_codec == "hevc":
+    eff_codec = "hevc_nvenc"
   if eff_codec not in ALLOWED_VIDEO_CODECS:
     raise ValueError(f"Unsupported codec: {codec!r}")
   for label, val, lo, hi in (
@@ -405,7 +409,8 @@ def synthesize_test_frame(
   depth = b""
   if include_depth:
     shift = seq % 256
-    depth = bytes(((x * 4 + y * 2 + shift) & 0xFF) for y in range(_SYNTH_DEPTH_H) for x in range(_SYNTH_DEPTH_W))
+    raw_depth = bytes(((x * 4 + y * 2 + shift) & 0xFF) for y in range(_SYNTH_DEPTH_H) for x in range(_SYNTH_DEPTH_W))
+    depth = struct.pack("!HH", _SYNTH_DEPTH_W, _SYNTH_DEPTH_H) + raw_depth
 
   return RelayFramePacket(
     sequence=seq,
@@ -741,12 +746,15 @@ class RemotePlayBridgeSession:
     sources = detect_capture_sources()
     return {
       "available": True,
+      "ready": True,
       "active": self._active,
       "capture_mode": self._capture_mode,
       "source_label": self._source_label,
       "width": self._width,
       "height": self._height,
       "fps": self._fps,
+      "rtt_ms": 0,
+      "target_app": str(self._projection_meta.get("target", "")),
       "codec": self._codec,
       "audio_channels": self._audio_channels,
       "depth_enabled": self._depth_enabled,

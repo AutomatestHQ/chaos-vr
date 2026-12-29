@@ -53,7 +53,7 @@ public class ChaosVrEmulatorE2ETest {
     public void hubShowsThreePillarsAndSwitchesWorldsInLook() {
         driver.assertThat().element(AppiumBy.accessibilityId("pillar_tab_look")).exists().perform();
         driver.assertThat().element(AppiumBy.accessibilityId("pillar_tab_experience")).exists().perform();
-        driver.assertThat().element(AppiumBy.accessibilityId("pillar_tab_enjoy")).exists().perform();
+        driver.assertThat().element(AppiumBy.accessibilityId("pillar_tab_cinema")).exists().perform();
         driver.assertThat().element(AppiumBy.accessibilityId("active_world_title"))
                 .text().isEqualTo("Voxel Bastion").perform();
 
@@ -111,7 +111,7 @@ public class ChaosVrEmulatorE2ETest {
 
     @Test(priority = 4)
     public void enjoyTabBrowsesCompanionCyclesAll3dFormatsAndEntersCinema() {
-        driver.element().click(AppiumBy.accessibilityId("pillar_tab_enjoy"));
+        driver.element().click(AppiumBy.accessibilityId("pillar_tab_cinema"));
         driver.assertThat().element(AppiumBy.accessibilityId("cinema_companion_btn")).exists().perform();
 
         driver.assertThat().element(AppiumBy.accessibilityId("cinema_stereo_mode_btn"))

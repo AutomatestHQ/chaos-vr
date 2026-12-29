@@ -36,53 +36,86 @@ class RemotePlayApiClient(private val lanClient: CompanionLanClient) {
             if (code != 200) throw IOException("RemotePlay status HTTP $code")
             val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
             val map = MiniJson.parse(body) as? Map<*, *> ?: emptyMap<Any, Any>()
+            val proj = map["projection"] as? Map<*, *>
+            val readyVal = (map["ready"] as? Boolean) ?: (map["available"] as? Boolean) ?: false
+            val targetVal = map["target_app"]?.toString()?.takeIf { it.isNotEmpty() }
+                ?: proj?.get("target")?.toString().orEmpty()
             RemotePlayBridgeStatus(
-                ready = (map["ready"] as? Boolean) ?: false,
+                ready = readyVal,
                 active = (map["active"] as? Boolean) ?: false,
                 fps = (map["fps"] as? Number)?.toFloat() ?: 0f,
                 rttMs = (map["rtt_ms"] as? Number)?.toInt() ?: -1,
-                targetApp = map["target_app"]?.toString().orEmpty(),
+                targetApp = targetVal,
             )
         } finally {
             conn.disconnect()
         }
     }
 
-    fun startSession(
+    fun buildStartSessionJson(
         config: RemotePlaySessionConfig,
         captureMode: String = "auto",
-        codec: String = "h264",
+        codec: String = "h264_nvenc",
         width: Int = RemotePlayAndroidHost.STREAM_WIDTH,
         height: Int = RemotePlayAndroidHost.STREAM_HEIGHT,
         fps: Int = 60,
         depthEnabled: Boolean = true,
         depthModelId: String = "depth-anything-v2-small-fp16",
         depthSpdxLicense: String = "Apache-2.0",
-    ): Boolean {
+    ): String {
         val norm = config.normalized()
         val audioChannels = if (norm.surround71Enabled) 8 else 2
-        val payload = String.format(
+        val normCodec = when (codec.trim().lowercase(Locale.US)) {
+            "h264" -> "h264_nvenc"
+            "hevc" -> "hevc_nvenc"
+            else -> codec
+        }
+        return String.format(
             Locale.US,
-            "{\"capture_mode\":\"%s\",\"codec\":\"%s\",\"width\":%d,\"height\":%d,\"fps\":%d,\"audio_channels\":%d,\"depth_enabled\":%s,\"depth_model_id\":\"%s\",\"depth_spdx_license\":\"%s\",\"target\":\"%s\",\"mode\":%d,\"upscale\":%d,\"surround71\":%s,\"panini_d\":%.3f,\"fov_deg\":%.1f,\"parallax_deg\":%.2f}",
-            captureMode,
-            codec,
+            "{\"capture_mode\":%s,\"codec\":%s,\"width\":%d,\"height\":%d,\"fps\":%d,\"audio_channels\":%d,\"depth_enabled\":%s,\"depth_model_id\":%s,\"depth_spdx_license\":%s,\"target\":%s,\"mode\":%s,\"upscale\":%s,\"surround71\":%s,\"panini_d\":%.3f,\"fov_deg\":%.1f,\"parallax_deg\":%.2f}",
+            quoteJsonString(captureMode),
+            quoteJsonString(normCodec),
             width,
             height,
             fps,
             audioChannels,
             depthEnabled,
-            depthModelId,
-            depthSpdxLicense,
-            norm.targetApp.packageName,
-            norm.immersiveMode.nativeCode,
-            norm.upscaleTier.nativeCode,
+            quoteJsonString(depthModelId),
+            quoteJsonString(depthSpdxLicense),
+            quoteJsonString(norm.targetApp.packageName),
+            quoteJsonString(norm.immersiveMode.name),
+            quoteJsonString(norm.upscaleTier.name),
             norm.surround71Enabled,
             norm.paniniD,
             norm.domeHorizontalFovDeg,
             norm.parallaxDeg,
         )
-        return postJson(PATH_START, payload)
     }
+
+    fun startSession(
+        config: RemotePlaySessionConfig,
+        captureMode: String = "auto",
+        codec: String = "h264_nvenc",
+        width: Int = RemotePlayAndroidHost.STREAM_WIDTH,
+        height: Int = RemotePlayAndroidHost.STREAM_HEIGHT,
+        fps: Int = 60,
+        depthEnabled: Boolean = true,
+        depthModelId: String = "depth-anything-v2-small-fp16",
+        depthSpdxLicense: String = "Apache-2.0",
+    ): Boolean = postJson(
+        PATH_START,
+        buildStartSessionJson(
+            config = config,
+            captureMode = captureMode,
+            codec = codec,
+            width = width,
+            height = height,
+            fps = fps,
+            depthEnabled = depthEnabled,
+            depthModelId = depthModelId,
+            depthSpdxLicense = depthSpdxLicense,
+        ),
+    )
 
     fun sendInput(payloadJson: String): Boolean = postJson(PATH_INPUT, payloadJson)
 
@@ -103,7 +136,7 @@ class RemotePlayApiClient(private val lanClient: CompanionLanClient) {
         val path = "$PATH_STREAM?max_frames=$clampedMax&synthetic=$synVal"
         val (conn, _) = lanClient.openAuthenticatedConnection(
             path,
-            readTimeoutMs = CompanionLanClient.DEFAULT_TUNNEL_PROBE_READ_TIMEOUT_MS,
+            readTimeoutMs = CompanionLanClient.DEFAULT_STREAM_READ_TIMEOUT_MS,
         )
         return try {
             val code = conn.responseCode
@@ -168,5 +201,28 @@ class RemotePlayApiClient(private val lanClient: CompanionLanClient) {
         const val PATH_STREAM = "/api/v1/remoteplay/stream"
         const val PATH_INPUT = "/api/v1/remoteplay/input"
         const val PATH_STOP = "/api/v1/remoteplay/stop"
+
+        fun quoteJsonString(value: String): String {
+            val sb = StringBuilder(value.length + 2)
+            sb.append('"')
+            for (ch in value) {
+                when (ch) {
+                    '"' -> sb.append("\\\"")
+                    '\\' -> sb.append("\\\\")
+                    '\b' -> sb.append("\\b")
+                    '\u000C' -> sb.append("\\f")
+                    '\n' -> sb.append("\\n")
+                    '\r' -> sb.append("\\r")
+                    '\t' -> sb.append("\\t")
+                    else -> if (ch.code < 0x20) {
+                        sb.append(String.format(Locale.US, "\\u%04x", ch.code))
+                    } else {
+                        sb.append(ch)
+                    }
+                }
+            }
+            sb.append('"')
+            return sb.toString()
+        }
     }
 }

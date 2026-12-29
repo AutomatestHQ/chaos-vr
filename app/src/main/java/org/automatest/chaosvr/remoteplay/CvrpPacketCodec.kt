@@ -151,6 +151,35 @@ object CvrpPacketCodec {
     }
 
     /**
+     * Resolves a CVRP depth payload into (rawU8Pixels, width, height):
+     * 1. Explicit 4-byte big-endian (width: u16, height: u16) header followed by width*height bytes.
+     * 2. Unprefixed full-resolution buffer matching videoWidth * videoHeight.
+     * 3. Legacy unprefixed 64x36 synthetic depth buffer.
+     * Returns null (fail-closed) when payload bytes do not match any valid geometry.
+     */
+    fun resolveDepthDimensions(
+        depthPayload: ByteArray,
+        videoWidth: Int,
+        videoHeight: Int,
+    ): Triple<ByteArray, Int, Int>? {
+        if (depthPayload.isEmpty()) return null
+        if (depthPayload.size >= 4) {
+            val dw = ((depthPayload[0].toInt() and 0xFF) shl 8) or (depthPayload[1].toInt() and 0xFF)
+            val dh = ((depthPayload[2].toInt() and 0xFF) shl 8) or (depthPayload[3].toInt() and 0xFF)
+            if (dw in 1..4096 && dh in 1..4096 && 4L + dw.toLong() * dh.toLong() == depthPayload.size.toLong()) {
+                return Triple(depthPayload.copyOfRange(4, depthPayload.size), dw, dh)
+            }
+        }
+        if (videoWidth > 0 && videoHeight > 0 && depthPayload.size.toLong() == videoWidth.toLong() * videoHeight.toLong()) {
+            return Triple(depthPayload, videoWidth, videoHeight)
+        }
+        if (depthPayload.size == 64 * 36) {
+            return Triple(depthPayload, 64, 36)
+        }
+        return null
+    }
+
+    /**
      * Pure-Kotlin frame luma variance probe for FLAG_SECURE blackout detection (zero glReadPixels).
      */
     fun computeLumaVarianceFromU8(samples: ByteArray, stride: Int = 1): Float {

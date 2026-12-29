@@ -266,5 +266,48 @@ class RemotePlayRelayTests(unittest.TestCase):
     s.stop()
     p_c.terminate.assert_called_once()
 
+  def test_kotlin_start_payload_and_status_and_prefixed_depth_contract(self) -> None:
+    """Cross-language contract test: exact Kotlin RemotePlayApiClient.startSession() JSON -> Python start()/status()."""
+    kotlin_payload = {
+      "capture_mode": "synthetic_test",
+      "codec": "h264_nvenc",
+      "width": 1920,
+      "height": 1080,
+      "fps": 60,
+      "audio_channels": 8,
+      "depth_enabled": True,
+      "depth_model_id": "depth-anything-v2-small-fp16",
+      "depth_spdx_license": "Apache-2.0",
+      "target": "psplay.grill.com",
+      "mode": "VR_180_PANINI_DOME",
+      "upscale": "ULTRA_4K_SGSR_CAS",
+      "surround71": True,
+      "panini_d": 0.85,
+      "fov_deg": 150.0,
+      "parallax_deg": 1.0,
+    }
+    session = RemotePlayBridgeSession()
+    st = session.start(**kotlin_payload)
+    self.assertTrue(st["available"])
+    self.assertTrue(st["ready"])
+    self.assertTrue(st["active"])
+    self.assertEqual(st["codec"], "h264_nvenc")
+    self.assertEqual(st["target_app"], "psplay.grill.com")
+    self.assertEqual(st["projection"]["mode"], "VR_180_PANINI_DOME")
+    self.assertEqual(st["projection"]["upscale"], "ULTRA_4K_SGSR_CAS")
+    self.assertEqual(st["rtt_ms"], 0)
+
+    # Alias normalization ("h264" -> "h264_nvenc", "hevc" -> "hevc_nvenc")
+    st_alias = session.start(capture_mode="synthetic_test", codec="h264")
+    self.assertEqual(st_alias["codec"], "h264_nvenc")
+    st_hevc = session.start(capture_mode="synthetic_test", codec="hevc")
+    self.assertEqual(st_hevc["codec"], "hevc_nvenc")
+
+    # Synthetic depth payload carries explicit 4-byte !HH dimensions matching Kotlin resolveDepthDimensions.
+    pkt = synthesize_test_frame(0, width=1280, height=720, include_depth=True)
+    dw, dh = struct.unpack_from("!HH", pkt.depth_u8_payload, 0)
+    self.assertEqual((dw, dh), (64, 36))
+    self.assertEqual(len(pkt.depth_u8_payload), 4 + dw * dh)
+
 if __name__ == "__main__":
   unittest.main()

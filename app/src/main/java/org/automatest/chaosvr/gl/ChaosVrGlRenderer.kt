@@ -102,6 +102,7 @@ class ChaosVrGlRenderer(
     private var remotePlayPaniniProgram = 0
     private var remotePlayFpsWindowStartNs = 0L
     private var remotePlayFpsWindowFrames = 0L
+    private var remotePlayActiveStartNs = 0L
     private val remotePlayStMatrix = FloatArray(16)
     private var glEsMajor = 3
     private var glEsMinor = 0
@@ -121,6 +122,7 @@ class ChaosVrGlRenderer(
     fun resetRemotePlayBlackoutDetector() {
         remotePlayBlackoutDetector.reset()
         remotePlayBlackoutFired = false
+        remotePlayActiveStartNs = 0L
     }
 
     @Volatile var gazeRecenterEnabled: Boolean = false
@@ -1076,13 +1078,22 @@ class ChaosVrGlRenderer(
     }
 
     private fun processRemotePlayFrame(nowNs: Long) {
+        if (remotePlayActiveStartNs == 0L) {
+            remotePlayActiveStartNs = nowNs
+        }
         remotePlayPendingDepth.getAndSet(null)?.let { (bytes, w, h) ->
             val buf = ByteBuffer.allocateDirect(bytes.size).put(bytes).apply { position(0) }
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, remotePlayDepthTex)
             GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
             GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_R8, w, h, 0, GLES30.GL_RED, GLES30.GL_UNSIGNED_BYTE, buf)
         }
-        if (!remotePlayFrameAvailable.getAndSet(false)) return
+        if (!remotePlayFrameAvailable.getAndSet(false)) {
+            // After a 3s stream startup grace period, sustained zero-frame delivery feeds the FLAG_SECURE blackout detector.
+            if (nowNs - remotePlayActiveStartNs > 3_000_000_000L) {
+                reportRemotePlayFrameLumaVariance(0f)
+            }
+            return
+        }
         val st = remotePlaySurfaceTex ?: return
         try {
             st.updateTexImage()

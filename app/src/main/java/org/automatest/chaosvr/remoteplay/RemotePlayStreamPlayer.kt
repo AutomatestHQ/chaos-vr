@@ -21,6 +21,7 @@ class RemotePlayStreamPlayer(
     private val onDepthMap: (depthU8: ByteArray, width: Int, height: Int) -> Unit,
     private val onStatusUpdate: (fps: Float, rttMs: Int) -> Unit,
     private val headQuatProvider: () -> FloatArray,
+    private val onFrameLumaVariance: ((Float) -> Unit)? = null,
 ) {
     private val lifecycleLock = Any()
     private val running = AtomicBoolean(false)
@@ -28,6 +29,7 @@ class RemotePlayStreamPlayer(
     private var decoder: MediaCodec? = null
     private var workerThread: Thread? = null
     private var targetSurface: Surface? = null
+    private var activeMimeType: String = MediaFormat.MIMETYPE_VIDEO_AVC
 
     private val inputExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "ChaosVR-RemotePlay-Input").apply { isDaemon = true }
@@ -47,6 +49,7 @@ class RemotePlayStreamPlayer(
         synthetic: Boolean = false,
     ) = synchronized(lifecycleLock) {
         if (!running.compareAndSet(false, true)) return@synchronized
+        activeMimeType = mimeType
         audioSink.start()
         workerThread = Thread({
             var frameCount = 0L
@@ -56,7 +59,7 @@ class RemotePlayStreamPlayer(
                     apiClient.startSession(config)
                 }
                 initDecoder(
-                    mimeType,
+                    activeMimeType,
                     RemotePlayAndroidHost.STREAM_WIDTH,
                     RemotePlayAndroidHost.STREAM_HEIGHT,
                 )
@@ -70,11 +73,27 @@ class RemotePlayStreamPlayer(
                             if (!running.get()) return@streamFrames false
                             val rttMs = (System.currentTimeMillis() - t0).toInt().coerceAtLeast(0)
                             if (pkt.videoPayload.isNotEmpty()) {
-                                feedVideoAccessUnit(pkt.videoPayload, pkt.ptsMs * 1000L)
+                                feedVideoAccessUnit(
+                                    pkt.videoPayload,
+                                    pkt.ptsMs * 1000L,
+                                    pkt.width,
+                                    pkt.height,
+                                )
                                 frameCount++
+                            } else {
+                                onFrameLumaVariance?.invoke(0f)
                             }
-                            if (pkt.depthU8Payload.isNotEmpty() && pkt.width > 0 && pkt.height > 0) {
-                                onDepthMap(pkt.depthU8Payload, pkt.width, pkt.height)
+                            if (pkt.depthU8Payload.isNotEmpty()) {
+                                CvrpPacketCodec.resolveDepthDimensions(
+                                    pkt.depthU8Payload,
+                                    pkt.width,
+                                    pkt.height,
+                                )?.let { (resolvedDepth, dw, dh) ->
+                                    onDepthMap(resolvedDepth, dw, dh)
+                                    onFrameLumaVariance?.invoke(
+                                        CvrpPacketCodec.computeLumaVarianceFromU8(resolvedDepth),
+                                    )
+                                }
                             }
                             if (pkt.audioPcmF32Le.isNotEmpty() && pkt.audioChannels > 0) {
                                 val q = headQuatProvider()
@@ -127,33 +146,36 @@ class RemotePlayStreamPlayer(
     }
 
     /**
-     * Conflated latest-wins gamepad input dispatch: never spawns unbounded threads.
+     * Conflated latest-wins gamepad input dispatch: never spawns unbounded threads
+     * and never overwrites a newer snapshot during drain rescheduling.
      */
     fun sendGamepadInput(jsonPayload: String) {
         if (!running.get()) return
         pendingInputJson.set(jsonPayload)
-        if (inputDrainScheduled.compareAndSet(false, true)) {
-            try {
-                inputExecutor.execute {
-                    try {
-                        while (running.get()) {
-                            val latest = pendingInputJson.getAndSet(null) ?: break
-                            try {
-                                apiClient.sendInput(latest)
-                            } catch (_: Throwable) {
-                            }
-                        }
-                    } finally {
-                        inputDrainScheduled.set(false)
-                        if (running.get() && pendingInputJson.get() != null) {
-                            val retry = pendingInputJson.getAndSet(null)
-                            if (retry != null) sendGamepadInput(retry)
+        scheduleInputDrain()
+    }
+
+    private fun scheduleInputDrain() {
+        if (!running.get() || !inputDrainScheduled.compareAndSet(false, true)) return
+        try {
+            inputExecutor.execute {
+                try {
+                    while (running.get()) {
+                        val latest = pendingInputJson.getAndSet(null) ?: break
+                        try {
+                            apiClient.sendInput(latest)
+                        } catch (_: Throwable) {
                         }
                     }
+                } finally {
+                    inputDrainScheduled.set(false)
+                    if (running.get() && pendingInputJson.get() != null) {
+                        scheduleInputDrain()
+                    }
                 }
-            } catch (_: Throwable) {
-                inputDrainScheduled.set(false)
             }
+        } catch (_: Throwable) {
+            inputDrainScheduled.set(false)
         }
     }
 
@@ -199,8 +221,14 @@ class RemotePlayStreamPlayer(
         }
     }
 
-    private fun feedVideoAccessUnit(data: ByteArray, ptsUs: Long) {
-        val codec = synchronized(lifecycleLock) { decoder } ?: return
+    private fun feedVideoAccessUnit(data: ByteArray, ptsUs: Long, width: Int, height: Int) {
+        var codec = synchronized(lifecycleLock) { decoder }
+        if (codec == null) {
+            val initW = if (width >= 16) width else RemotePlayAndroidHost.STREAM_WIDTH
+            val initH = if (height >= 16) height else RemotePlayAndroidHost.STREAM_HEIGHT
+            initDecoder(activeMimeType, initW, initH)
+            codec = synchronized(lifecycleLock) { decoder } ?: return
+        }
         val inIdx = codec.dequeueInputBuffer(8_000L)
         if (inIdx >= 0) {
             val buf = codec.getInputBuffer(inIdx)
