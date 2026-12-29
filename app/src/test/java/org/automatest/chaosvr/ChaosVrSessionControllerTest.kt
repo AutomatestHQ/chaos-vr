@@ -383,25 +383,50 @@ class ChaosVrSessionControllerTest {
         assertEquals(5, s.deckLibraryPageItems().size)
         assertEquals(0, s.prevDeckLibraryPage())
 
-        // Removing remote extras clamps deckLibraryPage back cleanly.
-        s.nextDeckLibraryPage()
+        // Removing remote extras clamps deckLibraryPage back cleanly (multi-page shrink while on page 1/2).
         s.selectDeckLibraryTab(CardooInputRouter.DeckLibraryTab.MOVIES)
-        assertEquals(0, s.deckLibraryPage)
-        assertEquals(3, s.deckLibraryEntries().size)
+        s.updateLocalLibraries(
+            movies = (1..17).map { local("Mov $it", "mov-$it.mp4", 100L) },
+            experiences = emptyList(),
+        )
+        assertEquals(3, s.deckLibraryPageCount())
+        assertEquals(1, s.nextDeckLibraryPage())
+        assertEquals(2, s.nextDeckLibraryPage())
+        assertEquals(0, s.nextDeckLibraryPage())
+        assertEquals(2, s.prevDeckLibraryPage())
+        // Shrink 3 pages -> 2 pages via updateLocalLibraries while sitting on page index 2.
+        s.updateLocalLibraries(
+            movies = (1..9).map { local("Mov $it", "mov-$it.mp4", 100L) },
+            experiences = emptyList(),
+        )
+        assertEquals(2, s.deckLibraryPageCount())
+        assertEquals(1, s.deckLibraryPage)
+        // Shrink 2 pages -> 1 page via setCompanionState while sitting on page index 1.
+        s.updateLocalLibraries(emptyList(), emptyList())
+        s.setCompanionState(cfg, CompanionCatalog(movies = (1..10).map { remote("m$it", "m$it.mp4", "M$it", "movies", 100L) }, experiences = emptyList()))
+        assertEquals(1, s.nextDeckLibraryPage())
+        s.setCompanionState(cfg, CompanionCatalog(movies = listOf(remote("m1", "m1.mp4", "M1", "movies", 100L)), experiences = emptyList()))
         assertEquals(1, s.deckLibraryPageCount())
-        assertEquals(CardooInputRouter.DECK_PAGE_CONTROL to 0, s.stepDeckForward())
+        assertEquals(0, s.deckLibraryPage)
+
+        // 0-item MOVIES tab: BT Vol+/Vol- and PREV/NEXT stay safely on page 0.
+        s.setCompanionState(cfg, CompanionCatalog(emptyList(), emptyList()))
+        s.setDeckPage(CardooInputRouter.DECK_PAGE_CONTROL)
         assertEquals(CardooInputRouter.DECK_PAGE_LIBRARY to 0, s.stepDeckForward())
+        assertEquals(CardooInputRouter.DECK_PAGE_CONTROL to 0, s.stepDeckForward())
+        assertEquals(CardooInputRouter.DECK_PAGE_LIBRARY to 0, s.stepDeckBackward())
+        assertEquals(CardooInputRouter.DECK_PAGE_CONTROL to 0, s.stepDeckBackward())
         assertEquals(0, s.nextDeckLibraryPage())
         assertEquals(0, s.prevDeckLibraryPage())
 
-        // Updating local libraries with fewer items clamps out-of-range page safely.
-        s.updateLocalLibraries(emptyList(), emptyList())
+        // snapshotDeckRenderState skips heavy list build when Deck is closed or on Page 1.
+        assertTrue(s.snapshotDeckRenderState().libraryPageItems.isEmpty())
+        s.setDeckPage(CardooInputRouter.DECK_PAGE_LIBRARY)
+        assertEquals(CardooInputRouter.DECK_PAGE_CONTROL, s.setDeckPage(CardooInputRouter.DECK_PAGE_CONTROL))
         assertEquals(0, s.deckLibraryPage)
-        assertEquals(2, s.deckLibraryEntries().size)
-
-        // Closing deck resets page & list page.
         s.closeDiegeticMenu()
         assertEquals(CardooInputRouter.DECK_PAGE_CONTROL, s.deckPage)
         assertEquals(0, s.deckLibraryPage)
+        assertTrue(s.snapshotDeckRenderState().libraryPageItems.isEmpty())
     }
 }

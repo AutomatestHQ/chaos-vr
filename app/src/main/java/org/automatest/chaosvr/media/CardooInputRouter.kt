@@ -381,9 +381,8 @@ object CardooInputRouter {
             for (extra in ExperienceCatalog.extraCompanionExperiences(remoteExperiences)) {
                 val key = extra.filename.lowercase()
                 val local = localExperiences.firstOrNull { it.videoFile.name.equals(extra.filename, ignoreCase = true) }
-                val localReady = local != null && DownloadProgressFormatter.isExistingFileReady(true, local.sizeBytes, extra.sizeBytes)
                 val active = activePillar == ChaosPillar.EXPERIENCE && activeExperienceId == extra.id
-                if (localReady && local != null) {
+                if (local != null && DownloadProgressFormatter.isExistingFileReady(true, local.sizeBytes, extra.sizeBytes)) {
                     matchedLocalNames += key
                     add(
                         DeckLibraryEntry(
@@ -488,6 +487,15 @@ object CardooInputRouter {
         val px = u * DECK_TEX_WIDTH.toFloat()
         val py = (1f - v) * DECK_TEX_HEIGHT.toFloat()
         return tilesForPage(page).firstOrNull { it.containsPx(px, py) }?.id ?: -1
+    }
+
+    fun hitTestDeckState(u: Float, v: Float, state: DeckRenderState): Int {
+        val raw = hitTestDeckUv(u, v, state.page)
+        if (state.page == DECK_PAGE_LIBRARY && raw >= DECK_TILE_P2_ITEM_BASE) {
+            val slot = raw - DECK_TILE_P2_ITEM_BASE
+            if (slot >= state.libraryPageItems.size) return -1
+        }
+        return raw
     }
 
     /**

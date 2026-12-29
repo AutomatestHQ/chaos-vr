@@ -1270,7 +1270,7 @@ class ChaosVrGlRenderer(
                 anchorYawRad = deckAnchorYawRad,
                 outUv = deckHitUv,
             )
-            val hitTile = if (hit) CardooInputRouter.hitTestDeckUv(deckHitUv[0], deckHitUv[1], state.page) else -1
+            val hitTile = if (hit) CardooInputRouter.hitTestDeckState(deckHitUv[0], deckHitUv[1], state) else -1
             val dwellSnap = deckDwellTracker.update(true, hitTile, nowMs)
             gazedDeckTile = dwellSnap.tileId
             deckDwellProgress = dwellSnap.progress
@@ -1454,7 +1454,12 @@ class ChaosVrGlRenderer(
                             deckTitlePaint.color = Color.parseColor("#FFFFFF")
                             deckTitlePaint.textSize = 34f
                             deckTitlePaint.textScaleX = 1f
-                            canvas.drawText("NO MOVIES YET", w * 0.5f, 272f, deckTitlePaint)
+                            val emptyTitle = when (state.libraryTab) {
+                                CardooInputRouter.DeckLibraryTab.WORLDS -> "NO WORLDS"
+                                CardooInputRouter.DeckLibraryTab.RIDES -> "NO RIDES YET"
+                                CardooInputRouter.DeckLibraryTab.MOVIES -> "NO MOVIES YET"
+                            }
+                            canvas.drawText(emptyTitle, w * 0.5f, 272f, deckTitlePaint)
                             deckSubPaint.color = Color.parseColor("#CBD5E1")
                             deckSubPaint.textSize = 34f
                             val emptySub = "Add files or pair Companion"
@@ -1523,13 +1528,13 @@ class ChaosVrGlRenderer(
         val cx = (bounds.leftPx + bounds.rightPx) * 0.5f
         val cy = (bounds.topPx + bounds.bottomPx) * 0.5f
         val maxW = (bounds.rightPx - bounds.leftPx) - 24f
-        val clippedTitle = if (entry.title.length > 16) entry.title.take(15) + "…" else entry.title
+        val clippedTitle = if (entry.title.length > 16) entry.title.take(15).trimEnd() + "…" else entry.title
         deckTitlePaint.color = Color.parseColor(if (dimmed) "#94A3B8" else "#FFFFFF")
         deckTitlePaint.textSize = 34f
         deckTitlePaint.textScaleX = 1f
         val measured1 = deckTitlePaint.measureText(clippedTitle)
         if (measured1 > maxW && measured1 > 0f) {
-            deckTitlePaint.textScaleX = (maxW / measured1).coerceIn(0.58f, 1f)
+            deckTitlePaint.textScaleX = (maxW / measured1).coerceIn(0.50f, 1f)
         }
         canvas.drawText(clippedTitle, cx, cy - 8f, deckTitlePaint)
         deckTitlePaint.textScaleX = 1f

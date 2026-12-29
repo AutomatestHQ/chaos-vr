@@ -118,5 +118,8 @@ class KidUxPolicyTest {
         assertTrue(drawDeckBody.contains("#4ADE32") && drawDeckBody.contains("#CBD5E1") && drawDeckBody.contains("#64748B") && drawDeckBody.contains("#94A3B8"))
         val adr = File("../docs/adr/ADR-019-glasses-only-deck-vs-coppa-zero-mic.md").readText()
         assertTrue(adr.contains("RECORD_AUDIO") && adr.contains("Cycle 4") && adr.contains("check_coppa_zero_egress.py"))
+        assertTrue(main.contains("private fun stopActiveMediaPlayback()") && main.contains("private fun playCustomLocalExperience("))
+        assertTrue(renderer.contains("hitTestDeckState("))
+        assertTrue(renderer.contains("trimEnd()"))
     }
 }

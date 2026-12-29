@@ -1205,6 +1205,41 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun stopActiveMediaPlayback() {
+        persistCurrentMovieResume()
+        clearPendingScrub()
+        session.setActiveCinemaMediaKey(null)
+        playbackEpoch.incrementAndGet()
+        if (::moviePlayer.isInitialized) {
+            moviePlayer.looping = false
+            moviePlayer.release()
+        }
+        session.updateCinemaPlayback(false, null, 0)
+        renderer.cinemaPlayingVideo = false
+        syncKeepScreenOn()
+    }
+
+    private fun playCustomLocalExperience(expId: String, title: String, localExtra: LocalMovieItem): Boolean {
+        clearPendingScrub()
+        persistCurrentMovieResume()
+        session.setActiveCinemaMediaKey(null)
+        playbackEpoch.incrementAndGet()
+        lastPlaybackTitle = title
+        lastPlaybackRetry = {
+            session.selectCustomExperience(expId, localExtra.detectedStereoMode)
+            enterVrModeForActivePillar(localFileOverride = localExtra.videoFile)
+        }
+        session.setCinemaStereoMode(localExtra.detectedStereoMode)
+        syncCinemaParamsToRenderer()
+        moviePlayer.looping = true
+        moviePlayer.setRoomPreset(session.cinemaSurroundPreset)
+        val started = moviePlayer.openAndPlay(file = localExtra.videoFile, title = title)
+        if (!started) {
+            handlePlaybackFailure(title, "OPEN_FAILED")
+        }
+        return started
+    }
+
     private fun launchDeckLibraryEntry(entry: CardooInputRouter.DeckLibraryEntry, viaDwell: Boolean) {
         fun playChime(fallback: () -> Unit) {
             if (viaDwell) audioEngine.playDwellLock() else fallback()
@@ -1212,12 +1247,12 @@ class MainActivity : Activity() {
         when (entry.kind) {
             CardooInputRouter.DeckLibraryItemKind.WORLD -> {
                 if (entry.id == ChaosVrSessionController.CINEMA_WORLD_SLUG) {
+                    if (session.activePillar == ChaosPillar.EXPERIENCE) {
+                        stopActiveMediaPlayback()
+                    }
                     session.selectPillar(ChaosPillar.CINEMA)
                 } else {
-                    if (moviePlayer.isPlaying()) {
-                        persistCurrentMovieResume()
-                        moviePlayer.togglePlayPause()
-                    }
+                    stopActiveMediaPlayback()
                     session.selectPillar(ChaosPillar.LOOK)
                     session.selectWorld(entry.id)
                 }
@@ -1231,10 +1266,7 @@ class MainActivity : Activity() {
             CardooInputRouter.DeckLibraryItemKind.EXPERIENCE_CURATED -> {
                 val exp = ExperienceCatalog.byId(entry.id)
                 if (exp.isBuiltInProcedural) {
-                    if (moviePlayer.isPlaying()) {
-                        persistCurrentMovieResume()
-                        moviePlayer.togglePlayPause()
-                    }
+                    stopActiveMediaPlayback()
                     session.selectExperience(exp.id)
                     session.closeDiegeticMenu()
                     renderer.requestWorldSwitch(session.activeWorld)
@@ -1251,23 +1283,26 @@ class MainActivity : Activity() {
                 val local = entry.mediaFilename?.let { fn ->
                     cachedLocalExperiences.firstOrNull { it.videoFile.name.equals(fn, ignoreCase = true) }
                 } ?: ExperienceCatalog.matchLocalFileVerified(exp, cachedLocalExperiences, expectedSizeBytes = entry.expectedSizeBytes)
-                if (entry.status == CardooInputRouter.DeckLibraryStatus.OFFLINE &&
-                    local != null &&
+                if (local != null &&
                     DownloadProgressFormatter.isExistingFileReady(local.videoFile.isFile, local.videoFile.length(), entry.expectedSizeBytes)
                 ) {
                     if (session.activePillar == ChaosPillar.EXPERIENCE && session.activeExperienceId == exp.id && moviePlayer.isPlaying()) {
                         session.closeDiegeticMenu()
                         syncDeckStateToRenderer()
                         renderer.showToast("PLAYING: ${exp.title}")
+                        playChime { audioEngine.playWorldSwitch() }
                     } else {
                         session.selectExperience(exp.id)
                         session.closeDiegeticMenu()
                         renderer.requestWorldSwitch(session.activeWorld)
                         syncCinemaParamsToRenderer()
-                        playExperienceMediaIfAvailable(exp, localFileOverride = local.videoFile)
-                        renderer.showToast(exp.title)
+                        if (playExperienceMediaIfAvailable(exp, localFileOverride = local.videoFile)) {
+                            renderer.showToast(exp.title)
+                            playChime { audioEngine.playWorldSwitch() }
+                        } else {
+                            audioEngine.playDeckDismiss()
+                        }
                     }
-                    playChime { audioEngine.playWorldSwitch() }
                     return
                 }
                 val remote = ExperienceCatalog.matchCompanionItem(exp, session.companionCatalog.experiences)
@@ -1280,15 +1315,19 @@ class MainActivity : Activity() {
                     session.closeDiegeticMenu()
                     syncDeckStateToRenderer()
                     renderer.showToast("PLAYING: ${exp.title}")
+                    playChime { audioEngine.playWorldSwitch() }
                 } else {
                     session.selectExperience(exp.id)
                     session.closeDiegeticMenu()
                     renderer.requestWorldSwitch(session.activeWorld)
                     syncCinemaParamsToRenderer()
-                    playCompanionStream(remote)
-                    renderer.showToast(exp.title)
+                    if (playCompanionStream(remote)) {
+                        renderer.showToast(exp.title)
+                        playChime { audioEngine.playWorldSwitch() }
+                    } else {
+                        audioEngine.playDeckDismiss()
+                    }
                 }
-                playChime { audioEngine.playWorldSwitch() }
             }
             CardooInputRouter.DeckLibraryItemKind.EXPERIENCE_EXTRA -> {
                 val localExtra = entry.mediaFilename?.let { fn ->
@@ -1301,28 +1340,18 @@ class MainActivity : Activity() {
                         session.closeDiegeticMenu()
                         syncDeckStateToRenderer()
                         renderer.showToast("PLAYING: ${entry.title}")
+                        playChime { audioEngine.playWorldSwitch() }
                     } else {
                         session.selectCustomExperience(entry.id, localExtra.detectedStereoMode)
                         session.closeDiegeticMenu()
                         renderer.requestWorldSwitch(session.activeWorld)
-                        syncCinemaParamsToRenderer()
-                        persistCurrentMovieResume()
-                        session.setActiveCinemaMediaKey(null)
-                        playbackEpoch.incrementAndGet()
-                        lastPlaybackTitle = entry.title
-                        lastPlaybackRetry = {
-                            session.selectCustomExperience(entry.id, localExtra.detectedStereoMode)
-                            enterVrModeForActivePillar(localFileOverride = localExtra.videoFile)
-                        }
-                        moviePlayer.looping = true
-                        moviePlayer.setRoomPreset(session.cinemaSurroundPreset)
-                        if (!moviePlayer.openAndPlay(file = localExtra.videoFile, title = entry.title)) {
-                            handlePlaybackFailure(entry.title, "OPEN_FAILED")
-                        } else {
+                        if (playCustomLocalExperience(entry.id, entry.title, localExtra)) {
                             renderer.showToast(entry.title)
+                            playChime { audioEngine.playWorldSwitch() }
+                        } else {
+                            audioEngine.playDeckDismiss()
                         }
                     }
-                    playChime { audioEngine.playWorldSwitch() }
                     return
                 }
                 val remoteExtra = session.companionCatalog.experiences.firstOrNull {
@@ -1337,15 +1366,19 @@ class MainActivity : Activity() {
                     session.closeDiegeticMenu()
                     syncDeckStateToRenderer()
                     renderer.showToast("PLAYING: ${remoteExtra.title}")
+                    playChime { audioEngine.playWorldSwitch() }
                 } else {
                     session.selectCustomExperience(remoteExtra.id, remoteExtra.stereoMode)
                     session.closeDiegeticMenu()
                     renderer.requestWorldSwitch(session.activeWorld)
                     syncCinemaParamsToRenderer()
-                    playCompanionStream(remoteExtra)
-                    renderer.showToast(remoteExtra.title)
+                    if (playCompanionStream(remoteExtra)) {
+                        renderer.showToast(remoteExtra.title)
+                        playChime { audioEngine.playWorldSwitch() }
+                    } else {
+                        audioEngine.playDeckDismiss()
+                    }
                 }
-                playChime { audioEngine.playWorldSwitch() }
             }
             CardooInputRouter.DeckLibraryItemKind.MOVIE_LOCAL,
             CardooInputRouter.DeckLibraryItemKind.MOVIE_REMOTE -> {
@@ -1362,6 +1395,7 @@ class MainActivity : Activity() {
                         session.closeDiegeticMenu()
                         syncDeckStateToRenderer()
                         renderer.showToast("PLAYING: ${localMovie.title}")
+                        playChime { audioEngine.playBeaconChime() }
                     } else {
                         session.selectPillar(ChaosPillar.CINEMA)
                         session.closeDiegeticMenu()
@@ -1369,9 +1403,11 @@ class MainActivity : Activity() {
                         syncDeckStateToRenderer()
                         if (playLocalMovie(localMovie)) {
                             renderer.showToast(localMovie.title)
+                            playChime { audioEngine.playBeaconChime() }
+                        } else {
+                            audioEngine.playDeckDismiss()
                         }
                     }
-                    playChime { audioEngine.playBeaconChime() }
                     return
                 }
                 val remoteMovie = session.companionCatalog.movies.firstOrNull {
@@ -1389,15 +1425,19 @@ class MainActivity : Activity() {
                     session.closeDiegeticMenu()
                     syncDeckStateToRenderer()
                     renderer.showToast("PLAYING: ${remoteMovie.title}")
+                    playChime { audioEngine.playBeaconChime() }
                 } else {
                     session.selectPillar(ChaosPillar.CINEMA)
                     session.closeDiegeticMenu()
                     renderer.requestWorldSwitch(session.activeWorld)
                     syncCinemaParamsToRenderer()
-                    playCompanionStream(remoteMovie)
-                    renderer.showToast(remoteMovie.title)
+                    if (playCompanionStream(remoteMovie)) {
+                        renderer.showToast(remoteMovie.title)
+                        playChime { audioEngine.playBeaconChime() }
+                    } else {
+                        audioEngine.playDeckDismiss()
+                    }
                 }
-                playChime { audioEngine.playBeaconChime() }
             }
         }
     }
@@ -1476,41 +1516,35 @@ class MainActivity : Activity() {
                         cachedLocalExperiences.firstOrNull { it.videoFile.name.equals(extra.filename, ignoreCase = true) }
                     }
                     if (localExtra != null) {
-                        persistCurrentMovieResume()
-                        session.setActiveCinemaMediaKey(null)
-                        playbackEpoch.incrementAndGet()
-                        lastPlaybackTitle = extra.title
-                        lastPlaybackRetry = {
-                            session.selectCustomExperience(extra.id, localExtra.detectedStereoMode)
-                            enterVrModeForActivePillar(localFileOverride = localExtra.videoFile)
-                        }
-                        session.setCinemaStereoMode(localExtra.detectedStereoMode)
-                        syncCinemaParamsToRenderer()
-                        moviePlayer.looping = true
-                        moviePlayer.setRoomPreset(session.cinemaSurroundPreset)
-                        if (!moviePlayer.openAndPlay(file = localExtra.videoFile, title = extra.title)) {
-                            handlePlaybackFailure(extra.title, "OPEN_FAILED")
-                        }
+                        playCustomLocalExperience(extra.id, extra.title, localExtra)
                     } else {
                         playCompanionStream(extra)
                     }
                 } else {
-                    session.selectExperience(ExperienceCatalog.PROCEDURAL_COASTER_ID)
-                    renderer.requestWorldSwitch(session.activeWorld)
-                    playExperienceMediaIfAvailable(ExperienceCatalog.byId(ExperienceCatalog.PROCEDURAL_COASTER_ID))
+                    val localTargetName = localFileOverride?.name
+                        ?: session.activeExperienceId.takeIf { it.startsWith("local:") }?.removePrefix("local:")
+                    val localOnly = localTargetName?.let { name ->
+                        cachedLocalExperiences.firstOrNull { it.videoFile.name.equals(name, ignoreCase = true) }
+                    }
+                    if (localOnly != null) {
+                        playCustomLocalExperience(session.activeExperienceId, localOnly.title, localOnly)
+                    } else {
+                        session.selectExperience(ExperienceCatalog.PROCEDURAL_COASTER_ID)
+                        renderer.requestWorldSwitch(session.activeWorld)
+                        playExperienceMediaIfAvailable(ExperienceCatalog.byId(ExperienceCatalog.PROCEDURAL_COASTER_ID))
+                    }
                 }
             }
         }
     }
 
-    private fun playExperienceMediaIfAvailable(item: VrExperienceItem, localFileOverride: File? = null) {
+    private fun playExperienceMediaIfAvailable(item: VrExperienceItem, localFileOverride: File? = null): Boolean {
         clearPendingScrub()
         persistCurrentMovieResume()
         session.setActiveCinemaMediaKey(null)
         if (item.isBuiltInProcedural) {
-            playbackEpoch.incrementAndGet()
-            if (moviePlayer.isPlaying()) moviePlayer.togglePlayPause()
-            return
+            stopActiveMediaPlayback()
+            return true
         }
         val local = if (localFileOverride != null) {
             cachedLocalExperiences.firstOrNull { it.videoFile.name.equals(localFileOverride.name, ignoreCase = true) }
@@ -1532,27 +1566,27 @@ class MainActivity : Activity() {
             if (!started) {
                 handlePlaybackFailure(item.title, "OPEN_FAILED")
             }
-            return
+            return started
         }
         val remote = ExperienceCatalog.matchCompanionItem(item, session.companionCatalog.experiences)
         if (remote != null) {
-            playCompanionStream(remote)
-        } else {
-            playbackEpoch.incrementAndGet()
-            lastPlaybackTitle = item.title
-            lastPlaybackRetry = null
-            handlePlaybackFailure(item.title, "MEDIA_MISSING")
+            return playCompanionStream(remote)
         }
+        playbackEpoch.incrementAndGet()
+        lastPlaybackTitle = item.title
+        lastPlaybackRetry = null
+        handlePlaybackFailure(item.title, "MEDIA_MISSING")
+        return false
     }
 
-    private fun playCompanionStream(item: CompanionMediaItem) {
+    private fun playCompanionStream(item: CompanionMediaItem): Boolean {
         val client = companionClient
         if (client == null) {
             playbackEpoch.incrementAndGet()
             lastPlaybackTitle = item.title
             lastPlaybackRetry = null
             handlePlaybackFailure(item.title, "COMPANION_OFFLINE")
-            return
+            return false
         }
         persistCurrentMovieResume()
         clearPendingScrub()
@@ -1577,6 +1611,7 @@ class MainActivity : Activity() {
         if (!started) {
             handlePlaybackFailure(item.title, "STREAM_FAILED")
         }
+        return started
     }
 
     private fun handlePlaybackFailure(title: String?, reasonTag: String) {
@@ -1859,6 +1894,7 @@ class MainActivity : Activity() {
                     if (companionClient !== client || epoch != catalogFetchEpoch.get()) return@runOnUiThread
                     catalogFetchInFlight = false
                     session.setCompanionState(cfg, CompanionCatalog(emptyList(), emptyList()))
+                    if (session.diegeticMenuOpen) syncDeckStateToRenderer()
                     companionStatusText = "Companion: Offline • ${cfg.displayEndpointLabel(null)} [${err.javaClass.simpleName}]"
                     syncHubData()
                 }
@@ -1928,6 +1964,7 @@ class MainActivity : Activity() {
         downloadProgress.clear()
         downloadErrors.clear()
         session.setCompanionState(null, CompanionCatalog(emptyList(), emptyList()))
+        if (session.diegeticMenuOpen) syncDeckStateToRenderer()
         companionStatusText = "Companion: Not paired — tap PAIR"
         syncHubData()
     }

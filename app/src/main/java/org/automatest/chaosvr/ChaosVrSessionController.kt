@@ -334,6 +334,7 @@ class ChaosVrSessionController {
     fun setCompanionState(config: CompanionPairingConfig?, catalog: CompanionCatalog) {
         companionConfig = config
         companionCatalog = catalog
+        deckLibraryPage = deckLibraryPage.coerceIn(0, deckLibraryPageCount() - 1)
     }
 
     fun currentVoxelKind(): VoxelKind = selectedBuildVoxelKind ?: when (activeSlot) {
@@ -521,6 +522,20 @@ class ChaosVrSessionController {
     }
 
     fun snapshotDeckRenderState(): CardooInputRouter.DeckRenderState {
+        if (!diegeticMenuOpen || deckPage != CardooInputRouter.DECK_PAGE_LIBRARY) {
+            return CardooInputRouter.DeckRenderState(
+                page = deckPage,
+                activePillar = activePillar,
+                immersiveFullscreen = cinemaImmersiveFullscreen,
+                autoWalkEnabled = autoWalkEnabled && isAutoWalkAllowed(),
+                cinemaStereoLabel = cinemaStereoMode.label,
+                reclineEnabled = cinemaReclineMode,
+                cinemaPlaying = cinemaPlaying,
+                libraryTab = deckLibraryTab,
+                libraryPage = deckLibraryPage,
+                worldCount = StereoWorldScene.ALL_THEMES.size,
+            )
+        }
         val activeItems = deckLibraryEntries(deckLibraryTab)
         val pageCount = CardooInputRouter.libraryPageCount(activeItems.size)
         val safePage = deckLibraryPage.coerceIn(0, pageCount - 1)
