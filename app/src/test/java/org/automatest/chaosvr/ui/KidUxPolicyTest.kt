@@ -57,5 +57,12 @@ class KidUxPolicyTest {
         assertTrue(bus.estimateSplDba(pcm) <= AcousticSafetyBus.MAX_SPL_DBA + 0.05)
         val pcm16 = SafeRetroAudioEngine.floatToPcm16(pcm)
         assertEquals(pcm.size, pcm16.size)
+
+        // Verify Deck dismiss (440->330Hz) & dwell lock (587->880Hz) chimes stay <= 82 dBA.
+        for (freqs in listOf(floatArrayOf(440f, 330f), floatArrayOf(587f, 880f))) {
+            val chime = SafeRetroAudioEngine.synthesizeSafeStereoPcm(bus, freqs, 55, 22_050)
+            assertTrue(chime.isNotEmpty())
+            assertTrue(bus.estimateSplDba(chime) <= AcousticSafetyBus.MAX_SPL_DBA + 0.05)
+        }
     }
 }

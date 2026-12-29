@@ -250,4 +250,62 @@ class ChaosVrSessionControllerTest {
             ChaosVrSessionController.formatPlaybackErrorHint("Space Trip", null),
         )
     }
+
+    @Test
+    fun autoWalkSafetyGuardsAndDeckPageStateEnforceSafeDisables() {
+        val session = ChaosVrSessionController()
+        assertFalse(session.autoWalkEnabled)
+        assertTrue(session.isAutoWalkAllowed())
+        assertTrue(session.toggleAutoWalk())
+        assertTrue(session.autoWalkEnabled)
+
+        // Switching to Cinema / Experience / Coaster disables auto-walk safely and refuses re-enable.
+        session.selectPillar(ChaosPillar.CINEMA)
+        assertFalse(session.autoWalkEnabled)
+        assertFalse(session.setAutoWalkEnabled(true))
+        session.selectExperience(ExperienceCatalog.PROCEDURAL_COASTER_ID)
+        assertFalse(session.autoWalkEnabled)
+        assertFalse(session.toggleAutoWalk())
+        session.selectExperience("01-hyper-rollercoaster")
+        assertFalse(session.autoWalkEnabled)
+        assertFalse(session.setAutoWalkEnabled(true))
+
+        // LOOK pillar allows auto-walk; cinema playing/pause, parent drawer, rest break, exitVr disable it.
+        session.selectPillar(ChaosPillar.LOOK)
+        assertTrue(session.setAutoWalkEnabled(true))
+        session.updateCinemaPlayback(playing = true, title = "Clip", channels = 2)
+        assertFalse(session.autoWalkEnabled)
+        assertFalse(session.setAutoWalkEnabled(true))
+        session.updateCinemaPlayback(playing = false, title = "Clip", channels = 2)
+        assertFalse(session.autoWalkEnabled)
+        assertTrue(session.setAutoWalkEnabled(true))
+        session.openParentDrawer()
+        assertFalse(session.autoWalkEnabled)
+        session.closeParentDrawerAndLock()
+        assertTrue(session.setAutoWalkEnabled(true))
+        session.triggerRestBreak()
+        assertFalse(session.autoWalkEnabled)
+        assertFalse(session.setAutoWalkEnabled(true))
+
+        // Fresh session for deck page wrapping + reset on close + render state snapshot.
+        val s2 = ChaosVrSessionController()
+        s2.toggleDiegeticMenu()
+        assertEquals(CardooInputRouter.DECK_PAGE_CONTROL, s2.deckPage)
+        assertEquals(CardooInputRouter.DECK_PAGE_LIBRARY, s2.nextDeckPage())
+        assertEquals(CardooInputRouter.DECK_PAGE_CONTROL, s2.nextDeckPage())
+        assertEquals(CardooInputRouter.DECK_PAGE_LIBRARY, s2.prevDeckPage())
+        assertEquals(CardooInputRouter.DECK_PAGE_CONTROL, s2.setDeckPage(-4))
+        assertEquals(CardooInputRouter.DECK_PAGE_LIBRARY, s2.setDeckPage(9))
+        val snap = s2.snapshotDeckRenderState()
+        assertEquals(CardooInputRouter.DECK_PAGE_LIBRARY, snap.page)
+        assertEquals(ChaosPillar.LOOK, snap.activePillar)
+        s2.toggleDiegeticMenu()
+        assertEquals(CardooInputRouter.DECK_PAGE_CONTROL, s2.deckPage)
+
+        s2.setAutoWalkEnabled(true)
+        s2.enterVrMode()
+        s2.exitVrMode()
+        assertFalse(s2.autoWalkEnabled)
+        assertFalse(s2.diegeticMenuOpen)
+    }
 }

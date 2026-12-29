@@ -3,8 +3,11 @@ package org.automatest.chaosvr.media
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.math.PI
 
 class CardooInputRouterTest {
     @Test
@@ -263,5 +266,196 @@ class CardooInputRouterTest {
         val nan = tracker.update(enabled = true, pitchDeg = Float.NaN, nowMs = 12000L)
         assertFalse(nan.active)
         assertFalse(nan.triggered)
+    }
+
+    @Test
+    fun nadirDeckOpenDwellUsesMinus62AndMinus55HysteresisAt1200ms() {
+        val tracker = CardooInputRouter.GazeRecenterDwellTracker(
+            enterPitchDeg = CardooInputRouter.DECK_NADIR_PITCH_DEG,
+            exitPitchDeg = CardooInputRouter.DECK_NADIR_EXIT_PITCH_DEG,
+            dwellMs = CardooInputRouter.DECK_NADIR_DWELL_MS,
+        )
+        assertEquals(-62f, CardooInputRouter.DECK_NADIR_PITCH_DEG, 1e-4f)
+        assertEquals(-55f, CardooInputRouter.DECK_NADIR_EXIT_PITCH_DEG, 1e-4f)
+        assertEquals(1_200L, CardooInputRouter.DECK_NADIR_DWELL_MS)
+
+        // Above -62 does not start.
+        assertFalse(tracker.update(true, -61.5f, 1000L).active)
+        // Entering -62 starts dwell.
+        val s0 = tracker.update(true, -62f, 1000L)
+        assertTrue(s0.active)
+        assertEquals(0f, s0.progress, 1e-4f)
+        // Staying in hysteresis band (-56 > -62, <= -55) keeps dwell alive.
+        val s1 = tracker.update(true, -56f, 1600L)
+        assertTrue(s1.active)
+        assertEquals(0.5f, s1.progress, 1e-3f)
+        // Exiting above -55 cancels cleanly.
+        assertFalse(tracker.update(true, -54.5f, 1800L).active)
+        // Complete dive triggers once at 1200ms.
+        tracker.update(true, -68f, 2000L)
+        val fire = tracker.update(true, -68f, 3200L)
+        assertTrue(fire.triggered)
+        assertFalse(tracker.update(true, -70f, 5000L).triggered)
+        // Backwards clock while dwelling resets dwellStart safely.
+        tracker.update(true, -10f, 5100L)
+        tracker.update(true, -70f, 6000L)
+        val back = tracker.update(true, -70f, 5900L)
+        assertTrue(back.active)
+        assertEquals(0f, back.progress, 1e-4f)
+    }
+
+    @Test
+    fun headShakeDismissDetectorTriggersOnlyOnFastWideReversalsWithinWindowAndRespectsCooldown() {
+        val det = CardooInputRouter.HeadShakeDismissDetector()
+        // Inactive while Deck is closed never fires even with wild shakes.
+        assertFalse(det.update(false, 0f, 0L))
+        assertFalse(det.update(false, 35f, 120L))
+        assertFalse(det.update(false, -35f, 260L))
+        assertFalse(det.update(false, 35f, 400L))
+        assertFalse(det.update(false, -35f, 540L))
+
+        // Valid 3-reversal rapid shake (>=18 deg, >=110 deg/s, <=900ms).
+        assertFalse(det.update(true, 0f, 1000L))
+        assertFalse(det.update(true, 25f, 1140L)) // 25 deg in 140ms (~178 dps)
+        assertFalse(det.update(true, -25f, 1320L)) // reversal #1
+        assertFalse(det.update(true, 25f, 1500L)) // reversal #2
+        assertTrue(det.update(true, -25f, 1680L)) // reversal #3 -> DISMISS
+
+        // Cooldown (800ms) blocks immediate re-trigger.
+        assertFalse(det.update(true, 0f, 1750L))
+        assertFalse(det.update(true, 25f, 1890L))
+        assertFalse(det.update(true, -25f, 2030L))
+        assertFalse(det.update(true, 25f, 2170L))
+        assertFalse(det.update(true, -25f, 2310L))
+
+        // Slow shake (< 110 deg/s) must NOT dismiss.
+        det.reset()
+        assertFalse(det.update(true, 0f, 5000L))
+        assertFalse(det.update(true, 25f, 5350L)) // ~71 dps
+        assertFalse(det.update(true, -25f, 5950L)) // ~83 dps
+        assertFalse(det.update(true, 25f, 6550L))
+        assertFalse(det.update(true, -25f, 7150L))
+
+        // Small jitter shake (< 18 deg) must NOT dismiss.
+        det.reset()
+        assertFalse(det.update(true, 0f, 8000L))
+        assertFalse(det.update(true, 10f, 8060L))
+        assertFalse(det.update(true, -6f, 8130L))
+        assertFalse(det.update(true, 8f, 8200L))
+        assertFalse(det.update(true, -8f, 8270L))
+
+        // Wrap-around across +/-180 deg works cleanly.
+        det.reset()
+        assertFalse(det.update(true, 175f, 9000L))
+        assertFalse(det.update(true, -160f, 9140L)) // +25 deg wrapped
+        assertFalse(det.update(true, 150f, 9320L)) // -50 deg wrapped -> rev 1
+        assertFalse(det.update(true, -160f, 9500L)) // +50 deg wrapped -> rev 2
+        assertTrue(det.update(true, 150f, 9680L)) // -50 deg wrapped -> rev 3
+
+        // Duplicate timestamps, backwards clock, idle gap, and NaN do not trigger or crash.
+        det.reset()
+        assertFalse(det.update(true, 0f, 10000L))
+        assertFalse(det.update(true, 30f, 10000L))
+        assertFalse(det.update(true, 30f, 9999L))
+        assertFalse(det.update(true, Float.NaN, 10100L))
+        assertFalse(det.update(true, 0f, 12000L))
+        assertFalse(det.update(true, 0.2f, 12050L))
+        assertFalse(det.update(true, 22f, 12180L))
+        assertFalse(det.update(true, 20f, 12220L)) // inside rebound deadband
+        assertFalse(det.update(true, 26f, 12280L)) // continues sweep
+    }
+
+    @Test
+    fun page1HitTestingCoversAll14TilesAndRaycastsCurvedDeckAtMultipleYaws() {
+        assertEquals(CardooInputRouter.DECK_PAGE1_TILE_COUNT, CardooInputRouter.PAGE1_TILES.size)
+        val seenIds = mutableSetOf<Int>()
+        for (tile in CardooInputRouter.PAGE1_TILES) {
+            seenIds += tile.id
+            val cx = (tile.leftPx + tile.rightPx) * 0.5f / CardooInputRouter.DECK_TEX_WIDTH
+            val cy = 1f - ((tile.topPx + tile.bottomPx) * 0.5f / CardooInputRouter.DECK_TEX_HEIGHT)
+            assertEquals("tile ${tile.id} center hit failed", tile.id, CardooInputRouter.hitTestDeckUv(cx, cy, CardooInputRouter.DECK_PAGE_CONTROL))
+            val uvRect = tile.toGlUvRect()
+            assertTrue(uvRect[0] < uvRect[2] && uvRect[1] < uvRect[3])
+            assertNotNull(CardooInputRouter.tileBoundsById(tile.id, CardooInputRouter.DECK_PAGE_CONTROL))
+        }
+        assertEquals(14, seenIds.size)
+
+        // Header / outer bounds / gaps return -1.
+        assertEquals(-1, CardooInputRouter.hitTestDeckUv(0.5f, 0.96f, CardooInputRouter.DECK_PAGE_CONTROL))
+        assertEquals(-1, CardooInputRouter.hitTestDeckUv(-0.1f, 0.5f, CardooInputRouter.DECK_PAGE_CONTROL))
+        assertEquals(-1, CardooInputRouter.hitTestDeckUv(Float.NaN, 0.5f, CardooInputRouter.DECK_PAGE_CONTROL))
+
+        // Page 2 stub exposes navigable Back & Resume tiles (never traps user).
+        for (tile in CardooInputRouter.PAGE2_STUB_TILES) {
+            val cx = (tile.leftPx + tile.rightPx) * 0.5f / CardooInputRouter.DECK_TEX_WIDTH
+            val cy = 1f - ((tile.topPx + tile.bottomPx) * 0.5f / CardooInputRouter.DECK_TEX_HEIGHT)
+            assertEquals(tile.id, CardooInputRouter.hitTestDeckUv(cx, cy, CardooInputRouter.DECK_PAGE_LIBRARY))
+        }
+        assertEquals(CardooInputRouter.PAGE2_STUB_TILES, CardooInputRouter.tilesForPage(CardooInputRouter.DECK_PAGE_LIBRARY))
+        assertNull(CardooInputRouter.tileBoundsById(999, CardooInputRouter.DECK_PAGE_CONTROL))
+
+        // Straight-ahead ray at yaw 0 hits (0.5, 0.5).
+        val center = CardooInputRouter.raycastCurvedDeckUv(0f, 0f, 0f, 0f, 0f, -1f, 0f, 0f, 0f, 0f)
+        assertNotNull(center)
+        assertEquals(0.5f, center!!.first, 1e-3f)
+        assertEquals(0.5f, center.second, 1e-3f)
+
+        // Anchored at yaw +PI/2 (facing +X): ray toward +X hits center (0.5, 0.5).
+        val east = CardooInputRouter.raycastCurvedDeckUv(1f, 2f, 3f, 1f, 0f, 0f, 1f, 2f, 3f, (PI * 0.5).toFloat())
+        assertNotNull(east)
+        assertEquals(0.5f, east!!.first, 1e-3f)
+        assertEquals(0.5f, east.second, 1e-3f)
+
+        // Ray behind deck or above deck misses cleanly.
+        assertNull(CardooInputRouter.raycastCurvedDeckUv(0f, 0f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 0f))
+        assertNull(CardooInputRouter.raycastCurvedDeckUv(0f, 0f, 0f, 0f, 1f, -0.5f, 0f, 0f, 0f, 0f))
+        assertNull(CardooInputRouter.raycastCurvedDeckUv(0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f))
+    }
+
+    @Test
+    fun deckDwellTrackerAndBtDeckKeyRoutingWorkDeterministically() {
+        val dwell = CardooInputRouter.DeckDwellTracker()
+        assertEquals(-1, dwell.update(false, 2, 0L).tileId)
+        assertEquals(-1, dwell.update(true, -1, 0L).tileId)
+        assertEquals(0f, dwell.update(true, 2, 1000L).progress, 1e-4f)
+        assertEquals(0.5f, dwell.update(true, 2, 1600L).progress, 1e-3f)
+        // Switching tile resets dwell.
+        assertEquals(0f, dwell.update(true, 3, 1800L).progress, 1e-4f)
+        // Completing 1200ms fires once and enters 350ms cooldown.
+        val fire = dwell.update(true, 3, 3000L)
+        assertEquals(3, fire.firedTileId)
+        assertEquals(-1, dwell.update(true, 3, 3100L).firedTileId)
+        assertEquals(-1, dwell.update(true, 3, 3500L).firedTileId)
+        // Re-entering after leaving fires again after fresh 1200ms dwell.
+        dwell.update(true, -1, 3600L)
+        dwell.update(true, 3, 3700L)
+        assertEquals(3, dwell.update(true, 3, 4900L).firedTileId)
+        dwell.reset()
+
+        // BT media keys navigate pages & select gazed tile while Deck is open.
+        val deb = CardooInputRouter.CardooKeyDebouncer()
+        assertEquals(
+            CardooInputRouter.CardooCommand.DeckNextPage,
+            deb.routeKeyDown(ChaosPillar.LOOK, CardooInputRouter.KEY_VOLUME_UP, 0, 1000L, deckOpen = true),
+        )
+        assertEquals(
+            CardooInputRouter.CardooCommand.DeckPrevPage,
+            deb.routeKeyDown(ChaosPillar.CINEMA, CardooInputRouter.KEY_VOLUME_DOWN, 0, 1250L, deckOpen = true),
+        )
+        assertEquals(
+            CardooInputRouter.CardooCommand.DeckSelectGazed,
+            deb.routeKeyDown(ChaosPillar.CINEMA, CardooInputRouter.KEY_HEADSETHOOK, 0, 1500L, deckOpen = true),
+        )
+        assertEquals(
+            CardooInputRouter.CardooCommand.DeckSelectGazed,
+            CardooInputRouter.routeKeyDown(ChaosPillar.LOOK, CardooInputRouter.KEY_MEDIA_PLAY, deckOpen = true),
+        )
+        assertEquals(
+            CardooInputRouter.CardooCommand.None,
+            CardooInputRouter.routeKeyDown(ChaosPillar.LOOK, 999, deckOpen = true),
+        )
+        // Toast duration constant matches 1.4s fade curve.
+        assertEquals(1_400L, CardooInputRouter.DECK_TOAST_DURATION_MS)
+        assertEquals(0f, CardooInputRouter.computeFeedbackCueAlpha(CardooInputRouter.DECK_TOAST_DURATION_MS, CardooInputRouter.DECK_TOAST_DURATION_MS), 1e-4f)
     }
 }

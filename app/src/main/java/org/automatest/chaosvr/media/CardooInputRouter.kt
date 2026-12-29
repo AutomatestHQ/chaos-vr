@@ -1,6 +1,13 @@
 // SPDX-License-Identifier: MIT
 package org.automatest.chaosvr.media
 
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.sin
+import kotlin.math.sqrt
+
 /**
  * Pure-Kotlin hands-free input router for CardoO VR Max (mechanical capacitive Action Button
  * + built-in Bluetooth headset media/volume buttons). Keeps all mode/display toggling inside
@@ -32,6 +39,65 @@ object CardooInputRouter {
     const val DIEGETIC_SLOT_EXIT_VR = 4
     const val DIEGETIC_SLOT_COUNT = 5
 
+    // 3D Stereo Control Deck geometry, dwell, nadir-open, and toast constants.
+    const val DECK_DWELL_MS = 1_200L
+    const val DECK_DWELL_COOLDOWN_MS = 350L
+    const val DECK_NADIR_PITCH_DEG = -62f
+    const val DECK_NADIR_EXIT_PITCH_DEG = -55f
+    const val DECK_NADIR_DWELL_MS = 1_200L
+    const val DECK_TOAST_DURATION_MS = 1_400L
+
+    const val DECK_RADIUS_M = 2.4f
+    const val DECK_Y_OFFSET_M = -0.15f
+    const val DECK_ARC_HALF_DEG = 34f
+    const val DECK_ARC_HALF_RAD = (DECK_ARC_HALF_DEG * PI / 180.0).toFloat()
+    // Match 1024x512 (2:1) texture aspect ratio so rendered pixels remain square on the arc.
+    const val DECK_HEIGHT_M = DECK_RADIUS_M * DECK_ARC_HALF_RAD
+    const val DECK_TEX_WIDTH = 1024
+    const val DECK_TEX_HEIGHT = 512
+    const val TOAST_TEX_WIDTH = 512
+    const val TOAST_TEX_HEIGHT = 96
+
+    const val DECK_PAGE_CONTROL = 0
+    const val DECK_PAGE_LIBRARY = 1
+    const val DECK_PAGE_COUNT = 2
+
+    // Page 1 (14 tiles: 4x3 grid + 2 wide bottom tiles).
+    const val DECK_TILE_LOOK = 0
+    const val DECK_TILE_EXPERIENCE = 1
+    const val DECK_TILE_CINEMA = 2
+    const val DECK_TILE_PAGE_LIBRARY = 3
+    const val DECK_TILE_SEEK_BACK = 4
+    const val DECK_TILE_PLAY_PAUSE = 5
+    const val DECK_TILE_SEEK_FWD = 6
+    const val DECK_TILE_TOGGLE_IMMERSIVE = 7
+    const val DECK_TILE_AUTO_WALK = 8
+    const val DECK_TILE_STEREO_MODE = 9
+    const val DECK_TILE_RECLINE = 10
+    const val DECK_TILE_RECENTER = 11
+    const val DECK_TILE_RESUME = 12
+    const val DECK_TILE_EXIT_VR = 13
+    const val DECK_PAGE1_TILE_COUNT = 14
+
+    // Page 2 stub tiles (ready for Cycle 4 library browser without trapping the user).
+    const val DECK_TILE_BACK_PAGE1 = 100
+    const val DECK_TILE_P2_RESUME = 101
+
+    private const val DECK_PAD_X = 24f
+    private const val DECK_GRID_TOP = 84f
+    private const val DECK_GRID_BOTTOM = 488f
+    private const val DECK_GAP = 14f
+    private const val DECK_COLS = 4
+    private const val DECK_ROWS = 4
+
+    const val HEAD_SHAKE_MIN_REVERSALS = 3
+    const val HEAD_SHAKE_MIN_SWING_DEG = 18f
+    const val HEAD_SHAKE_MIN_SPEED_DPS = 110f
+    const val HEAD_SHAKE_WINDOW_MS = 900L
+    const val HEAD_SHAKE_COOLDOWN_MS = 800L
+    private const val HEAD_SHAKE_REBOUND_DEADBAND_DEG = 4f
+    private const val HEAD_SHAKE_IDLE_DEADBAND_DEG = 0.8f
+
     const val MEDIUM_HOLD_MIN_MS = 700L
     const val MEDIUM_HOLD_MAX_MS = 999L
     const val RECENTER_HOLD_MIN_MS = 1_000L
@@ -42,7 +108,7 @@ object CardooInputRouter {
     const val DEFAULT_MIN_KEY_INTERVAL_MS = 180L
     const val DEFAULT_DOUBLE_CLICK_WINDOW_MS = 450L
     const val DEFAULT_CONTACT_BOUNCE_MS = 35L
-    const val FEEDBACK_CUE_DURATION_MS = 1_400L
+    const val FEEDBACK_CUE_DURATION_MS = DECK_TOAST_DURATION_MS
 
     const val CUE_SHAPE_RING = 0
     const val CUE_SHAPE_RIGHT_ARC = 1
@@ -75,6 +141,355 @@ object CardooInputRouter {
         object SeekForward : CardooCommand()
         object SeekBackward : CardooCommand()
         object TogglePlayPause : CardooCommand()
+        object DeckNextPage : CardooCommand()
+        object DeckPrevPage : CardooCommand()
+        object DeckSelectGazed : CardooCommand()
+    }
+
+    data class DeckTileBounds(
+        val id: Int,
+        val page: Int,
+        val leftPx: Float,
+        val topPx: Float,
+        val rightPx: Float,
+        val bottomPx: Float,
+    ) {
+        fun containsPx(px: Float, py: Float): Boolean =
+            px >= leftPx && px <= rightPx && py >= topPx && py <= bottomPx
+
+        fun toGlUvRect(): FloatArray = floatArrayOf(
+            leftPx / DECK_TEX_WIDTH.toFloat(),
+            1f - bottomPx / DECK_TEX_HEIGHT.toFloat(),
+            rightPx / DECK_TEX_WIDTH.toFloat(),
+            1f - topPx / DECK_TEX_HEIGHT.toFloat(),
+        )
+    }
+
+    data class DeckRenderState(
+        val page: Int = DECK_PAGE_CONTROL,
+        val activePillar: ChaosPillar = ChaosPillar.LOOK,
+        val immersiveFullscreen: Boolean = false,
+        val autoWalkEnabled: Boolean = false,
+        val cinemaStereoLabel: String = "2D→3D",
+        val reclineEnabled: Boolean = false,
+        val cinemaPlaying: Boolean = false,
+    )
+
+    data class DeckDwellSnapshot(
+        val tileId: Int,
+        val progress: Float,
+        val firedTileId: Int,
+    )
+
+    val PAGE1_TILES: List<DeckTileBounds> = buildList {
+        val colW = (DECK_TEX_WIDTH - 2f * DECK_PAD_X - (DECK_COLS - 1) * DECK_GAP) / DECK_COLS
+        val rowH = (DECK_GRID_BOTTOM - DECK_GRID_TOP - (DECK_ROWS - 1) * DECK_GAP) / DECK_ROWS
+        fun tile(id: Int, row: Int, col: Int, colSpan: Int = 1): DeckTileBounds {
+            val l = DECK_PAD_X + col * (colW + DECK_GAP)
+            val t = DECK_GRID_TOP + row * (rowH + DECK_GAP)
+            val r = l + colSpan * colW + (colSpan - 1) * DECK_GAP
+            val b = t + rowH
+            return DeckTileBounds(id, DECK_PAGE_CONTROL, l, t, r, b)
+        }
+        add(tile(DECK_TILE_LOOK, 0, 0))
+        add(tile(DECK_TILE_EXPERIENCE, 0, 1))
+        add(tile(DECK_TILE_CINEMA, 0, 2))
+        add(tile(DECK_TILE_PAGE_LIBRARY, 0, 3))
+        add(tile(DECK_TILE_SEEK_BACK, 1, 0))
+        add(tile(DECK_TILE_PLAY_PAUSE, 1, 1))
+        add(tile(DECK_TILE_SEEK_FWD, 1, 2))
+        add(tile(DECK_TILE_TOGGLE_IMMERSIVE, 1, 3))
+        add(tile(DECK_TILE_AUTO_WALK, 2, 0))
+        add(tile(DECK_TILE_STEREO_MODE, 2, 1))
+        add(tile(DECK_TILE_RECLINE, 2, 2))
+        add(tile(DECK_TILE_RECENTER, 2, 3))
+        add(tile(DECK_TILE_RESUME, 3, 0, colSpan = 2))
+        add(tile(DECK_TILE_EXIT_VR, 3, 2, colSpan = 2))
+    }
+
+    val PAGE2_STUB_TILES: List<DeckTileBounds> = buildList {
+        val colW = (DECK_TEX_WIDTH - 2f * DECK_PAD_X - (DECK_COLS - 1) * DECK_GAP) / DECK_COLS
+        val rowH = (DECK_GRID_BOTTOM - DECK_GRID_TOP - (DECK_ROWS - 1) * DECK_GAP) / DECK_ROWS
+        val bottomTop = DECK_GRID_TOP + 3 * (rowH + DECK_GAP)
+        val bottomBtm = bottomTop + rowH
+        val midRight = DECK_PAD_X + 2f * colW + DECK_GAP
+        val rightStart = midRight + DECK_GAP
+        add(DeckTileBounds(DECK_TILE_BACK_PAGE1, DECK_PAGE_LIBRARY, DECK_PAD_X, bottomTop, midRight, bottomBtm))
+        add(DeckTileBounds(DECK_TILE_P2_RESUME, DECK_PAGE_LIBRARY, rightStart, bottomTop, DECK_TEX_WIDTH - DECK_PAD_X, bottomBtm))
+    }
+
+    fun tilesForPage(page: Int): List<DeckTileBounds> =
+        if (page == DECK_PAGE_LIBRARY) PAGE2_STUB_TILES else PAGE1_TILES
+
+    fun tileBoundsById(tileId: Int, page: Int): DeckTileBounds? =
+        tilesForPage(page).firstOrNull { it.id == tileId }
+
+    fun hitTestDeckUv(u: Float, v: Float, page: Int): Int {
+        if (!u.isFinite() || !v.isFinite() || u < 0f || u > 1f || v < 0f || v > 1f) return -1
+        val px = u * DECK_TEX_WIDTH.toFloat()
+        val py = (1f - v) * DECK_TEX_HEIGHT.toFloat()
+        return tilesForPage(page).firstOrNull { it.containsPx(px, py) }?.id ?: -1
+    }
+
+    /**
+     * Exact ray-cylinder intersection against the yaw-anchored curved Control Deck.
+     * Local deck frame places center straight along -Z at radius [radiusM], arc ±[halfArcRad],
+     * height ±[halfHeightM]. Returns (u, v) in [0, 1] (u left->right, v bottom->top) or null.
+     */
+    fun raycastCurvedDeckUv(
+        rayOriginX: Float,
+        rayOriginY: Float,
+        rayOriginZ: Float,
+        rayDirX: Float,
+        rayDirY: Float,
+        rayDirZ: Float,
+        anchorX: Float,
+        anchorY: Float,
+        anchorZ: Float,
+        anchorYawRad: Float,
+        radiusM: Float = DECK_RADIUS_M,
+        halfArcRad: Float = DECK_ARC_HALF_RAD,
+        halfHeightM: Float = DECK_HEIGHT_M * 0.5f,
+    ): Pair<Float, Float>? {
+        val dirLen = sqrt(rayDirX * rayDirX + rayDirY * rayDirY + rayDirZ * rayDirZ)
+        if (!dirLen.isFinite() || dirLen < 1e-5f || radiusM <= 0f || halfArcRad <= 0f || halfHeightM <= 0f) {
+            return null
+        }
+        val dxW = rayDirX / dirLen
+        val dy = rayDirY / dirLen
+        val dzW = rayDirZ / dirLen
+        val oxW = rayOriginX - anchorX
+        val oy = rayOriginY - anchorY
+        val ozW = rayOriginZ - anchorZ
+
+        val cy = cos(anchorYawRad)
+        val sy = sin(anchorYawRad)
+        val ox = oxW * cy + ozW * sy
+        val oz = -oxW * sy + ozW * cy
+        val dx = dxW * cy + dzW * sy
+        val dz = -dxW * sy + dzW * cy
+
+        val a = dx * dx + dz * dz
+        if (a < 1e-6f) return null
+        val b = 2f * (ox * dx + oz * dz)
+        val c = ox * ox + oz * oz - radiusM * radiusM
+        val disc = b * b - 4f * a * c
+        if (disc < 0f) return null
+        val sqrtDisc = sqrt(disc)
+        val t0 = (-b - sqrtDisc) / (2f * a)
+        val t1 = (-b + sqrtDisc) / (2f * a)
+        val t = when {
+            t0 > 0.05f -> t0
+            t1 > 0.05f -> t1
+            else -> return null
+        }
+        val hx = ox + dx * t
+        val hy = oy + dy * t
+        val hz = oz + dz * t
+        if (abs(hy) > halfHeightM) return null
+        val angle = atan2(hx, -hz)
+        if (!angle.isFinite() || abs(angle) > halfArcRad) return null
+        val u = ((angle + halfArcRad) / (2f * halfArcRad)).coerceIn(0f, 1f)
+        val v = ((hy + halfHeightM) / (2f * halfHeightM)).coerceIn(0f, 1f)
+        return u to v
+    }
+
+    /**
+     * Stateful dwell timer for Control Deck tiles. Fires once per continuous dwell of [dwellMs],
+     * resets immediately when gaze changes tiles or leaves, and enforces [cooldownMs] after firing.
+     */
+    class DeckDwellTracker(
+        private val dwellMs: Long = DECK_DWELL_MS,
+        private val cooldownMs: Long = DECK_DWELL_COOLDOWN_MS,
+    ) {
+        private var currentTileId = -1
+        private var dwellStartMs = 0L
+        private var firedForTile = false
+        private var cooldownUntilMs = 0L
+
+        fun update(active: Boolean, tileId: Int, nowMs: Long): DeckDwellSnapshot {
+            if (!active || tileId < 0) {
+                currentTileId = -1
+                dwellStartMs = 0L
+                firedForTile = false
+                return DeckDwellSnapshot(-1, 0f, -1)
+            }
+            if (nowMs < cooldownUntilMs) {
+                currentTileId = tileId
+                dwellStartMs = nowMs
+                return DeckDwellSnapshot(tileId, 0f, -1)
+            }
+            if (tileId != currentTileId || nowMs < dwellStartMs) {
+                currentTileId = tileId
+                dwellStartMs = nowMs
+                firedForTile = false
+                return DeckDwellSnapshot(tileId, 0f, -1)
+            }
+            if (firedForTile) {
+                return DeckDwellSnapshot(tileId, 0f, -1)
+            }
+            val elapsed = (nowMs - dwellStartMs).coerceAtLeast(0L)
+            val progress = (elapsed.toFloat() / dwellMs.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
+            if (elapsed >= dwellMs) {
+                firedForTile = true
+                cooldownUntilMs = nowMs + cooldownMs
+                return DeckDwellSnapshot(tileId, 1f, tileId)
+            }
+            return DeckDwellSnapshot(tileId, progress, -1)
+        }
+
+        fun reset() {
+            currentTileId = -1
+            dwellStartMs = 0L
+            firedForTile = false
+            cooldownUntilMs = 0L
+        }
+    }
+
+    /**
+     * Detects rapid horizontal head-shakes to quickly dismiss the open 3D Control Deck.
+     * Requires >= [minReversals] swings of >= [minSwingDeg] at >= [minSpeedDegPerSec]
+     * occurring within [windowMs], guarded by a [cooldownMs] lockout.
+     */
+    class HeadShakeDismissDetector(
+        private val minReversals: Int = HEAD_SHAKE_MIN_REVERSALS,
+        private val minSwingDeg: Float = HEAD_SHAKE_MIN_SWING_DEG,
+        private val minSpeedDegPerSec: Float = HEAD_SHAKE_MIN_SPEED_DPS,
+        private val windowMs: Long = HEAD_SHAKE_WINDOW_MS,
+        private val cooldownMs: Long = HEAD_SHAKE_COOLDOWN_MS,
+    ) {
+        private var hasSample = false
+        private var lastYawDeg = 0f
+        private var lastSampleMs = 0L
+        private var dir = 0
+        private var legStartMs = 0L
+        private var extremeTimeMs = 0L
+        private var legAccumDeg = 0f
+        private var reboundDeg = 0f
+        private val reversalTimes = ArrayDeque<Long>()
+        private var hasTriggered = false
+        private var lastTriggerMs = 0L
+
+        fun update(active: Boolean, yawDeg: Float, nowMs: Long): Boolean {
+            if (!active || !yawDeg.isFinite()) {
+                resetMotionState()
+                return false
+            }
+            if (!hasSample) {
+                hasSample = true
+                lastYawDeg = yawDeg
+                lastSampleMs = nowMs
+                legStartMs = nowMs
+                extremeTimeMs = nowMs
+                return false
+            }
+            val dtMs = nowMs - lastSampleMs
+            if (dtMs < 0L) {
+                resetMotionState()
+                hasSample = true
+                lastYawDeg = yawDeg
+                lastSampleMs = nowMs
+                legStartMs = nowMs
+                extremeTimeMs = nowMs
+                return false
+            }
+            if (dtMs == 0L) return false
+            if (dtMs > windowMs) {
+                resetMotionState()
+                hasSample = true
+                lastYawDeg = yawDeg
+                lastSampleMs = nowMs
+                legStartMs = nowMs
+                extremeTimeMs = nowMs
+                return false
+            }
+
+            val dy = wrapYawDeltaDeg(yawDeg - lastYawDeg)
+            lastYawDeg = yawDeg
+            lastSampleMs = nowMs
+
+            if (hasTriggered && (nowMs - lastTriggerMs) in 0L until cooldownMs) {
+                return false
+            }
+
+            if (dir == 0) {
+                if (abs(dy) < HEAD_SHAKE_IDLE_DEADBAND_DEG) {
+                    legStartMs = nowMs
+                    extremeTimeMs = nowMs
+                    return false
+                }
+                dir = if (dy > 0f) 1 else -1
+                legAccumDeg = dy
+                reboundDeg = 0f
+                extremeTimeMs = nowMs
+                return false
+            }
+
+            if (dy * dir >= 0f) {
+                // Continuing in active sweep direction.
+                legAccumDeg += dy
+                if (abs(dy) >= HEAD_SHAKE_IDLE_DEADBAND_DEG * 0.5f) {
+                    extremeTimeMs = nowMs
+                }
+                reboundDeg = 0f
+                return false
+            }
+
+            // Moving opposite to active sweep; wait past noise deadband before counting reversal.
+            reboundDeg += abs(dy)
+            if (reboundDeg < HEAD_SHAKE_REBOUND_DEADBAND_DEG) {
+                return false
+            }
+
+            val completedDeg = abs(legAccumDeg)
+            val completedDtMs = (extremeTimeMs - legStartMs).coerceAtLeast(1L)
+            val completedSpeed = completedDeg * 1_000f / completedDtMs.toFloat()
+
+            val newDir = -dir
+            val carried = reboundDeg * newDir.toFloat()
+            legStartMs = extremeTimeMs
+            extremeTimeMs = nowMs
+            dir = newDir
+            legAccumDeg = carried
+            reboundDeg = 0f
+
+            if (completedDeg >= minSwingDeg && completedSpeed >= minSpeedDegPerSec) {
+                reversalTimes.addLast(nowMs)
+                while (reversalTimes.isNotEmpty() && nowMs - reversalTimes.first() > windowMs) {
+                    reversalTimes.removeFirst()
+                }
+                if (reversalTimes.size >= minReversals) {
+                    hasTriggered = true
+                    lastTriggerMs = nowMs
+                    resetMotionState()
+                    return true
+                }
+            }
+            return false
+        }
+
+        private fun resetMotionState() {
+            hasSample = false
+            dir = 0
+            legStartMs = 0L
+            extremeTimeMs = 0L
+            legAccumDeg = 0f
+            reboundDeg = 0f
+            reversalTimes.clear()
+        }
+
+        fun reset() {
+            resetMotionState()
+            hasTriggered = false
+            lastTriggerMs = 0L
+        }
+    }
+
+    fun wrapYawDeltaDeg(deltaDeg: Float): Float {
+        var d = deltaDeg
+        while (d > 180f) d -= 360f
+        while (d <= -180f) d += 360f
+        return d
     }
 
     /**
@@ -96,9 +511,10 @@ object CardooInputRouter {
             keyCode: Int,
             repeatCount: Int,
             nowMs: Long,
+            deckOpen: Boolean = false,
         ): CardooCommand {
             if (repeatCount > 0) return CardooCommand.None
-            if (keyCode == KEY_HEADSETHOOK) {
+            if (!deckOpen && keyCode == KEY_HEADSETHOOK) {
                 if (hasHeadsetHook) {
                     val dtHook = nowMs - lastHeadsetHookMs
                     if (dtHook in 0L until contactBounceMs) {
@@ -124,8 +540,12 @@ object CardooInputRouter {
             if (hasAccepted && (nowMs - lastAcceptedMs) in 0L until minKeyIntervalMs) {
                 return CardooCommand.None
             }
-            val cmd = CardooInputRouter.routeKeyDown(pillar, keyCode)
+            val cmd = CardooInputRouter.routeKeyDown(pillar, keyCode, deckOpen)
             if (cmd != CardooCommand.None) {
+                if (deckOpen) {
+                    hasHeadsetHook = false
+                    lastHeadsetHookMs = 0L
+                }
                 hasAccepted = true
                 lastAcceptedMs = nowMs
             }
@@ -147,8 +567,9 @@ object CardooInputRouter {
     )
 
     /**
-     * Opt-in look-straight-down 2s nadir dwell tracker for CardoO headsets with stiff buttons.
-     * Fires once per dive and cancels cleanly upon exiting nadir hysteresis band.
+     * Look-straight-down nadir dwell tracker (used both for default 1.2s Control Deck open
+     * at -62°/-55° and opt-in 2s gaze-recenter at -65°/-58°). Fires once per dive and cancels
+     * cleanly upon exiting the nadir hysteresis band.
      */
     class GazeRecenterDwellTracker(
         private val enterPitchDeg: Float = GAZE_RECENTER_PITCH_DEG,
@@ -179,6 +600,10 @@ object CardooInputRouter {
                 }
                 return GazeRecenterSnapshot(false, 0f, false)
             }
+            if (nowMs < dwellStartMs) {
+                dwellStartMs = nowMs
+                return GazeRecenterSnapshot(true, 0f, false)
+            }
             val elapsed = (nowMs - dwellStartMs).coerceAtLeast(0L)
             val progress = (elapsed.toFloat() / dwellMs.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
             if (elapsed >= dwellMs) {
@@ -197,8 +622,8 @@ object CardooInputRouter {
     }
 
     /**
-     * Smooth peripheral cue opacity curve (0f..1f) that decays strictly to 0f at durationMs
-     * so VR stays 100% zero-HUD after confirmation.
+     * Smooth peripheral cue / HUD toast opacity curve (0f..1f) that decays strictly to 0f at
+     * durationMs so VR stays 100% zero-HUD after confirmation.
      */
     fun computeFeedbackCueAlpha(
         elapsedMs: Long,
@@ -215,30 +640,44 @@ object CardooInputRouter {
         }
     }
 
-    fun routeKeyDown(pillar: ChaosPillar, keyCode: Int): CardooCommand = when (keyCode) {
-        KEY_MEDIA_PLAY_PAUSE, KEY_HEADSETHOOK, KEY_DPAD_CENTER -> CardooCommand.ToggleDiegeticMenu
-        KEY_VOLUME_UP, KEY_MEDIA_NEXT -> when (pillar) {
-            ChaosPillar.LOOK -> CardooCommand.CycleHotbar
-            ChaosPillar.EXPERIENCE, ChaosPillar.CINEMA -> CardooCommand.NextItem
+    fun routeKeyDown(pillar: ChaosPillar, keyCode: Int): CardooCommand =
+        routeKeyDown(pillar, keyCode, deckOpen = false)
+
+    fun routeKeyDown(pillar: ChaosPillar, keyCode: Int, deckOpen: Boolean): CardooCommand {
+        if (deckOpen) {
+            return when (keyCode) {
+                KEY_VOLUME_UP, KEY_MEDIA_NEXT, KEY_DPAD_RIGHT, KEY_MEDIA_FAST_FORWARD -> CardooCommand.DeckNextPage
+                KEY_VOLUME_DOWN, KEY_MEDIA_PREVIOUS, KEY_DPAD_LEFT, KEY_MEDIA_REWIND -> CardooCommand.DeckPrevPage
+                KEY_MEDIA_PLAY_PAUSE, KEY_MEDIA_PLAY, KEY_MEDIA_PAUSE, KEY_HEADSETHOOK, KEY_DPAD_CENTER, KEY_SPACE ->
+                    CardooCommand.DeckSelectGazed
+                else -> CardooCommand.None
+            }
         }
-        KEY_VOLUME_DOWN, KEY_MEDIA_PREVIOUS -> when (pillar) {
-            ChaosPillar.LOOK -> CardooCommand.BuildOrWalkPulse
-            ChaosPillar.CINEMA -> CardooCommand.CycleStereoMode
-            ChaosPillar.EXPERIENCE -> CardooCommand.PrevItemOrSurround
+        return when (keyCode) {
+            KEY_MEDIA_PLAY_PAUSE, KEY_HEADSETHOOK, KEY_DPAD_CENTER -> CardooCommand.ToggleDiegeticMenu
+            KEY_VOLUME_UP, KEY_MEDIA_NEXT -> when (pillar) {
+                ChaosPillar.LOOK -> CardooCommand.CycleHotbar
+                ChaosPillar.EXPERIENCE, ChaosPillar.CINEMA -> CardooCommand.NextItem
+            }
+            KEY_VOLUME_DOWN, KEY_MEDIA_PREVIOUS -> when (pillar) {
+                ChaosPillar.LOOK -> CardooCommand.BuildOrWalkPulse
+                ChaosPillar.CINEMA -> CardooCommand.CycleStereoMode
+                ChaosPillar.EXPERIENCE -> CardooCommand.PrevItemOrSurround
+            }
+            KEY_MEDIA_FAST_FORWARD, KEY_DPAD_RIGHT -> when (pillar) {
+                ChaosPillar.CINEMA, ChaosPillar.EXPERIENCE -> CardooCommand.SeekForward
+                ChaosPillar.LOOK -> CardooCommand.None
+            }
+            KEY_MEDIA_REWIND, KEY_DPAD_LEFT -> when (pillar) {
+                ChaosPillar.CINEMA, ChaosPillar.EXPERIENCE -> CardooCommand.SeekBackward
+                ChaosPillar.LOOK -> CardooCommand.None
+            }
+            KEY_MEDIA_PLAY, KEY_MEDIA_PAUSE, KEY_SPACE -> when (pillar) {
+                ChaosPillar.CINEMA, ChaosPillar.EXPERIENCE -> CardooCommand.TogglePlayPause
+                ChaosPillar.LOOK -> CardooCommand.None
+            }
+            else -> CardooCommand.None
         }
-        KEY_MEDIA_FAST_FORWARD, KEY_DPAD_RIGHT -> when (pillar) {
-            ChaosPillar.CINEMA, ChaosPillar.EXPERIENCE -> CardooCommand.SeekForward
-            ChaosPillar.LOOK -> CardooCommand.None
-        }
-        KEY_MEDIA_REWIND, KEY_DPAD_LEFT -> when (pillar) {
-            ChaosPillar.CINEMA, ChaosPillar.EXPERIENCE -> CardooCommand.SeekBackward
-            ChaosPillar.LOOK -> CardooCommand.None
-        }
-        KEY_MEDIA_PLAY, KEY_MEDIA_PAUSE, KEY_SPACE -> when (pillar) {
-            ChaosPillar.CINEMA, ChaosPillar.EXPERIENCE -> CardooCommand.TogglePlayPause
-            ChaosPillar.LOOK -> CardooCommand.None
-        }
-        else -> CardooCommand.None
     }
 
     fun routeKeyLongPress(pillar: ChaosPillar, keyCode: Int): CardooCommand {
