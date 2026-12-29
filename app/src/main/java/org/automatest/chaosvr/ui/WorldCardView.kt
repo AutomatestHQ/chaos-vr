@@ -12,6 +12,7 @@ import android.graphics.Shader
 import android.view.View
 import org.automatest.chaosvr.gl.WorldBadgeKind
 import org.automatest.chaosvr.gl.WorldTheme
+import org.automatest.chaosvr.ui.caliber.CaliberVrMotion
 
 /**
  * Chunky kid-friendly illustrated world card (>= 76dp tall, 20dp rounded corners)
@@ -52,7 +53,7 @@ class WorldCardView(
         isFocusable = true
         contentDescription = "world_card_${theme.slug}"
         minimumWidth = (146f * density).toInt()
-        minimumHeight = (82f * density).toInt()
+        minimumHeight = (CaliberVrMotion.FittsHitTargetGuard.enforceAndroidDp(82f) * density).toInt()
         setOnClickListener { onSelected(theme) }
     }
 
