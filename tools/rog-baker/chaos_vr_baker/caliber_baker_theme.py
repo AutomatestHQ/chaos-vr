@@ -122,13 +122,16 @@ def concentric_outer_radius(inner_radius: float, padding: float) -> float:
 
 
 def rubber_band_offset(distance: float, span: float, c: float = RUBBER_BAND_COEFFICIENT) -> float:
-    """Compute d' = (c * d * R) / (d + c * R), preserving sign."""
+    """Compute overflow-safe d' = sign(d) * r / (1 + r / |d|), where r = c * span."""
     if not (math.isfinite(distance) and math.isfinite(span) and math.isfinite(c)):
         return 0.0
     if span <= 0.0 or c <= 0.0 or distance == 0.0:
         return 0.0
     mag = abs(distance)
-    damped = (c * mag * span) / (mag + c * span)
+    r = c * span
+    if r <= 0.0 or not math.isfinite(r) or mag <= 0.0:
+        return 0.0
+    damped = r / (1.0 + r / mag)
     return -damped if distance < 0.0 else damped
 
 
@@ -139,8 +142,12 @@ def frequency_zero_ms(requested_ms: int, *, high_frequency: bool = False, reduce
     return requested_ms
 
 
-def enforce_desktop_hit_target_px(requested_px: int) -> int:
+def enforce_desktop_hit_target_px(requested_px: int | float) -> int:
     """Enforce Desktop Fitts hit-target floor of 36px."""
+    if isinstance(requested_px, bool):
+        return DESKTOP_MIN_HIT_TARGET_PX
+    if not isinstance(requested_px, (int, float)) or not math.isfinite(requested_px):
+        return DESKTOP_MIN_HIT_TARGET_PX
     return max(DESKTOP_MIN_HIT_TARGET_PX, int(requested_px))
 
 
@@ -155,9 +162,9 @@ def within_doherty_budget(feedback_ms: int, settle_ms: int) -> bool:
     return 0 <= feedback_ms <= SYNC_FEEDBACK_MAX_MS and feedback_ms <= settle_ms <= TOTAL_SETTLE_MAX_MS
 
 
-def build_dev_tuner_config(production_enabled: bool = PRODUCTION_TUNER_ENABLED) -> dict[str, object] | None:
+def build_dev_tuner_config(is_production: bool = True) -> dict[str, object] | None:
     """Return spatial spring dev-tuner configuration only outside production builds."""
-    if not production_enabled:
+    if is_production:
         return None
     return {
         "enabled": True,

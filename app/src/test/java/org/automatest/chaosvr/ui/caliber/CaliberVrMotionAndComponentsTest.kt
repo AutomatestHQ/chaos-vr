@@ -101,6 +101,9 @@ class CaliberVrMotionAndComponentsTest {
         assertEquals(0f, CaliberVrMotion.RubberBandBoundary.dampedDisplacement(Float.NaN, r), 0.0001f)
         assertEquals(0f, CaliberVrMotion.RubberBandBoundary.dampedDisplacement(d, Float.POSITIVE_INFINITY), 0.0001f)
         assertEquals(0f, CaliberVrMotion.RubberBandBoundary.dampedDisplacement(d, r, Float.NaN), 0.0001f)
+        assertEquals(0.55f * r, CaliberVrMotion.RubberBandBoundary.dampedDisplacement(1e37f, r), 0.001f)
+        assertEquals(-0.55f * r, CaliberVrMotion.RubberBandBoundary.dampedDisplacement(-1e37f, r), 0.001f)
+        assertEquals(0f, CaliberVrMotion.RubberBandBoundary.dampedDisplacement(d, 1e30f, 1e20f), 0.0001f)
 
         assertEquals(260, CaliberVrMotion.MaskedDirectionalReveal.durationMs(CaliberVrMotion.RevealDirection.START, false))
         assertEquals(260, CaliberVrMotion.MaskedDirectionalReveal.durationMs(CaliberVrMotion.RevealDirection.END, false))
@@ -123,7 +126,7 @@ class CaliberVrMotionAndComponentsTest {
         assertEquals(48f, CaliberVrMotion.FittsHitTargetGuard.enforceAndroidDp(32f), 0.0001f)
         assertEquals(48f, CaliberVrMotion.FittsHitTargetGuard.enforceAndroidDp(Float.NaN), 0.0001f)
         assertEquals(64f, CaliberVrMotion.FittsHitTargetGuard.enforceAndroidDp(64f), 0.0001f)
-        assertEquals(44f, CaliberVrMotion.FittsHitTargetGuard.IOS_MIN_PT, 0.0001f)
+        assertEquals(48f, CaliberVrMotion.FittsHitTargetGuard.IOS_MIN_PT, 0.0001f)
         assertEquals(40f, CaliberVrMotion.FittsHitTargetGuard.WEB_MIN_PX, 0.0001f)
         assertEquals(36f, CaliberVrMotion.FittsHitTargetGuard.DESKTOP_MIN_PX, 0.0001f)
 

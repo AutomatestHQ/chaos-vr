@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: MIT
-"""Pure-stdlib 256x256 RGBA scanline rasterizer for the Chaos VR Green Lantern + Voxel Emerald crest."""
+"""Pure-stdlib RGBA scanline rasterizer for the Chaos VR Green Lantern + Voxel Emerald crest.
+
+Uses 1-sample center-point even-odd scanline fill intended for crisp icon fidelity at >= 32px.
+"""
 from __future__ import annotations
 
 import math
@@ -10,6 +13,7 @@ from pathlib import Path
 
 CANVAS_DP = 108.0
 DEFAULT_SIZE = 256
+MAX_SIZE = 2048
 SAFE_VIEWPORT_MIN_DP = 18.0
 SAFE_VIEWPORT_MAX_DP = 90.0
 
@@ -43,7 +47,7 @@ GREEN_LANTERN_PATHS: tuple[tuple[str, str], ...] = (
     ),
 )
 
-_NUM_RE = re.compile(r"[-+]?\d*\.?\d+")
+_TOKEN_RE = re.compile(r"[A-Za-z]|[-+]?(?:\d*\.\d+|\d+)(?:[eE][-+]?\d+)?")
 
 
 def _hex_to_rgba(color_hex: str) -> bytes:
@@ -54,14 +58,43 @@ def _hex_to_rgba(color_hex: str) -> bytes:
 
 
 def _parse_subpaths(path_data: str) -> list[list[tuple[float, float]]]:
+    tokens = _TOKEN_RE.findall(path_data)
+    if not tokens:
+        raise ValueError("empty SVG path data")
     polys: list[list[tuple[float, float]]] = []
-    for chunk in path_data.split("M"):
-        chunk = chunk.strip()
-        if not chunk:
+    current: list[tuple[float, float]] = []
+    cmd = ""
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok.isalpha():
+            if tok not in ("M", "L", "Z"):
+                raise ValueError(f"unsupported SVG path command: {tok!r}")
+            cmd = tok
+            i += 1
+            if cmd == "Z":
+                if len(current) < 3:
+                    raise ValueError("subpath has fewer than 3 vertices")
+                polys.append(current)
+                current = []
+                cmd = ""
+            elif cmd == "M" and current:
+                if len(current) < 3:
+                    raise ValueError("subpath has fewer than 3 vertices")
+                polys.append(current)
+                current = []
             continue
-        nums = [float(tok) for tok in _NUM_RE.findall(chunk)]
-        if len(nums) >= 6 and len(nums) % 2 == 0:
-            polys.append([(nums[i], nums[i + 1]) for i in range(0, len(nums), 2)])
+        if cmd not in ("M", "L"):
+            raise ValueError(f"unexpected coordinate under command {cmd!r}")
+        if i + 1 >= len(tokens) or tokens[i + 1].isalpha():
+            raise ValueError(f"odd-length coordinate tuple for command {cmd!r}")
+        current.append((float(tokens[i]), float(tokens[i + 1])))
+        cmd = "L"
+        i += 2
+    if current:
+        if len(current) < 3:
+            raise ValueError("subpath has fewer than 3 vertices")
+        polys.append(current)
     return polys
 
 
@@ -83,9 +116,9 @@ def rasterize_rgba(
     viewport_min: float = SAFE_VIEWPORT_MIN_DP,
     viewport_max: float = SAFE_VIEWPORT_MAX_DP,
 ) -> bytes:
-    """Rasterize the Green Lantern + Voxel Emerald crest via even-odd scanline spans."""
-    if size <= 0:
-        raise ValueError(f"size must be positive, got {size}")
+    """Rasterize the crest via 1-sample center-point even-odd scanlines (fidelity target >= 32px)."""
+    if isinstance(size, bool) or not isinstance(size, int) or size <= 0 or size > MAX_SIZE:
+        raise ValueError(f"size must be an int in 1..{MAX_SIZE}, got {size!r}")
     if viewport_max <= viewport_min:
         raise ValueError("viewport_max must exceed viewport_min")
 
@@ -172,10 +205,14 @@ def encode_ico_bytes(sizes: tuple[int, ...] = (16, 32, 48, 256)) -> bytes:
     """Encode multi-resolution PNG-backed Windows .ico bytes (pure stdlib)."""
     if not sizes:
         raise ValueError("sizes must be non-empty")
+    seen: set[int] = set()
     blobs: list[tuple[int, bytes]] = []
     for sz in sizes:
-        if sz <= 0 or sz > 256:
-            raise ValueError(f"ICO size must be in 1..256, got {sz}")
+        if isinstance(sz, bool) or not isinstance(sz, int) or sz <= 0 or sz > 256:
+            raise ValueError(f"ICO size must be an int in 1..256, got {sz!r}")
+        if sz in seen:
+            raise ValueError(f"duplicate ICO size: {sz}")
+        seen.add(sz)
         blobs.append((sz, encode_png_bytes(rasterize_rgba(sz), sz)))
     header = struct.pack("<HHH", 0, 1, len(blobs))
     offset = 6 + 16 * len(blobs)

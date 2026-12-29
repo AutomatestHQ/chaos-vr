@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -104,6 +105,23 @@ def _max_path_radius_dp(xml_path: Path) -> float:
     return max_r
 
 
+def _read_png_chunks(raw: bytes) -> dict[bytes, list[bytes]]:
+    if raw[:8] != b"\x89PNG\r\n\x1a\n":
+        raise AssertionError("invalid PNG signature")
+    chunks: dict[bytes, list[bytes]] = {}
+    pos = 8
+    while pos < len(raw):
+        length = struct.unpack(">I", raw[pos:pos + 4])[0]
+        ctype = raw[pos + 4:pos + 8]
+        data = raw[pos + 8:pos + 8 + length]
+        crc = struct.unpack(">I", raw[pos + 8 + length:pos + 12 + length])[0]
+        if (zlib.crc32(ctype + data) & 0xFFFFFFFF) != crc:
+            raise AssertionError(f"PNG CRC mismatch in chunk {ctype!r}")
+        chunks.setdefault(ctype, []).append(data)
+        pos += 12 + length
+    return chunks
+
+
 class GreenLanternIconAndCaliberV21Test(unittest.TestCase):
     def test_android_drawables_match_green_lantern_crest_and_safe_zone(self) -> None:
         bg_path = ROOT / "app/src/main/res/drawable/ic_launcher_background.xml"
@@ -152,15 +170,38 @@ class GreenLanternIconAndCaliberV21Test(unittest.TestCase):
     def test_ios_appicon_matrix_and_swiftui_caliber_kit(self) -> None:
         contents_path = ROOT / "ios-player/ChaosVR/Resources/Assets.xcassets/AppIcon.appiconset/Contents.json"
         data = json.loads(contents_path.read_text(encoding="utf-8"))
-        self.assertEqual(data["properties"]["backgroundColor"], "#FFFFFF")
-        self.assertTrue(data["properties"]["opaque"])
-        sizes = {img["size"] for img in data["images"]}
-        for req in ("20x20", "29x29", "40x40", "60x60", "76x76", "83.5x83.5", "1024x1024"):
-            self.assertIn(req, sizes)
-        self.assertEqual(
-            set(data["properties"]["emblemPalette"]),
-            {"#FFFFFF", "#526378", "#00335C", "#3C8527", "#4ADE32"},
-        )
+        self.assertNotIn("properties", data)
+        self.assertEqual(data["info"], {"author": "xcode", "version": 1})
+        self.assertEqual(len(data["images"]), 1)
+        entry = data["images"][0]
+        self.assertEqual(entry["idiom"], "universal")
+        self.assertEqual(entry["platform"], "ios")
+        self.assertEqual(entry["size"], "1024x1024")
+        self.assertEqual(entry["filename"], "AppIcon-1024x1024.png")
+
+        expected_palette = {"#FFFFFF", "#526378", "#00335C", "#3C8527", "#4ADE32"}
+        for img in data["images"]:
+            png_path = contents_path.parent / img["filename"]
+            self.assertTrue(png_path.is_file(), f"missing AppIcon asset {png_path}")
+            chunks = _read_png_chunks(png_path.read_bytes())
+            w, h, bit_depth, color_type, comp, flt, interlace = struct.unpack(">IIBBBBB", chunks[b"IHDR"][0])
+            self.assertEqual((w, h, bit_depth, comp, flt, interlace), (1024, 1024, 8, 0, 0, 0))
+            self.assertIn(color_type, (2, 6))
+            raw_scan = zlib.decompress(b"".join(chunks[b"IDAT"]))
+            bpp = 4 if color_type == 6 else 3
+            stride = w * bpp
+            self.assertEqual(len(raw_scan), h * (stride + 1))
+            seen_hex: set[str] = set()
+            for row in range(h):
+                row_start = row * (stride + 1)
+                self.assertEqual(raw_scan[row_start], 0)
+                pixels = raw_scan[row_start + 1:row_start + 1 + stride]
+                for x in range(0, stride, bpp):
+                    if bpp == 4:
+                        self.assertEqual(pixels[x + 3], 255)
+                    seen_hex.add(f"#{pixels[x]:02X}{pixels[x + 1]:02X}{pixels[x + 2]:02X}")
+            self.assertNotIn("#" + "005596", seen_hex)
+            self.assertEqual(seen_hex, expected_palette)
 
         swift_text = (ROOT / "ios-player/ChaosVR/UI/Caliber/CaliberVrKit.swift").read_text(encoding="utf-8")
         for law in REQUIRED_LAWS:
@@ -173,7 +214,16 @@ class GreenLanternIconAndCaliberV21Test(unittest.TestCase):
             "caDisableMinimumFrameDurationOnPhone = true",
             ".matchedGeometryEffect(",
             "UIAccessibility.isReduceMotionEnabled",
-            "44.0",
+            "@MainActor",
+            "focusRingPt",
+            "response: 0.276",
+            "requestedMs = (self == .sharedModalSheet) ? 300 : 180",
+            "caliberStateChrome(",
+            ".disabled(state == .disabled || state == .loading)",
+            "onDismiss",
+            "Color(caliberHex: CaliberVrTokens.darkBgL0Hex)",
+            "placeholder: String",
+            "48.0",
             "#3C8527",
             "#4ADE32",
             "#1E293B",
@@ -181,11 +231,14 @@ class GreenLanternIconAndCaliberV21Test(unittest.TestCase):
             "productionTunerEnabled = false",
         ):
             self.assertIn(token, swift_text)
+        self.assertEqual(swift_text.count(".caliberStateChrome("), 12)
+        self.assertNotIn("TextField(label,", swift_text)
 
     def test_rog_baker_theme_and_tuner_strip(self) -> None:
         self.assertFalse(caliber_baker_theme.PRODUCTION_TUNER_ENABLED)
         self.assertIsNone(caliber_baker_theme.build_dev_tuner_config())
-        self.assertIsNotNone(caliber_baker_theme.build_dev_tuner_config(production_enabled=True))
+        self.assertIsNone(caliber_baker_theme.build_dev_tuner_config(is_production=True))
+        self.assertIsNotNone(caliber_baker_theme.build_dev_tuner_config(is_production=False))
         self.assertEqual(caliber_baker_theme.MOTION_AND_UX_LAWS, REQUIRED_LAWS)
         self.assertEqual(caliber_baker_theme.COMPONENT_STATES, REQUIRED_STATES)
         self.assertEqual(caliber_baker_theme.COMPONENT_NAMES, REQUIRED_COMPONENTS)
@@ -207,7 +260,19 @@ class GreenLanternIconAndCaliberV21Test(unittest.TestCase):
             (0.55 * 100.0 * 200.0) / (100.0 + 0.55 * 200.0),
             places=6,
         )
+        self.assertAlmostEqual(caliber_baker_theme.rubber_band_offset(1e200, 200.0), 110.0, places=6)
+        self.assertAlmostEqual(caliber_baker_theme.rubber_band_offset(-1e200, 200.0), -110.0, places=6)
+        self.assertAlmostEqual(caliber_baker_theme.rubber_band_offset(100.0, 1e200), 100.0, places=6)
+        self.assertEqual(caliber_baker_theme.rubber_band_offset(math.nan, 200.0), 0.0)
+        self.assertEqual(caliber_baker_theme.rubber_band_offset(math.inf, 200.0), 0.0)
+        self.assertEqual(caliber_baker_theme.rubber_band_offset(100.0, 1e308, 1e308), 0.0)
         self.assertEqual(caliber_baker_theme.enforce_desktop_hit_target_px(20), 36)
+        self.assertEqual(caliber_baker_theme.enforce_desktop_hit_target_px(True), 36)
+        self.assertEqual(caliber_baker_theme.enforce_desktop_hit_target_px(False), 36)
+        self.assertEqual(caliber_baker_theme.enforce_desktop_hit_target_px(math.nan), 36)
+        self.assertEqual(caliber_baker_theme.enforce_desktop_hit_target_px(math.inf), 36)
+        self.assertEqual(caliber_baker_theme.enforce_desktop_hit_target_px(-math.inf), 36)
+        self.assertEqual(caliber_baker_theme.enforce_desktop_hit_target_px(44), 44)
         self.assertTrue(caliber_baker_theme.within_doherty_budget(100, 400))
         self.assertFalse(caliber_baker_theme.within_doherty_budget(120, 400))
         with self.assertRaises(ValueError):
@@ -215,6 +280,16 @@ class GreenLanternIconAndCaliberV21Test(unittest.TestCase):
 
     def test_rasterizer_produces_exact_palette_and_valid_png_ico(self) -> None:
         self.assertLessEqual(cvr_green_lantern_icon_rasterizer.max_vertex_radius_dp(), 25.0)
+        self.assertEqual(cvr_green_lantern_icon_rasterizer.MAX_SIZE, 2048)
+        with self.assertRaises(ValueError):
+            cvr_green_lantern_icon_rasterizer.rasterize_rgba(2049)
+        with self.assertRaises(ValueError):
+            cvr_green_lantern_icon_rasterizer.rasterize_rgba(True)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            cvr_green_lantern_icon_rasterizer.encode_ico_bytes((16, 16, 32))
+        for bad_path in ("M0,0 H10 V10 Z", "M0,0 Q1,1 2,2 Z", "M0,0 L10,10 L5", ""):
+            with self.assertRaises(ValueError):
+                cvr_green_lantern_icon_rasterizer._parse_subpaths(bad_path)
         rgba = cvr_green_lantern_icon_rasterizer.rasterize_rgba(256)
         self.assertEqual(len(rgba), 256 * 256 * 4)
         dist = cvr_green_lantern_icon_rasterizer.color_distribution(rgba, 256)

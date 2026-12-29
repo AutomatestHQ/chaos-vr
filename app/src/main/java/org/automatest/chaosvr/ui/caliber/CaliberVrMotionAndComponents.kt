@@ -119,7 +119,7 @@ object CaliberVrMotion {
             if (reduceMotion) 0 else DURATION_MS
     }
 
-    /** [14] RubberBandBoundary: d' = (c * d * R) / (d + c * R), c = 0.55. */
+    /** [14] RubberBandBoundary: overflow-safe d' = sign(d) * r / (1 + r / |d|), r = c * R, c = 0.55. */
     object RubberBandBoundary {
         const val COEFFICIENT = 0.55f
 
@@ -131,7 +131,9 @@ object CaliberVrMotion {
             if (!distance.isFinite() || !range.isFinite() || !coefficient.isFinite()) return 0f
             if (range <= 0f || coefficient <= 0f || distance == 0f) return 0f
             val mag = abs(distance)
-            val damped = (coefficient * mag * range) / (mag + coefficient * range)
+            val r = coefficient * range
+            if (r <= 0f || !r.isFinite() || mag <= 0f) return 0f
+            val damped = r / (1f + r / mag)
             return if (distance < 0f) -damped else damped
         }
     }
@@ -175,10 +177,10 @@ object CaliberVrMotion {
         }
     }
 
-    /** [18] FittsHitTargetGuard: platform minimum hit targets (48dp Android / 44pt iOS / 40px Web / 36px Desktop). */
+    /** [18] FittsHitTargetGuard: platform minimum hit targets (48dp Android / 48pt iOS house >= 44pt HIG / 40px Web / 36px Desktop). */
     object FittsHitTargetGuard {
         const val ANDROID_MIN_DP = 48f
-        const val IOS_MIN_PT = 44f
+        const val IOS_MIN_PT = 48f
         const val WEB_MIN_PX = 40f
         const val DESKTOP_MIN_PX = 36f
 
