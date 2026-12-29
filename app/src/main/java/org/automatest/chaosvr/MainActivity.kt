@@ -41,7 +41,9 @@ import org.automatest.chaosvr.media.DownloadProgressFormatter
 import org.automatest.chaosvr.media.DownloadProgressSnapshot
 import org.automatest.chaosvr.media.ExperienceCatalog
 import org.automatest.chaosvr.media.LocalMovieItem
+import org.automatest.chaosvr.media.MediaPlaybackPolicy
 import org.automatest.chaosvr.media.PinnedHttpsMediaDataSource
+import org.automatest.chaosvr.media.PlaybackStreamMode
 import org.automatest.chaosvr.media.SubtitleFormat
 import org.automatest.chaosvr.media.SubtitleTrackEngine
 import org.automatest.chaosvr.media.UniversalMediaFormatRegistry
@@ -1312,7 +1314,9 @@ class MainActivity : Activity() {
     private fun stopActiveMediaPlayback() {
         persistCurrentMovieResume()
         clearPendingScrub()
+        handler.removeCallbacks(subtitleTickRunnable)
         session.setActiveCinemaMediaKey(null)
+        resetCinemaMediaExtras()
         playbackEpoch.incrementAndGet()
         if (::moviePlayer.isInitialized) {
             moviePlayer.looping = false
@@ -1753,9 +1757,11 @@ class MainActivity : Activity() {
         }
         session.setCinemaStereoMode(item.stereoMode)
         session.setActiveCinemaMediaKey(if (isMovie) item.filename else null)
+        val hdrPolicy = MediaPlaybackPolicy.resolveHdrPolicy(Build.VERSION.SDK_INT, item.hdrFormat)
+        val startMode = MediaPlaybackPolicy.initialStreamMode(item.recommendedMode, hdrPolicy)
         resetCinemaMediaExtras(
             remoteItem = item,
-            metadataRotationDeg = item.rotationDeg,
+            metadataRotationDeg = if (startMode == PlaybackStreamMode.TRANSCODE) 0 else item.rotationDeg,
             audioLabel = item.audioTracks.firstOrNull()?.displayLabel() ?: "AUTO",
         )
         syncCinemaParamsToRenderer()

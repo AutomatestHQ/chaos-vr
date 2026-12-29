@@ -149,15 +149,16 @@ object MediaPlaybackPolicy {
 
     fun isValidRemoteStreamPath(path: String): Boolean {
         if (path.isEmpty() || path != path.trim()) return false
-        if (path.contains('\\') || path.contains('#') || path.any { it.code < 32 || it.code == 0x7F }) {
+        if (path.contains('\\') || path.contains('#') || path.any { it.code < 32 || it.code in 0x7F..0x9F }) {
             return false
         }
         val pathOnly = path.substringBefore('?')
-        val query = if ('?' in path) path.substringAfter('?') else ""
+        val hasQuery = '?' in path
+        val query = if (hasQuery) path.substringAfter('?') else ""
         if (pathOnly.startsWith("/api/v1/media/")) {
-            if (query.isNotEmpty()) return false
+            if (hasQuery) return false
         } else if (pathOnly.startsWith("/api/v1/stream/")) {
-            if (query.isNotEmpty() && !isValidStreamQuery(query)) return false
+            if (hasQuery && (query.isEmpty() || !isValidStreamQuery(query))) return false
         } else {
             return false
         }
@@ -167,7 +168,7 @@ object MediaPlaybackPolicy {
             return false
         }
         if (decoded.contains("..") || decoded.contains('\\') || decoded.contains('%') ||
-            decoded.any { it.code < 32 || it.code == 0x7F }
+            decoded.any { it.code < 32 || it.code in 0x7F..0x9F }
         ) {
             return false
         }
@@ -190,7 +191,7 @@ object MediaPlaybackPolicy {
             val key = pair.substring(0, eq)
             val value = pair.substring(eq + 1)
             if (key !in ALLOWED_STREAM_QUERY_KEYS) return false
-            if (!SAFE_QUERY_VALUE_RE.matches(value)) return false
+            if (!SAFE_QUERY_VALUE_RE.matches(value) || value.contains("..")) return false
         }
         return true
     }
@@ -199,7 +200,7 @@ object MediaPlaybackPolicy {
         if (path.isEmpty() || path != path.trim()) return false
         if (!path.startsWith("/api/v1/subtitle/")) return false
         if (path.contains('?') || path.contains('#') || path.contains('\\') ||
-            path.contains("..") || path.any { it.code < 32 || it.code == 0x7F }
+            path.contains("..") || path.any { it.code < 32 || it.code in 0x7F..0x9F }
         ) {
             return false
         }
@@ -210,7 +211,7 @@ object MediaPlaybackPolicy {
         }
         if (!decoded.startsWith("/api/v1/subtitle/") || decoded.contains('%') ||
             decoded.contains('?') || decoded.contains('#') || decoded.contains('\\') ||
-            decoded.contains("..") || decoded.any { it.code < 32 || it.code == 0x7F }
+            decoded.contains("..") || decoded.any { it.code < 32 || it.code in 0x7F..0x9F }
         ) {
             return false
         }

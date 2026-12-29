@@ -2551,54 +2551,50 @@ vec3 sampleSgsr(vec2 uv) {
     return clamp(enhanced, minC, maxC);
 }
 
+vec2 applyRotationDeg(vec2 uv, int deg) {
+    if (deg == 90) {
+        // 90 deg CW display rotation: screen top (0.5, 1.0) samples buffer left (0.0, 0.5).
+        return vec2(1.0 - uv.y, uv.x);
+    }
+    if (deg == 180) {
+        return vec2(1.0 - uv.x, 1.0 - uv.y);
+    }
+    if (deg == 270) {
+        // 270 deg CW (90 deg CCW): screen top (0.5, 1.0) samples buffer right (1.0, 0.5).
+        return vec2(uv.y, 1.0 - uv.x);
+    }
+    return uv;
+}
+
 void main() {
     vec2 fitUv = (vUv - 0.5) / max(uContentScale, vec2(0.05)) + 0.5;
     if (fitUv.x < 0.0 || fitUv.x > 1.0 || fitUv.y < 0.0 || fitUv.y > 1.0) {
         outColor = vec4(0.059, 0.090, 0.165, 1.0);
         return;
     }
-    vec2 rotUv = fitUv;
-    if (uRotationDeg == 90) {
-        // 90 deg CW display rotation: screen top (0.5, 1.0) samples buffer left (0.0, 0.5).
-        rotUv = vec2(1.0 - fitUv.y, fitUv.x);
-    } else if (uRotationDeg == 180) {
-        rotUv = vec2(1.0 - fitUv.x, 1.0 - fitUv.y);
-    } else if (uRotationDeg == 270) {
-        // 270 deg CW (90 deg CCW): screen top (0.5, 1.0) samples buffer right (1.0, 0.5).
-        rotUv = vec2(fitUv.y, 1.0 - fitUv.x);
-    }
-    vec2 sampleUv = rotUv;
-    // Preserve physical L/R eye assignment when rotating packed stereo frames by 180 deg.
-    float effEye = (uRotationDeg == 180 && (uStereoMode == 1 || uStereoMode == 2 || uStereoMode == 3 || uStereoMode == 4 || uStereoMode == 6 || uStereoMode == 8 || uStereoMode == 9)) ? -uEye : uEye;
+    // Split eyes or compute horizontal DIBR disparity in display space BEFORE rotating buffer UVs.
+    vec2 eyeUv = fitUv;
     bool isAnaglyph = (uStereoMode == 5);
     if (uStereoMode == 1 || uStereoMode == 2 || uStereoMode == 6 || uStereoMode == 9) {
         // FULL_SBS (1), HALF_SBS (2), VR180_SBS (6), VR360_SBS (9): left half L, right half R.
-        if (effEye > 0.5) {
-            sampleUv.x = 0.5 + rotUv.x * 0.5;
-        } else {
-            sampleUv.x = rotUv.x * 0.5;
-        }
+        eyeUv = (uEye > 0.5) ? vec2(0.5 + fitUv.x * 0.5, fitUv.y) : vec2(fitUv.x * 0.5, fitUv.y);
     } else if (uStereoMode == 3 || uStereoMode == 4 || uStereoMode == 8) {
         // FULL_OU (3), HALF_OU (4), VR360_OU (8): top half L, bottom half R.
-        if (effEye > 0.5) {
-            sampleUv.y = rotUv.y * 0.5;
-        } else {
-            sampleUv.y = 0.5 + rotUv.y * 0.5;
-        }
+        eyeUv = (uEye > 0.5) ? vec2(fitUv.x, fitUv.y * 0.5) : vec2(fitUv.x, 0.5 + fitUv.y * 0.5);
     } else if (uStereoMode == 0 && abs(uEye) > 0.5) {
-        // Real-time 2D->3D DIBR warp (<= 1.5 deg comfort cap) with background-biased disocclusion fill.
-        vec3 c0 = sampleVideoInterp(rotUv);
-        float d0 = depthProxy(rotUv, c0);
+        // Real-time 2D->3D DIBR warp (<= 1.5 deg comfort cap) strictly horizontal in display space.
+        vec2 c0Uv = applyRotationDeg(fitUv, uRotationDeg);
+        vec3 c0 = sampleVideoInterp(c0Uv);
+        float d0 = depthProxy(fitUv, c0);
         float shift = uEye * uParallaxNorm * (d0 - 0.35);
-        vec2 shifted = clamp(vec2(rotUv.x - shift, rotUv.y), 0.0, 1.0);
-        vec3 c1 = sampleVideoInterp(shifted);
-        float d1 = depthProxy(shifted, c1);
-        if (d1 < d0 - 0.15) {
-            sampleUv = clamp(vec2(rotUv.x - shift * 0.35, rotUv.y), 0.0, 1.0);
-        } else {
-            sampleUv = shifted;
-        }
+        vec2 shiftedFit = clamp(vec2(fitUv.x - shift, fitUv.y), 0.0, 1.0);
+        vec3 c1 = sampleVideoInterp(applyRotationDeg(shiftedFit, uRotationDeg));
+        float d1 = depthProxy(shiftedFit, c1);
+        eyeUv = (d1 < d0 - 0.15)
+            ? clamp(vec2(fitUv.x - shift * 0.35, fitUv.y), 0.0, 1.0)
+            : shiftedFit;
     }
+    vec2 sampleUv = applyRotationDeg(eyeUv, uRotationDeg);
     vec3 rgb = sampleSgsr(sampleUv);
     if (isAnaglyph) {
         // Red-Cyan Anaglyph -> true binocular L/R eye separation with desaturated comfort tone.

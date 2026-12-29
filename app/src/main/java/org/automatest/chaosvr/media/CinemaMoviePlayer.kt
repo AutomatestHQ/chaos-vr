@@ -11,7 +11,9 @@ import android.view.Surface
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
@@ -21,8 +23,10 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.audio.AudioOffloadSupport
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.audio.ForwardingAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import org.automatest.chaosvr.gl.ImuSensorDriver
 import java.io.File
@@ -453,7 +457,6 @@ class CinemaMoviePlayer(
                 )
             }
             is PendingRequest.Companion -> {
-                activeCompanionReq = req
                 val requestPath = try {
                     MediaPlaybackPolicy.buildStreamRequestPath(
                         directPath = req.item.streamPath,
@@ -464,6 +467,7 @@ class CinemaMoviePlayer(
                         transcodePath = req.item.streamTranscodePath,
                     )
                 } catch (_: Throwable) {
+                    activeCompanionReq = null
                     if (coordinator.invalidateIfCurrent(gen, clearPending = false)) {
                         onError?.invoke(-1, -1004)
                         onStateChanged(false, null, 0)
@@ -499,6 +503,7 @@ class CinemaMoviePlayer(
                     mediaUri = Uri.parse("chaosvr://companion${requestPath.substringBefore('?')}"),
                     dataSourceFactory = factory,
                     directStore = sharedStore,
+                    companionReq = req,
                 )
             }
         }
@@ -512,12 +517,14 @@ class CinemaMoviePlayer(
         mediaUri: Uri,
         dataSourceFactory: androidx.media3.datasource.DataSource.Factory,
         directStore: SharedRangeChunkStore? = null,
+        companionReq: PendingRequest.Companion? = null,
     ) {
         releasePlayerOnMain()
         if (!coordinator.isCurrent(gen)) {
             directStore?.releaseHandle()
             return
         }
+        activeCompanionReq = companionReq
         activeDirectStore = directStore
 
         val renderersFactory = object : DefaultRenderersFactory(context) {
@@ -525,11 +532,29 @@ class CinemaMoviePlayer(
                 ctx: Context,
                 enableFloatOutput: Boolean,
                 enableAudioTrackPlaybackParams: Boolean,
-            ): AudioSink = DefaultAudioSink.Builder(ctx)
-                .setAudioProcessors(arrayOf(hrtfProcessor))
-                .setEnableFloatOutput(false)
-                .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
-                .build()
+            ): AudioSink {
+                val baseSink = DefaultAudioSink.Builder(ctx)
+                    .setAudioProcessors(arrayOf(hrtfProcessor))
+                    .setEnableFloatOutput(false)
+                    .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                    .setAudioOffloadSupportProvider { _, _ -> AudioOffloadSupport.DEFAULT_UNSUPPORTED }
+                    .build()
+                // Block compressed passthrough & offload so all audio decodes to PCM through hrtfProcessor (<= 82 dBA cap).
+                return object : ForwardingAudioSink(baseSink) {
+                    override fun supportsFormat(format: Format): Boolean =
+                        format.sampleMimeType == MimeTypes.AUDIO_RAW && super.supportsFormat(format)
+
+                    override fun getFormatSupport(format: Format): Int =
+                        if (format.sampleMimeType == MimeTypes.AUDIO_RAW) {
+                            super.getFormatSupport(format)
+                        } else {
+                            AudioSink.SINK_FORMAT_UNSUPPORTED
+                        }
+
+                    override fun getFormatOffloadSupport(format: Format): AudioOffloadSupport =
+                        AudioOffloadSupport.DEFAULT_UNSUPPORTED
+                }
+            }
         }.setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF)
 
         val player = ExoPlayer.Builder(context, renderersFactory)
@@ -553,11 +578,12 @@ class CinemaMoviePlayer(
                     Player.STATE_READY -> {
                         onBufferingChanged?.invoke(false)
                         val dur = player.duration.let { if (it > 0L && it != C.TIME_UNSET) it else 0L }
-                        cachedDurationMs = dur
+                        if (dur > 0L) cachedDurationMs = dur
+                        val effStartMs = companionReq?.startPositionMs ?: startPositionMs
                         cachedPositionMs = currentBaseOffsetMs() + player.currentPosition.coerceAtLeast(0L)
                         if (coordinator.markPrepared(gen, title)) {
-                            if (startPositionMs > 0L && resumeAnnouncedForGen != gen) {
-                                val resolved = CinemaPlaybackCoordinator.resolveResumeStartMs(startPositionMs, dur)
+                            if (effStartMs > 0L && resumeAnnouncedForGen != gen) {
+                                val resolved = CinemaPlaybackCoordinator.resolveResumeStartMs(effStartMs, cachedDurationMs)
                                 if (resolved > 0L) {
                                     resumeAnnouncedForGen = gen
                                     onResumeApplied?.invoke(title, resolved)
@@ -625,7 +651,7 @@ class CinemaMoviePlayer(
                     }
                 }
                 embeddedAudioOptions = opts
-                if (opts.isNotEmpty() && activeCompanionReq?.mode != PlaybackStreamMode.TRANSCODE) {
+                if (opts.isNotEmpty() && (activeCompanionReq == null || activeCompanionReq?.mode == PlaybackStreamMode.DIRECT)) {
                     val label = opts.getOrNull(embeddedAudioSelectedIdx)?.label ?: opts.first().label
                     cachedAudioLabel = label
                     onAudioLabelChanged?.invoke(label)
@@ -664,6 +690,7 @@ class CinemaMoviePlayer(
                     }
                 }
                 onBufferingChanged?.invoke(false)
+                activeCompanionReq = null
                 if (coordinator.invalidateIfCurrent(gen, clearPending = false)) {
                     releasePlayerOnMain()
                     onError?.invoke(error.errorCode, -1010)

@@ -53,7 +53,12 @@ class PinnedHttpsExoDataSource(
                 }
                 ownStore = store
             }
-            val totalLen = store.getSize()
+            val totalLen = try {
+                store.getSize()
+            } catch (err: Throwable) {
+                close()
+                throw err
+            }
             if (totalLen <= 0L) {
                 close()
                 throw IOException("Pinned direct stream unavailable")

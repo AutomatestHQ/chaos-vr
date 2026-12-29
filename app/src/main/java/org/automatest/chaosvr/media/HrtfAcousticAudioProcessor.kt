@@ -44,7 +44,7 @@ class HrtfAcousticAudioProcessor(
             C.ENCODING_PCM_32BIT, C.ENCODING_PCM_FLOAT -> 4
             else -> throw AudioProcessor.UnhandledAudioFormatException(inputAudioFormat)
         }
-        if (inputAudioFormat.channelCount !in 1..8) {
+        if (inputAudioFormat.channelCount !in setOf(1, 2, 6, 8)) {
             throw AudioProcessor.UnhandledAudioFormatException(inputAudioFormat)
         }
         inputChannels = inputAudioFormat.channelCount
