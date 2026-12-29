@@ -4,6 +4,8 @@
     <!-- Caliber Design System v2.0 + Voxel Emerald (0% Krypton Sapphire) -->
     <color name="caliber_obsidian">#0F172A</color>
     <color name="caliber_surface">#162033</color>
+    <color name="caliber_surface_raised">#1E293B</color>
+    <color name="caliber_hairline_subtle">#293548</color>
     <color name="caliber_hairline">#334155</color>
     <color name="caliber_focus_stroke">#64748B</color>
     <color name="caliber_canvas">#FFFFFF</color>
