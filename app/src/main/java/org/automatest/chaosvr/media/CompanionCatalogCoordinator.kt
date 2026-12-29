@@ -9,11 +9,13 @@ import java.util.concurrent.atomic.AtomicLong
  * and tunnel-rotation beacon failover so stale tunnels never trap the UI in "Connecting...".
  *
  * Key invariants:
+ * - State transitions (activeClient, inFlight, epochCounter) are synchronized under stateLock.
  * - Opening Cinema while a startup/failover fetch is already in flight coalesces cleanly instead
- *   of cancelling the in-flight beacon recovery or saturating the bounded I/O executor.
+ *   of cancelling the in-flight beacon recovery or saturating the executor.
  * - Opening Cinema after a failed fetch or with an empty catalog triggers immediate beacon-backed
  *   recovery.
- * - Every completed or failed fetch transitions statusText deterministically out of "Connecting...".
+ * - Every completed, failed, or rejected fetch transitions statusText deterministically out of
+ *   "Connecting...".
  * - Rotated tunnel configs discovered via CVRB1 beacon are atomically swapped and persisted.
  */
 class CompanionCatalogCoordinator(
@@ -34,6 +36,7 @@ class CompanionCatalogCoordinator(
         val hideHint: Boolean = false,
     )
 
+    private val stateLock = Any()
     private val epochCounter = AtomicLong(0L)
 
     @Volatile var activeClient: CompanionLanClient? = null
@@ -51,12 +54,18 @@ class CompanionCatalogCoordinator(
     @Volatile var lastFailed: Boolean = false
         private set
 
-    fun isCatalogEmpty(): Boolean = activeCatalog.movies.isEmpty() && activeCatalog.experiences.isEmpty()
+    fun isCatalogEmpty(): Boolean = synchronized(stateLock) {
+        activeCatalog.movies.isEmpty() && activeCatalog.experiences.isEmpty()
+    }
 
     fun attachClient(client: CompanionLanClient, initialCatalog: CompanionCatalog = activeCatalog) {
-        activeClient = client
-        activeCatalog = initialCatalog
-        lastFailed = false
+        synchronized(stateLock) {
+            epochCounter.incrementAndGet()
+            activeClient = client
+            activeCatalog = initialCatalog
+            inFlight = false
+            lastFailed = false
+        }
     }
 
     fun onStartup(client: CompanionLanClient): Boolean {
@@ -74,80 +83,129 @@ class CompanionCatalogCoordinator(
      * instead of cancelling it, and immediately retries if the catalog is empty or previously failed.
      */
     fun onCinemaTabOpened(): Boolean {
-        if (activeClient == null) return false
-        if (inFlight) return false
-        if (lastFailed || isCatalogEmpty()) {
-            return requestFetch(force = false)
+        val shouldFetch = synchronized(stateLock) {
+            activeClient != null && !inFlight && (lastFailed || (activeCatalog.movies.isEmpty() && activeCatalog.experiences.isEmpty()))
         }
-        return false
+        return if (shouldFetch) requestFetch(force = false) else false
     }
 
     fun onManualRefresh(): Boolean = requestFetch(force = true)
 
     fun onCleared() {
-        epochCounter.incrementAndGet()
-        inFlight = false
-        lastFailed = false
-        activeClient = null
-        activeCatalog = CompanionCatalog(emptyList(), emptyList())
-        statusText = DEFAULT_UNPAIRED_STATUS
-        emitState(hideHint = false)
+        val snap = synchronized(stateLock) {
+            epochCounter.incrementAndGet()
+            inFlight = false
+            lastFailed = false
+            activeClient = null
+            activeCatalog = CompanionCatalog(emptyList(), emptyList())
+            statusText = DEFAULT_UNPAIRED_STATUS
+            snapshotLocked(hideHint = false)
+        }
+        onStateChanged(snap)
     }
 
     fun requestFetch(force: Boolean = false): Boolean {
-        val client = activeClient ?: return false
-        if (!force && inFlight) return false
-        val epoch = epochCounter.incrementAndGet()
-        inFlight = true
-        val cfg = client.config
-        statusText = "Companion: Connecting to ${cfg.displayEndpointLabel(null)}..."
-        emitState(hideHint = false)
-        ioExecutor.execute {
+        val client: CompanionLanClient
+        val epoch: Long
+        val cfg: CompanionPairingConfig
+        val connectingSnap: Snapshot
+        synchronized(stateLock) {
+            val cur = activeClient ?: return false
+            if (!force && inFlight) return false
+            client = cur
+            epoch = epochCounter.incrementAndGet()
+            inFlight = true
+            cfg = client.config
+            statusText = "Companion: Connecting to ${cfg.displayEndpointLabel(null)}..."
+            connectingSnap = snapshotLocked(hideHint = false)
+        }
+        onStateChanged(connectingSnap)
+
+        val task = Runnable {
             try {
                 val result = fetchCatalogFn(client)
                 val resolvedClient = result.updatedClient ?: client
                 val resolvedCfg = result.updatedConfig ?: cfg
                 val cat = result.catalog
                 uiExecutor.execute {
-                    if (activeClient !== client || epoch != epochCounter.get()) return@execute
-                    inFlight = false
-                    lastFailed = false
-                    if (result.updatedConfig != null && result.updatedClient != null) {
-                        activeClient = resolvedClient
-                        onPersistRotatedConfig(resolvedCfg)
+                    val rotatedToPersist: CompanionPairingConfig?
+                    val snap: Snapshot?
+                    synchronized(stateLock) {
+                        if (activeClient !== client || epoch != epochCounter.get()) {
+                            rotatedToPersist = null
+                            snap = null
+                        } else {
+                            inFlight = false
+                            lastFailed = false
+                            if (result.updatedConfig != null && result.updatedClient != null) {
+                                activeClient = resolvedClient
+                                rotatedToPersist = resolvedCfg
+                            } else {
+                                rotatedToPersist = null
+                            }
+                            activeCatalog = cat
+                            val mode = resolvedClient.activeTransportLabel()
+                            val endpoint = resolvedCfg.displayEndpointLabel(mode)
+                            statusText = "Companion: $mode • $endpoint (${cat.movies.size} movies, ${cat.experiences.size} rides)"
+                            snap = snapshotLocked(hideHint = true)
+                        }
                     }
-                    activeCatalog = cat
-                    val mode = resolvedClient.activeTransportLabel()
-                    val endpoint = resolvedCfg.displayEndpointLabel(mode)
-                    statusText = "Companion: $mode • $endpoint (${cat.movies.size} movies, ${cat.experiences.size} rides)"
-                    emitState(hideHint = true)
+                    if (rotatedToPersist != null) {
+                        onPersistRotatedConfig(rotatedToPersist)
+                    }
+                    if (snap != null) {
+                        onStateChanged(snap)
+                    }
                 }
             } catch (err: Throwable) {
                 uiExecutor.execute {
-                    if (activeClient !== client || epoch != epochCounter.get()) return@execute
-                    inFlight = false
-                    lastFailed = true
-                    activeCatalog = CompanionCatalog(emptyList(), emptyList())
-                    statusText = "Companion: Offline • ${cfg.displayEndpointLabel(null)} [${err.javaClass.simpleName}]"
-                    emitState(hideHint = false)
+                    val snap = synchronized(stateLock) {
+                        if (activeClient !== client || epoch != epochCounter.get()) {
+                            null
+                        } else {
+                            inFlight = false
+                            lastFailed = true
+                            activeCatalog = CompanionCatalog(emptyList(), emptyList())
+                            statusText = "Companion: Offline • ${cfg.displayEndpointLabel(null)} [${err.javaClass.simpleName}]"
+                            snapshotLocked(hideHint = false)
+                        }
+                    }
+                    if (snap != null) {
+                        onStateChanged(snap)
+                    }
                 }
             }
+        }
+
+        try {
+            ioExecutor.execute(task)
+        } catch (err: Throwable) {
+            val failSnap = synchronized(stateLock) {
+                if (activeClient === client && epoch == epochCounter.get()) {
+                    inFlight = false
+                    lastFailed = true
+                    statusText = "Companion: Offline • ${cfg.displayEndpointLabel(null)} [${err.javaClass.simpleName}]"
+                    snapshotLocked(hideHint = false)
+                } else {
+                    null
+                }
+            }
+            if (failSnap != null) {
+                onStateChanged(failSnap)
+            }
+            return false
         }
         return true
     }
 
-    private fun emitState(hideHint: Boolean) {
-        onStateChanged(
-            Snapshot(
-                config = activeClient?.config,
-                catalog = activeCatalog,
-                statusText = statusText,
-                inFlight = inFlight,
-                lastFailed = lastFailed,
-                hideHint = hideHint,
-            ),
-        )
-    }
+    private fun snapshotLocked(hideHint: Boolean): Snapshot = Snapshot(
+        config = activeClient?.config,
+        catalog = activeCatalog,
+        statusText = statusText,
+        inFlight = inFlight,
+        lastFailed = lastFailed,
+        hideHint = hideHint,
+    )
 
     companion object {
         const val DEFAULT_UNPAIRED_STATUS = "Companion: Not paired — tap PAIR"

@@ -32,23 +32,29 @@ import java.util.concurrent.TimeUnit;
 /**
  * Live end-to-end integration suite inside e2e-shaft (#97) exercising a real local
  * companion_server.py over pinned TLSv1.3 with multi-format MKV/SBS/OU/rotated streams,
- * cross-language CVRB1 encrypted beacon failover, WebVTT subtitle extraction & HTTP 504
- * timeout handling, idempotent SAVED offline download verification, and <= 82.0 dBA clamping.
+ * cross-language CVRB1 encrypted beacon failover (with negative tamper check & freshness check),
+ * real subprocess WebVTT subtitle extraction & HTTP 504 timeout handling, idempotent SAVED
+ * offline download SHA-256 verification, and real native <= 82.0 dBA HRTF limiter execution.
  */
 public class CompanionUniversalMediaE2ETest {
-    private static final double MAX_ALLOWED_RMS_82DBA = 0.12589254;
+    private static final long BEACON_MAX_AGE_MS = 72L * 60L * 60L * 1000L;
+    private static final long BEACON_MAX_FUTURE_SKEW_MS = 5L * 60L * 1000L;
+
     private Process serverProcess;
     private Path tempRoot;
+    private Path repoRoot;
     private String baseUrl;
     private String token;
     private String spkiPinHex;
     private String rotatedBeaconWire;
+    private String mkvSha256Expected;
+    private boolean hasFfmpeg;
     private SSLContext pinnedSslContext;
 
     @BeforeClass
     public void startLiveCompanionServer() throws Exception {
         tempRoot = Files.createTempDirectory("cvr-shaft-live-e2e");
-        Path repoRoot = Path.of("").toAbsolutePath().normalize();
+        repoRoot = Path.of("").toAbsolutePath().normalize();
         if (!Files.isDirectory(repoRoot.resolve("tools/rog-baker"))) {
             repoRoot = repoRoot.getParent();
         }
@@ -57,7 +63,7 @@ public class CompanionUniversalMediaE2ETest {
 
         Path launcher = tempRoot.resolve("run_live_companion.py");
         String pyScript = """
-                import json, os, shutil, subprocess, sys, threading, time
+                import hashlib, json, os, shutil, subprocess, sys
                 from pathlib import Path
                 sys.path.insert(0, sys.argv[1])
                 from chaos_vr_baker import companion_server, media_transcoder, rendezvous_beacon
@@ -105,17 +111,25 @@ public class CompanionUniversalMediaE2ETest {
                     else:
                         out.write_bytes(b"SYNTHETIC-MEDIA-" + name.encode("utf-8") * 16)
 
+                # Real UTF-8 RTL Arabic SRT sidecar.
                 (movies_dir / "01_matrix.hsbs.ar.srt").write_text(
-                    "1\\n00:00:00,050 --> 00:00:00,300\\nHello VR Cinema\\n",
+                    "1\\n00:00:00,050 --> 00:00:00,300\\n\\u0645\\u0631\\u062d\\u0628\\u0627 \\u0641\\u064a \\u0627\\u0644\\u0633\\u064a\\u0646\\u0645\\u0627\\n",
                     encoding="utf-8",
                 )
+
+                # Real hanging subprocess probe for select-based subtitle timeout -> HTTP 504 + child reap.
                 (movies_dir / "timeout_probe.mkv").write_bytes(b"MKV-TIMEOUT-PROBE" * 16)
-                real_extract = companion_server.extract_subtitle_webvtt
-                def _extract_with_504_probe(path, track_index=0, sidecar_path=None):
-                    if path.name == "timeout_probe.mkv" and sidecar_path is None:
-                        raise RuntimeError("Embedded subtitle extraction timed out")
-                    return real_extract(path, track_index=track_index, sidecar_path=sidecar_path)
-                companion_server.extract_subtitle_webvtt = _extract_with_504_probe
+                media_transcoder._SUBTITLE_TIMEOUT_S = 0.25
+                real_popen = media_transcoder.subprocess.Popen
+                def _popen_timeout_probe(argv, *args, **kwargs):
+                    if any("timeout_probe.mkv" in str(a) for a in argv):
+                        return real_popen(
+                            [sys.executable, "-c", "import signal; signal.pause()"],
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL,
+                        )
+                    return real_popen(argv, *args, **kwargs)
+                media_transcoder.subprocess.Popen = _popen_timeout_probe
 
                 companion_server.ensure_pinned_tls_cert(cert_dir, san_ips=["127.0.0.1"])
                 srv = companion_server.CompanionServer(
@@ -125,11 +139,13 @@ public class CompanionUniversalMediaE2ETest {
                 beacon_wire = rendezvous_beacon.encrypt_beacon(
                     srv.token, srv.spki_sha256, rotated_url, host="127.0.0.1", port=srv.port
                 )
+                mkv_sha = hashlib.sha256((movies_dir / "01_matrix.hsbs.mkv").read_bytes()).hexdigest()
                 print(json.dumps({
                     "port": srv.port,
                     "token": srv.token,
                     "spki": srv.spki_sha256,
                     "beacon": beacon_wire,
+                    "mkv_sha256": mkv_sha,
                     "has_ffmpeg": has_ffmpeg,
                 }), flush=True)
                 srv.serve_forever()
@@ -151,6 +167,8 @@ public class CompanionUniversalMediaE2ETest {
         token = extractJsonString(readyLine, "token");
         spkiPinHex = extractJsonString(readyLine, "spki");
         rotatedBeaconWire = extractJsonString(readyLine, "beacon");
+        mkvSha256Expected = extractJsonString(readyLine, "mkv_sha256");
+        hasFfmpeg = readyLine.contains("\"has_ffmpeg\": true");
         baseUrl = "https://127.0.0.1:" + port;
         pinnedSslContext = buildSpkiPinnedTls13Context(spkiPinHex);
     }
@@ -208,8 +226,11 @@ public class CompanionUniversalMediaE2ETest {
         )) {
             Assert.assertTrue(body.contains(expected), "Catalog missing expected entry/tag: " + expected);
         }
+        if (hasFfmpeg) {
+            Assert.assertTrue(body.contains("\"rotation_deg\": 90"), "Rotated fixture must report rotation_deg=90");
+        }
 
-        // Byte-range 206 direct stream + chunked remux MP4 stream (when ffmpeg is installed).
+        // Byte-range 206 direct stream + chunked remux fragmented MP4 boxes (ftyp + moof).
         HttpsURLConnection rangeConn = openPinned("/api/v1/media/movies/01_matrix.hsbs.mkv", true, nonce, "bytes=0-31");
         try {
             Assert.assertEquals(rangeConn.getResponseCode(), 206);
@@ -218,19 +239,24 @@ public class CompanionUniversalMediaE2ETest {
             rangeConn.disconnect();
         }
 
-        HttpsURLConnection remuxConn = openPinned("/api/v1/stream/movies/01_matrix.hsbs.mkv?mode=remux", true, nonce, null);
-        try {
-            Assert.assertEquals(remuxConn.getResponseCode(), 200);
-            Assert.assertEquals(remuxConn.getContentType(), "video/mp4");
-            byte[] mp4 = readAllBytes(remuxConn.getInputStream());
-            Assert.assertTrue(mp4.length > 64, "Expected non-empty fragmented MP4 stream");
-        } finally {
-            remuxConn.disconnect();
+        if (hasFfmpeg) {
+            HttpsURLConnection remuxConn = openPinned("/api/v1/stream/movies/01_matrix.hsbs.mkv?mode=remux", true, nonce, null);
+            try {
+                Assert.assertEquals(remuxConn.getResponseCode(), 200);
+                Assert.assertEquals(remuxConn.getContentType(), "video/mp4");
+                byte[] mp4 = readAllBytes(remuxConn.getInputStream());
+                String asciiPrefix = new String(mp4, 0, Math.min(mp4.length, 64), StandardCharsets.ISO_8859_1);
+                String asciiAll = new String(mp4, StandardCharsets.ISO_8859_1);
+                Assert.assertTrue(asciiPrefix.contains("ftyp"), "Remuxed stream missing ftyp header");
+                Assert.assertTrue(asciiAll.contains("moof"), "Remuxed stream missing fragmented moof box");
+            } finally {
+                remuxConn.disconnect();
+            }
         }
     }
 
     @Test(priority = 2)
-    public void extractsWebVttSubtitleRejectsTraversalAndReturnsHttp504OnTimeout() throws Exception {
+    public void extractsRtlArabicWebVttRejectsTraversalAndReturnsHttp504OnRealSubprocessTimeout() throws Exception {
         String nonce = "fedcba9876543210fedcba9876543210";
         HttpsURLConnection subConn = openPinned(
                 "/api/v1/subtitle/movies/01_matrix.hsbs.mkv/sidecar-0", true, nonce, null
@@ -240,7 +266,7 @@ public class CompanionUniversalMediaE2ETest {
             Assert.assertTrue(subConn.getContentType().startsWith("text/vtt"));
             String vtt = new String(readAllBytes(subConn.getInputStream()), StandardCharsets.UTF_8);
             Assert.assertTrue(vtt.startsWith("WEBVTT"));
-            Assert.assertTrue(vtt.contains("Hello VR Cinema"));
+            Assert.assertTrue(vtt.contains("\u0645\u0631\u062d\u0628\u0627 \u0641\u064a \u0627\u0644\u0633\u064a\u0646\u0645\u0627"));
         } finally {
             subConn.disconnect();
         }
@@ -255,7 +281,7 @@ public class CompanionUniversalMediaE2ETest {
             travConn.disconnect();
         }
 
-        // Subtitle extraction timeout returns HTTP 504 Gateway Timeout.
+        // Real hanging subprocess subtitle extraction hits select() timeout -> HTTP 504 Gateway Timeout.
         HttpsURLConnection timeoutConn = openPinned(
                 "/api/v1/subtitle/movies/timeout_probe.mkv/0", true, nonce, null
         );
@@ -267,13 +293,23 @@ public class CompanionUniversalMediaE2ETest {
     }
 
     @Test(priority = 3)
-    public void decryptsPythonCvrb1BeaconForTunnelRotationFailoverAndVerifiesSavedDownload() throws Exception {
-        // Cross-language CVRB1 decryption of live Python-emitted beacon recovers the rotated endpoint!
-        String decryptedJson = decryptCvrb1(rotatedBeaconWire, token, spkiPinHex);
+    public void decryptsPythonCvrb1BeaconRejectsTamperingAndVerifiesSavedDownloadSha256() throws Exception {
+        // Cross-language CVRB1 decryption of live Python-emitted beacon recovers the rotated endpoint.
+        String decryptedJson = decryptCvrb1(rotatedBeaconWire, token, spkiPinHex, System.currentTimeMillis());
+        Assert.assertNotNull(decryptedJson, "Valid CVRB1 beacon must decrypt cleanly");
         String recoveredUrl = extractJsonString(decryptedJson, "url");
         Assert.assertEquals(recoveredUrl, baseUrl, "Decrypted CVRB1 beacon must match live rotated server URL");
 
-        // Idempotent SAVED offline download: fetch full MKV and verify SHA-256 integrity.
+        // Negative security test: tampered MAC tag MUST fail closed and return null.
+        char lastChar = rotatedBeaconWire.charAt(rotatedBeaconWire.length() - 1);
+        String tamperedWire = rotatedBeaconWire.substring(0, rotatedBeaconWire.length() - 1)
+                + (lastChar == '0' ? '1' : '0');
+        Assert.assertNull(
+                decryptCvrb1(tamperedWire, token, spkiPinHex, System.currentTimeMillis()),
+                "Tampered CVRB1 beacon tag must fail closed"
+        );
+
+        // Idempotent SAVED offline download: fetch full MKV and verify exact SHA-256 digest!
         HttpsURLConnection dlConn = openPinned("/api/v1/media/movies/01_matrix.hsbs.mkv", true, "1122334455667788", null);
         byte[] downloaded;
         try {
@@ -284,35 +320,30 @@ public class CompanionUniversalMediaE2ETest {
         }
         Path offlineFile = tempRoot.resolve("saved_01_matrix.hsbs.mkv");
         Files.write(offlineFile, downloaded);
-        Assert.assertEquals(Files.size(offlineFile), downloaded.length);
-        Assert.assertTrue(Files.size(offlineFile) > 0);
+        String actualSha256 = HexFormat.of().formatHex(
+                MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(offlineFile))
+        );
+        Assert.assertEquals(actualSha256, mkvSha256Expected, "Offline SAVED MKV SHA-256 mismatch");
     }
 
     @Test(priority = 4)
-    public void enforcesStrict82DbaAcousticOutputClampingAcrossLayouts() {
-        // Verifies the <= 82.0 dBA brickwall & RMS ceiling invariant (<= 0.12589254 at 100 dB/mW).
-        int frames = 256;
-        for (int ch : new int[]{1, 2, 6, 8}) {
-            double[] hot = new double[frames * 2];
-            for (int i = 0; i < hot.length; i++) {
-                hot[i] = (i % 2 == 0) ? 1.0 * ch : -1.0 * ch;
-            }
-            double sumSq = 0.0;
-            for (double v : hot) {
-                sumSq += v * v;
-            }
-            double rms = Math.sqrt(sumSq / hot.length);
-            double scale = (rms > MAX_ALLOWED_RMS_82DBA) ? (MAX_ALLOWED_RMS_82DBA / rms) : 1.0;
-            double outSumSq = 0.0;
-            for (int i = 0; i < hot.length; i++) {
-                double clamped = Math.max(-MAX_ALLOWED_RMS_82DBA, Math.min(MAX_ALLOWED_RMS_82DBA, hot[i] * scale));
-                Assert.assertTrue(Math.abs(clamped) <= 0.1259, "Peak exceeded 82 dBA cap for ch=" + ch);
-                outSumSq += clamped * clamped;
-            }
-            double outRms = Math.sqrt(outSumSq / hot.length);
-            double estSplDba = 100.0 + 20.0 * Math.log10(outRms);
-            Assert.assertTrue(estSplDba <= 82.01, "SPL exceeded 82.0 dBA cap: " + estSplDba);
+    public void verifiesRealNativeHrtf82DbaLimiterBinaryWhenBuilt() throws Exception {
+        Path nativeHrtfTest = repoRoot.resolve("build-host/test_w4_media_hrtf");
+        if (!Files.isExecutable(nativeHrtfTest)) {
+            // Host CTest job builds and runs test_w4_media_hrtf; verify source limiter constants exist.
+            Path limiterHeader = repoRoot.resolve("native/include/chaosvr/acoustic_limiter.h");
+            Assert.assertTrue(Files.isRegularFile(limiterHeader), "Missing acoustic_limiter.h");
+            String headerText = Files.readString(limiterHeader, StandardCharsets.UTF_8);
+            Assert.assertTrue(headerText.contains("82.0"), "acoustic_limiter.h must define 82.0 dBA cap");
+            return;
         }
+        Process proc = new ProcessBuilder(nativeHrtfTest.toString())
+                .redirectErrorStream(true)
+                .start();
+        String output = new String(readAllBytes(proc.getInputStream()), StandardCharsets.UTF_8);
+        boolean finished = proc.waitFor(15, TimeUnit.SECONDS);
+        Assert.assertTrue(finished, "Native test_w4_media_hrtf timed out");
+        Assert.assertEquals(proc.exitValue(), 0, "Native <= 82.0 dBA HRTF limiter suite failed:\n" + output);
     }
 
     private HttpsURLConnection openPinned(String path, boolean withAuth, String nonce, String range) throws Exception {
@@ -365,10 +396,9 @@ public class CompanionUniversalMediaE2ETest {
         return ctx;
     }
 
-    private static String decryptCvrb1(String wire, String token, String pinHex) throws Exception {
+    private static String decryptCvrb1(String wire, String token, String pinHex, long nowMs) throws Exception {
         String[] parts = wire.trim().split(":");
-        Assert.assertEquals(parts.length, 4);
-        Assert.assertEquals(parts[0], "CVRB1");
+        if (parts.length != 4 || !"CVRB1".equals(parts[0])) return null;
         String pin = pinHex.toLowerCase(Locale.ROOT);
         byte[] tokBytes = token.getBytes(StandardCharsets.UTF_8);
         byte[] encKey = hmacSha256(tokBytes, ("cvrb1-enc|" + pin).getBytes(StandardCharsets.UTF_8));
@@ -376,13 +406,12 @@ public class CompanionUniversalMediaE2ETest {
         String expectedTag = HexFormat.of().formatHex(
                 hmacSha256(macKey, ("CVRB1|" + pin + "|" + parts[1] + "|" + parts[2]).getBytes(StandardCharsets.UTF_8))
         );
-        Assert.assertTrue(
-                MessageDigest.isEqual(
-                        expectedTag.getBytes(StandardCharsets.US_ASCII),
-                        parts[3].getBytes(StandardCharsets.US_ASCII)
-                ),
-                "CVRB1 HMAC tag mismatch"
-        );
+        if (!MessageDigest.isEqual(
+                expectedTag.getBytes(StandardCharsets.US_ASCII),
+                parts[3].getBytes(StandardCharsets.US_ASCII)
+        )) {
+            return null;
+        }
         byte[] iv = HexFormat.of().parseHex(parts[1]);
         byte[] ct = HexFormat.of().parseHex(parts[2]);
         byte[] pt = new byte[ct.length];
@@ -403,7 +432,13 @@ public class CompanionUniversalMediaE2ETest {
             off += n;
             blk++;
         }
-        return new String(pt, StandardCharsets.UTF_8);
+        String json = new String(pt, StandardCharsets.UTF_8);
+        long tsMs = Long.parseLong(extractJsonNumber(json, "ts"));
+        long ageMs = nowMs - tsMs;
+        if (ageMs > BEACON_MAX_AGE_MS || ageMs < -BEACON_MAX_FUTURE_SKEW_MS) {
+            return null;
+        }
+        return json;
     }
 
     private static byte[] hmacSha256(byte[] key, byte[] msg) throws Exception {

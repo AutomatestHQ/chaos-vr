@@ -238,6 +238,13 @@ class AcousticSafetyAudioSink(
         super.setOffloadMode(DefaultAudioSink.OFFLOAD_MODE_DISABLED)
     }
 
+    override fun enableTunnelingV21() {
+        super.disableTunneling()
+        throw UnsupportedOperationException(
+            "FAIL-CLOSED: hardware audio tunneling is disabled to enforce <= 82.0 dBA limiter",
+        )
+    }
+
     @Throws(AudioSink.ConfigurationException::class)
     override fun configure(inputFormat: Format, specifiedBufferSize: Int, outputChannels: IntArray?) {
         if (!isSafePcmFormat(inputFormat, requireExplicitSampleRate = true)) {

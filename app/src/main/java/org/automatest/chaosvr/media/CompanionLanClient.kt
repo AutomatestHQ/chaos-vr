@@ -321,6 +321,7 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
         rangeHeader: String? = null,
         tunnelConnectTimeoutMs: Int = DEFAULT_TUNNEL_CONNECT_TIMEOUT_MS,
         readTimeoutMs: Int = DEFAULT_STREAM_READ_TIMEOUT_MS,
+        forceProbeLanFirst: Boolean = false,
     ): Pair<HttpsURLConnection, Boolean> {
         val tunnelBase = config.normalizedTunnelUrl()
         val pathOnly = path.substringBefore("?")
@@ -339,7 +340,11 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
             return lanConn to false
         }
 
-        val (tryLanFirst, wasPreferTunnel) = claimTryLanFirst(clockMs())
+        val (tryLanFirst, wasPreferTunnel) = if (forceProbeLanFirst) {
+            true to preferTunnel
+        } else {
+            claimTryLanFirst(clockMs())
+        }
         if (tryLanFirst) {
             val lanNonce = nextNonceHex()
             val lanConn = openSingleConnection(
@@ -504,12 +509,12 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
     }
 
     fun fetchCatalog(maxRetries: Int = 2): CompanionCatalog {
-        resetToLanPreferred()
         return withTransientRetry(maxRetries = maxRetries, sleepFn = sleepFn) { _ ->
             val (conn, usedTunnel) = openAuthenticatedConnection(
                 path = "/api/v1/catalog",
                 tunnelConnectTimeoutMs = DEFAULT_TUNNEL_CONNECT_TIMEOUT_MS,
                 readTimeoutMs = DEFAULT_TUNNEL_PROBE_READ_TIMEOUT_MS,
+                forceProbeLanFirst = true,
             )
             try {
                 val code = conn.responseCode
@@ -803,7 +808,7 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
         const val DEFAULT_STREAM_READ_TIMEOUT_MS = 25_000
         const val MAX_THUMB_BYTES = 512 * 1024
         const val MAX_SUBTITLE_BYTES = 2 * 1024 * 1024
-        val EXPIRED_TUNNEL_HTTP_CODES: Set<Int> = setOf(502, 521, 522, 523, 524, 530)
+        val EXPIRED_TUNNEL_HTTP_CODES: Set<Int> = setOf(502, 504, 521, 522, 523, 524, 530)
         internal val DEFAULT_RETRY_BACKOFF_MS = longArrayOf(150L, 350L)
 
         fun isValidRemoteThumbPath(thumbPath: String): Boolean {

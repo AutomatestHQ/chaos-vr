@@ -123,6 +123,10 @@ Java_org_automatest_chaosvr_NativeBridge_nativeMixHrtfSurround(
 extern "C" JNIEXPORT void JNICALL
 Java_org_automatest_chaosvr_NativeBridge_nativeResetHrtfSession(JNIEnv* /*env*/, jclass /*clazz*/) {
     globalHrtfSession().reset();
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_automatest_chaosvr_NativeBridge_nativeResetRemotePlayHrtfSession(JNIEnv* /*env*/, jclass /*clazz*/) {
     std::lock_guard<std::mutex> lock(globalRemotePlayMutex());
     globalRemotePlayUpmixer().reset();
     globalRemotePlayHrtfSession().reset();

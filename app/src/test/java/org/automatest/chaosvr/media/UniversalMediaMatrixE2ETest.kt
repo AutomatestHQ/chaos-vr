@@ -67,6 +67,26 @@ class UniversalMediaMatrixE2ETest {
         assertEquals(1920, fullOuFit.effectiveWidth)
         assertEquals(1080, fullOuFit.effectiveHeight)
 
+        // Rotated 90 deg Full-SBS (1080x3840 -> display 3840x1080 -> per-eye 1920x1080) & Full-OU (2160x1920 -> 1920x1080).
+        val rotSbsFit = MediaPlaybackPolicy.computeScreenAspectFit(
+            videoWidth = 1080,
+            videoHeight = 3840,
+            metadataRotationDeg = 90,
+            manualRotationDeg = 0,
+            stereoMode = CinemaStereoMode.FULL_SBS,
+        )
+        assertEquals(1920, rotSbsFit.effectiveWidth)
+        assertEquals(1080, rotSbsFit.effectiveHeight)
+        val rotOuFit = MediaPlaybackPolicy.computeScreenAspectFit(
+            videoWidth = 2160,
+            videoHeight = 1920,
+            metadataRotationDeg = 90,
+            manualRotationDeg = 0,
+            stereoMode = CinemaStereoMode.FULL_OU,
+        )
+        assertEquals(1920, rotOuFit.effectiveWidth)
+        assertEquals(1080, rotOuFit.effectiveHeight)
+
         val portrait90Fit = MediaPlaybackPolicy.computeScreenAspectFit(
             videoWidth = 1920,
             videoHeight = 1080,
@@ -244,8 +264,8 @@ class UniversalMediaMatrixE2ETest {
         val freshUrl = "https://localhost:19443"
         val catalogJson = """{"movies":[{"id":"m1","filename":"dune.hsbs.mkv","title":"Dune","kind":"movies","extension":"mkv","size_bytes":1024,"stereo_mode":"HALF_SBS","enhanced":true,"audio_channels":6,"stream_path":"/api/v1/media/movies/dune.hsbs.mkv","download_path":"/api/v1/media/movies/dune.hsbs.mkv","recommended_mode":"remux","rotation_deg":90}],"experiences":[]}"""
 
-        // Test all Cloudflare expired-tunnel HTTP codes (530, 502, 521, 522, 523, 524).
-        for (deadCode in listOf(530, 502, 521, 522, 523, 524)) {
+        // Test all Cloudflare expired-tunnel HTTP codes (530, 502, 504, 521, 522, 523, 524).
+        for (deadCode in listOf(530, 502, 504, 521, 522, 523, 524)) {
             val staleCfg = CompanionPairingConfig("192.168.100.25", 8765, pin, token, tunnelUrl = staleUrl)
             val deadAttempts = AtomicInteger(0)
             val staleClient = CompanionLanClient(staleCfg).apply {
@@ -392,5 +412,74 @@ class UniversalMediaMatrixE2ETest {
         assertTrue(tlsCoord.lastFailed)
         assertTrue(tlsCoord.statusText.contains("Offline"))
         assertTrue(tlsCoord.statusText.contains("SSLHandshakeException"))
+
+        // RejectedExecutionException must NEVER leave inFlight=true or statusText stuck on Connecting...
+        val rejCoord = CompanionCatalogCoordinator(
+            ioExecutor = Executor { throw java.util.concurrent.RejectedExecutionException("pool closed") },
+            uiExecutor = Executor { it.run() },
+        )
+        assertFalse(rejCoord.onStartup(nxClient))
+        assertFalse(rejCoord.inFlight)
+        assertTrue(rejCoord.lastFailed)
+        assertTrue(rejCoord.statusText.contains("Offline"))
+        assertTrue(rejCoord.statusText.contains("RejectedExecutionException"))
+
+        // attachClient() while a previous fetch is in flight invalidates stale callback and never deadlocks.
+        val swapIo = ArrayDeque<Runnable>()
+        val swapCoord = CompanionCatalogCoordinator(
+            ioExecutor = Executor { swapIo.add(it) },
+            uiExecutor = Executor { it.run() },
+            fetchCatalogFn = {
+                CompanionLanClient.CatalogRecoveryResult(CompanionLanClient.parseCatalogJson(catalogJson))
+            },
+        )
+        assertTrue(swapCoord.onStartup(nxClient))
+        assertTrue(swapCoord.inFlight)
+        val replacementClient = CompanionLanClient(staleCfg.copy(tunnelUrl = freshUrl))
+        swapCoord.attachClient(replacementClient)
+        assertFalse(swapCoord.inFlight)
+        // Old callback runs and is safely ignored without touching new client state.
+        swapIo.removeFirst().run()
+        assertTrue(swapCoord.onCinemaTabOpened())
+        swapIo.removeFirst().run()
+        assertEquals(1, swapCoord.activeCatalog.movies.size)
+        assertFalse(swapCoord.inFlight)
+
+        // fetchCatalog() probes LAN without clobbering shared preferTunnel while off-LAN playback runs.
+        val offLanClient = CompanionLanClient(staleCfg.copy(tunnelUrl = freshUrl)).apply {
+            sleepFn = {}
+            connectionFactory = { url ->
+                if (url.host == "192.168.100.25") {
+                    FakeHttpsURLConnection(url, connectError = SocketTimeoutException("off LAN"))
+                } else {
+                    FakeHttpsURLConnection(
+                        url,
+                        statusCode = 200,
+                        bodyBytes = catalogJson.toByteArray(Charsets.UTF_8),
+                        autoProof = token to pin,
+                    )
+                }
+            }
+        }
+        // First establish Internet tunnel transport.
+        offLanClient.fetchCatalog(maxRetries = 0)
+        assertTrue(offLanClient.isUsingTunnel())
+        // During a subsequent catalog probe, preferTunnel stays true while LAN probe fails.
+        var sawUsingTunnelDuringLanProbe = false
+        offLanClient.connectionFactory = { url ->
+            if (url.host == "192.168.100.25") {
+                sawUsingTunnelDuringLanProbe = offLanClient.isUsingTunnel()
+                FakeHttpsURLConnection(url, connectError = SocketTimeoutException("off LAN"))
+            } else {
+                FakeHttpsURLConnection(
+                    url,
+                    statusCode = 200,
+                    bodyBytes = catalogJson.toByteArray(Charsets.UTF_8),
+                    autoProof = token to pin,
+                )
+            }
+        }
+        offLanClient.fetchCatalog(maxRetries = 0)
+        assertTrue("fetchCatalog() must not reset shared preferTunnel before LAN succeeds", sawUsingTunnelDuringLanProbe)
     }
 }

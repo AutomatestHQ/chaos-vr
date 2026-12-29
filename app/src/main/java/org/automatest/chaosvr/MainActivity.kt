@@ -92,6 +92,7 @@ class MainActivity : Activity() {
     }
     private val handler = Handler(Looper.getMainLooper())
     private val ioPool = Executors.newFixedThreadPool(2)
+    private val catalogPool = Executors.newSingleThreadExecutor()
     private val statPool = Executors.newSingleThreadExecutor()
 
     private lateinit var glView: GLSurfaceView
@@ -123,7 +124,7 @@ class MainActivity : Activity() {
     private var companionStatusText: String = CompanionCatalogCoordinator.DEFAULT_UNPAIRED_STATUS
     private val companionCatalogCoordinator: CompanionCatalogCoordinator by lazy {
         CompanionCatalogCoordinator(
-            ioExecutor = ioPool,
+            ioExecutor = catalogPool,
             uiExecutor = Executor { runnable -> runOnUiThread(runnable) },
             onPersistRotatedConfig = { updatedCfg ->
                 saveCompanionConfig(updatedCfg)
@@ -374,6 +375,9 @@ class MainActivity : Activity() {
                 runOnUiThread {
                     if (isFinishing || isDestroyed || playbackEpoch.get() != fbEpoch) return@runOnUiThread
                     if (::renderer.isInitialized) {
+                        if (mode == PlaybackStreamMode.TRANSCODE) {
+                            renderer.cinemaMetadataRotationDeg = 0
+                        }
                         renderer.showToast("STREAM: ${mode.queryValue.uppercase()}")
                         if (::hubOverlay.isInitialized) {
                             hubOverlay.showHint("Switching $title to ${mode.queryValue.uppercase()} stream...")
@@ -842,6 +846,7 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         stopRemotePlayRuntime()
         statPool.shutdownNow()
+        catalogPool.shutdownNow()
         ioPool.shutdownNow()
         if (::thumbnailLoader.isInitialized) {
             thumbnailLoader.shutdown()

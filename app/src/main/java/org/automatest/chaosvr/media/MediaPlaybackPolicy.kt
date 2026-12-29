@@ -271,18 +271,19 @@ object MediaPlaybackPolicy {
         if (videoWidth <= 0 || videoHeight <= 0) {
             return ScreenAspectFit(1f, 1f, rot, 0, 0)
         }
-        // Account for packed Full-SBS / Full-OU dimensions before rotation & aspect fitting.
-        val eyeW = when (stereoMode) {
+        // Rotate to display orientation first, then halve packed Full-SBS / Full-OU dimensions
+        // to match ChaosVrGlRenderer's display-space eye split before buffer UV rotation.
+        val (rotW, rotH) = UniversalMediaFormatRegistry.effectiveDisplaySize(videoWidth, videoHeight, rot)
+        val effW = when (stereoMode) {
             CinemaStereoMode.FULL_SBS, CinemaStereoMode.VR180_SBS, CinemaStereoMode.VR360_SBS ->
-                (videoWidth / 2).coerceAtLeast(1)
-            else -> videoWidth
+                (rotW / 2).coerceAtLeast(1)
+            else -> rotW
         }
-        val eyeH = when (stereoMode) {
+        val effH = when (stereoMode) {
             CinemaStereoMode.FULL_OU, CinemaStereoMode.VR360_OU ->
-                (videoHeight / 2).coerceAtLeast(1)
-            else -> videoHeight
+                (rotH / 2).coerceAtLeast(1)
+            else -> rotH
         }
-        val (effW, effH) = UniversalMediaFormatRegistry.effectiveDisplaySize(eyeW, eyeH, rot)
         val safeScreen = if (screenAspect.isFinite() && screenAspect > 0f) screenAspect else DEFAULT_SCREEN_ASPECT
         val videoAspect = (effW.toFloat() / effH.toFloat().coerceAtLeast(1f)).coerceIn(MIN_ASPECT, MAX_ASPECT)
         val scaleX: Float

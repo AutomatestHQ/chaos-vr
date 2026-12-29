@@ -30,6 +30,7 @@ class HrtfAudioSafetyHardeningTest {
     private class StubAudioSink : AudioSink {
         var lastOffloadMode: Int = -1
         var configuredFormat: Format? = null
+        var tunnelingDisabledCalls: Int = 0
 
         override fun setListener(listener: AudioSink.Listener) = Unit
         override fun supportsFormat(format: Format): Boolean = true
@@ -53,7 +54,9 @@ class HrtfAudioSafetyHardeningTest {
         override fun setAudioSessionId(audioSessionId: Int) = Unit
         override fun setAuxEffectInfo(auxEffectInfo: AuxEffectInfo) = Unit
         override fun enableTunnelingV21() = Unit
-        override fun disableTunneling() = Unit
+        override fun disableTunneling() {
+            tunnelingDisabledCalls++
+        }
         override fun setVolume(volume: Float) = Unit
         override fun pause() = Unit
         override fun flush() = Unit
@@ -115,9 +118,17 @@ class HrtfAudioSafetyHardeningTest {
             assertTrue("configure() must fail closed for $bad", threw)
         }
 
-        // Offload mode can NEVER be enabled on the guarded sink.
+        // Offload mode can NEVER be enabled and hardware tunneling fails closed on the guarded sink.
         guard.setOffloadMode(DefaultAudioSink.OFFLOAD_MODE_ENABLED_GAPLESS_REQUIRED)
         assertEquals(DefaultAudioSink.OFFLOAD_MODE_DISABLED, delegate.lastOffloadMode)
+        var threwTunnel = false
+        try {
+            guard.enableTunnelingV21()
+        } catch (_: UnsupportedOperationException) {
+            threwTunnel = true
+        }
+        assertTrue("enableTunnelingV21() must fail closed", threwTunnel)
+        assertEquals(1, delegate.tunnelingDisabledCalls)
 
         // Valid RAW PCM formats (1/2/6/8 channels, 16/24/32/float) pass through cleanly while still denying offload.
         for (ch in listOf(1, 2, 6, 8)) {

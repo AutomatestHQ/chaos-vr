@@ -817,6 +817,7 @@ def extract_subtitle_webvtt(
     buf = bytearray()
     exceeded = False
     timed_out = False
+    read_failed = False
     completed_read = False
     deadline = time.monotonic() + _SUBTITLE_TIMEOUT_S
     try:
@@ -841,6 +842,7 @@ def extract_subtitle_webvtt(
                     except InterruptedError:
                         continue
                     except (OSError, ValueError):
+                        read_failed = True
                         break
                     if not ready:
                         timed_out = True
@@ -853,7 +855,7 @@ def extract_subtitle_webvtt(
                 if len(buf) > MAX_SUBTITLE_BYTES:
                     exceeded = True
                     break
-        completed_read = not exceeded and not timed_out
+        completed_read = not exceeded and not timed_out and not read_failed
     finally:
         if proc.stdout is not None:
             try:
@@ -895,7 +897,7 @@ def extract_subtitle_webvtt(
         raise ValueError("subtitle exceeds size limit")
     if timed_out:
         raise RuntimeError("Embedded subtitle extraction timed out")
-    if proc.returncode != 0:
+    if read_failed or proc.returncode != 0:
         raise RuntimeError("Embedded subtitle extraction failed")
     if buf.count(b"-->") > MAX_SUBTITLE_CUES:
         raise ValueError("subtitle exceeds cue limit")
