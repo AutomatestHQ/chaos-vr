@@ -19,7 +19,7 @@ class KidSafetySuiteTest {
         shield.onPointerDown(0.5f, 0.5f, 1, 100L)
         assertEquals(0.5f, shield.holdProgress(2_600L), 1e-3f)
         assertEquals(3, shield.remainingHoldSeconds(2_600L))
-        assertTrue(!shield.onHoldTick(4_900L))
+        assertEquals(false, shield.onHoldTick(4_900L))
         shield.onPointerUp(4_900L)
         assertEquals(ShieldState.ABORT_FLASH, shield.state)
         // Releasing outside HOLDING is a no-op.
@@ -61,14 +61,24 @@ class KidSafetySuiteTest {
         assertEquals(RestMode.REST_BREAK_20S, timer.mode)
         timer.tickRest(20L)
         assertEquals(RestMode.ACTIVE, timer.mode)
+        assertEquals(20L, timer.remainingRestSeconds())
         timer.setSessionCapMinutes(20)
         assertEquals(20, timer.sessionCapMinutes)
+        var rejectedCap = false
+        try {
+            timer.setSessionCapMinutes(15)
+        } catch (_: IllegalArgumentException) {
+            rejectedCap = true
+        }
+        assertTrue(rejectedCap)
         timer.parentEndSession()
         assertEquals(RestMode.SESSION_CAP_REACHED, timer.mode)
 
         val bus = AcousticSafetyBus()
         assertEquals(0, bus.submitStereoPcm(FloatArray(0), 48_000).size)
         assertEquals(0.0, bus.estimateSplDba(FloatArray(0)), 1e-9)
+        val quiet = FloatArray(480) { 0.01f }
+        assertEquals(0.01f, bus.submitStereoPcm(quiet, 48_000)[0], 1e-6f)
         val fullScale = FloatArray(4800) { i -> sin(2.0 * PI * 1000.0 * (i / 2) / 48000.0).toFloat() }
         val limited = bus.submitStereoPcm(fullScale, 48_000)
         assertTrue(bus.estimateSplDba(limited) <= 82.001)

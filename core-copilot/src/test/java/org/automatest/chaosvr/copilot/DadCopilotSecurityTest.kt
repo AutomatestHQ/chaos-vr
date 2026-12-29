@@ -68,6 +68,8 @@ class DadCopilotSecurityTest {
         assertEquals(0, tm.acceptedIssuers.size)
 
         assertThrowsCert { tm.checkClientTrusted(null, "ECDHE_ECDSA") }
+        assertThrowsCert { tm.checkClientTrusted(emptyArray(), "ECDHE_ECDSA") }
+        assertThrowsCert { tm.checkServerTrusted(arrayOf(evilCert), "ECDHE_ECDSA") }
         assertThrowsCert { tm.checkClientTrusted(arrayOf(evilCert), "ECDHE_ECDSA") }
         assertThrowsCert { tm.checkClientTrusted(arrayOf(caCert), "ECDHE_ECDSA") }
         assertThrowsCert { tm.checkClientTrusted(arrayOf(curCert, nxtCert), "ECDHE_ECDSA") }
@@ -96,12 +98,19 @@ class DadCopilotSecurityTest {
     fun rejectsOutOfRangeAllowlistCommands() {
         assertTrue(DadCopilotCommandRouter.dispatch("comfort.set_ipd", "54.0") is CommandReceipt.Accepted)
         assertTrue(DadCopilotCommandRouter.dispatch("comfort.set_ipd", "bad") is CommandReceipt.Rejected)
+        assertTrue(DadCopilotCommandRouter.dispatch("comfort.set_ipd", "NaN") is CommandReceipt.Rejected)
+        assertTrue(DadCopilotCommandRouter.dispatch("comfort.set_ipd", "49.9") is CommandReceipt.Rejected)
         assertTrue(DadCopilotCommandRouter.dispatch("comfort.set_ipd", "75") is CommandReceipt.Rejected)
         assertTrue(DadCopilotCommandRouter.dispatch("comfort.set_parallax", "1.0") is CommandReceipt.Accepted)
         assertTrue(DadCopilotCommandRouter.dispatch("comfort.set_parallax", "bad") is CommandReceipt.Rejected)
+        assertTrue(DadCopilotCommandRouter.dispatch("comfort.set_parallax", "Infinity") is CommandReceipt.Rejected)
+        assertTrue(DadCopilotCommandRouter.dispatch("comfort.set_parallax", "-0.1") is CommandReceipt.Rejected)
         assertTrue(DadCopilotCommandRouter.dispatch("comfort.set_parallax", "2.5") is CommandReceipt.Rejected)
         assertTrue(DadCopilotCommandRouter.dispatch("audio.set_volume_cap", "80") is CommandReceipt.Accepted)
         assertTrue(DadCopilotCommandRouter.dispatch("audio.set_volume_cap", "bad") is CommandReceipt.Rejected)
+        assertTrue(DadCopilotCommandRouter.dispatch("audio.set_volume_cap", "NaN") is CommandReceipt.Rejected)
+        assertTrue(DadCopilotCommandRouter.dispatch("audio.set_volume_cap", "49.9") is CommandReceipt.Rejected)
+        assertTrue(DadCopilotCommandRouter.dispatch("audio.set_volume_cap", "82.1") is CommandReceipt.Rejected)
         assertTrue(DadCopilotCommandRouter.dispatch("audio.set_volume_cap", "95") is CommandReceipt.Rejected)
         assertTrue(DadCopilotCommandRouter.dispatch("media.transport", "play") is CommandReceipt.Accepted)
         assertTrue(DadCopilotCommandRouter.dispatch("media.transport", "rewind-fast") is CommandReceipt.Rejected)

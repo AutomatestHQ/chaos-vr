@@ -317,11 +317,7 @@ class MainActivity : Activity() {
             onDeckTileActivated = { tileId, expectedTargetKey ->
                 runOnUiThread {
                     if (!isFinishing && !isDestroyed && session.diegeticMenuOpen) {
-                        if (expectedTargetKey != null) {
-                            val currentKey = CardooInputRouter.dwellTargetKey(tileId, session.snapshotDeckRenderState())
-                            if (currentKey != expectedTargetKey) return@runOnUiThread
-                        }
-                        activateDeckTile(tileId, viaDwell = true)
+                        activateDeckTile(tileId, viaDwell = true, expectedTargetKey = expectedTargetKey)
                     }
                 }
             }
@@ -800,9 +796,9 @@ class MainActivity : Activity() {
                 true
             }
             CardooInputRouter.CardooCommand.DeckSelectGazed -> {
-                val tile = renderer.gazedDeckTile
-                if (tile >= 0) {
-                    activateDeckTile(tile, viaDwell = false)
+                val target = renderer.gazedDeckTarget
+                if (target != null) {
+                    activateDeckTile(target.first, viaDwell = false, expectedTargetKey = target.second)
                 } else {
                     session.closeDiegeticMenu()
                     syncDeckStateToRenderer()
@@ -961,9 +957,9 @@ class MainActivity : Activity() {
     private fun dispatchCardooSingleTap() {
         if (session.restTimer.mode != RestMode.ACTIVE) return
         if (session.diegeticMenuOpen) {
-            val tile = renderer.gazedDeckTile
-            if (tile >= 0) {
-                activateDeckTile(tile, viaDwell = false)
+            val target = renderer.gazedDeckTarget
+            if (target != null) {
+                activateDeckTile(target.first, viaDwell = false, expectedTargetKey = target.second)
             } else {
                 session.closeDiegeticMenu()
                 syncDeckStateToRenderer()
@@ -1024,8 +1020,10 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun activateDeckTile(tileId: Int, viaDwell: Boolean) {
+    private fun activateDeckTile(tileId: Int, viaDwell: Boolean, expectedTargetKey: String) {
         if (session.restTimer.mode != RestMode.ACTIVE) return
+        val deckSnap = session.snapshotDeckRenderState()
+        if (CardooInputRouter.dwellTargetKey(tileId, deckSnap) != expectedTargetKey) return
         fun playActionChime(fallback: () -> Unit) {
             if (viaDwell) audioEngine.playDwellLock() else fallback()
         }
@@ -1112,7 +1110,7 @@ class MainActivity : Activity() {
                 playActionChime { audioEngine.playWorldSwitch() }
             }
             in CardooInputRouter.DECK_TILE_P2_ITEM_BASE until (CardooInputRouter.DECK_TILE_P2_ITEM_BASE + CardooInputRouter.DECK_LIBRARY_ITEMS_PER_PAGE) -> {
-                val entry = session.deckLibraryPageItems().getOrNull(tileId - CardooInputRouter.DECK_TILE_P2_ITEM_BASE)
+                val entry = deckSnap.libraryPageItems.getOrNull(tileId - CardooInputRouter.DECK_TILE_P2_ITEM_BASE)
                 if (entry != null) {
                     launchDeckLibraryEntry(entry, viaDwell)
                 }
@@ -2257,8 +2255,14 @@ class MainActivity : Activity() {
         }
         lastSyncedDeckOpen = deckOpen
         if (::renderer.isInitialized) {
-            renderer.diegeticMenuOpen = deckOpen
-            renderer.deckState = session.snapshotDeckRenderState()
+            val snap = session.snapshotDeckRenderState()
+            if (deckOpen) {
+                renderer.deckState = snap
+                renderer.diegeticMenuOpen = true
+            } else {
+                renderer.diegeticMenuOpen = false
+                renderer.deckState = snap
+            }
         }
         if (::imuDriver.isInitialized) {
             // Pause auto-walk and step pulses while Deck, Parent Drawer, or Eye Break is active.

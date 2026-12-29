@@ -25,10 +25,10 @@ import java.io.File
 /**
  * Cycle 5 end-to-end solidification tests (#73):
  *  - Glasses-only transitions across Control Deck Page 1 & Page 2 (LOOK / EXPERIENCE / CINEMA)
- *  - DeckDwellTracker target-key refresh safety (mid-dwell refresh cannot silently shift targets)
+ *  - DeckDwellTracker target-key refresh safety, cooldown transitions & non-monotonic clock guard
  *  - Pagination clamping across local/remote library changes
- *  - Universal X overlay escape, 3-band non-overlap, ADR-007 non-skippable RestSanctuaryOverlay
- *  - Idempotent SAVED playback, KeepScreenOnPolicy, and Caliber v2.0 restraint invariants
+ *  - Universal X close IDs, 3-band non-overlap, ADR-007 non-skippable RestSanctuaryOverlay
+ *  - Idempotent SAVED playback, KeepScreenOnPolicy & scoped non-null stale-target guard contracts
  */
 class Cycle5EndToEndPolicyTest {
     private fun remote(id: String, fn: String, title: String, kind: String, size: Long) =
@@ -51,6 +51,14 @@ class Cycle5EndToEndPolicyTest {
     private fun local(title: String, fn: String, size: Long, mode: CinemaStereoMode = CinemaStereoMode.REALTIME_2D_TO_3D) =
         LocalMovieItem(title, File("/tmp/$fn"), null, mode, size)
 
+    private fun sliceBetween(src: String, start: String, end: String): String {
+        val s = src.indexOf(start)
+        assertTrue("Missing start delimiter: $start", s >= 0)
+        val e = src.indexOf(end, s + start.length)
+        assertTrue("Missing end delimiter: $end", e >= 0)
+        return src.substring(s, e)
+    }
+
     @Test
     fun deckDwellTrackerResetsWhenLibraryRefreshReplacesEntryAtSameSlot() {
         val entryA = CardooInputRouter.DeckLibraryEntry(
@@ -58,8 +66,9 @@ class Cycle5EndToEndPolicyTest {
             title = "Alpha",
             status = CardooInputRouter.DeckLibraryStatus.STREAM,
             kind = CardooInputRouter.DeckLibraryItemKind.MOVIE_REMOTE,
+            mediaFilename = "alpha.mp4",
         )
-        val entryB = entryA.copy(id = "movie-b", title = "Beta")
+        val entryB = entryA.copy(id = "movie-b", title = "Beta", mediaFilename = "beta.mp4")
         val stateBefore = CardooInputRouter.DeckRenderState(
             page = CardooInputRouter.DECK_PAGE_LIBRARY,
             libraryTab = CardooInputRouter.DeckLibraryTab.MOVIES,
@@ -71,6 +80,9 @@ class Cycle5EndToEndPolicyTest {
         val stateSameIdDifferentKind = stateBefore.copy(
             libraryPageItems = listOf(entryA.copy(kind = CardooInputRouter.DeckLibraryItemKind.MOVIE_LOCAL)),
         )
+        val stateSameIdDifferentFile = stateBefore.copy(
+            libraryPageItems = listOf(entryA.copy(mediaFilename = "alpha-directors-cut.mp4")),
+        )
 
         val slot0 = CardooInputRouter.DECK_TILE_P2_ITEM_BASE
         val keyA = CardooInputRouter.dwellTargetKey(slot0, stateBefore)
@@ -78,13 +90,16 @@ class Cycle5EndToEndPolicyTest {
         val keyB = CardooInputRouter.dwellTargetKey(slot0, stateRefreshedShifted)
         val keyTab = CardooInputRouter.dwellTargetKey(slot0, stateSameIdDifferentTab)
         val keyKind = CardooInputRouter.dwellTargetKey(slot0, stateSameIdDifferentKind)
+        val keyFile = CardooInputRouter.dwellTargetKey(slot0, stateSameIdDifferentFile)
 
         assertNotNull(keyA)
         assertEquals(keyA, keyASame)
         assertTrue(keyA != keyB)
         assertTrue(keyA != keyTab)
         assertTrue(keyA != keyKind)
+        assertTrue(keyA != keyFile)
         assertNull(CardooInputRouter.dwellTargetKey(-1, stateBefore))
+        assertNull(CardooInputRouter.dwellTargetKey(999, CardooInputRouter.DeckRenderState()))
         assertNull(CardooInputRouter.dwellTargetKey(slot0 + 5, stateBefore))
         assertEquals("p0:tile:${CardooInputRouter.DECK_TILE_LOOK}", CardooInputRouter.dwellTargetKey(CardooInputRouter.DECK_TILE_LOOK, CardooInputRouter.DeckRenderState()))
 
@@ -107,11 +122,19 @@ class Cycle5EndToEndPolicyTest {
         assertEquals(-1, dwell.update(true, slot0, 3_500L, keyTab).firedTileId)
         assertEquals(-1, dwell.update(true, slot0, 3_600L, keyTab).firedTileId)
         assertEquals(0f, dwell.update(true, slot0, 3_800L, keyTab).progress, 1e-4f)
+        assertEquals(-1, dwell.update(true, slot0, 4_999L, keyTab).firedTileId)
         assertEquals(slot0, dwell.update(true, slot0, 5_000L, keyTab).firedTileId)
         // Same slot id with different entry kind also resets cleanly.
         assertEquals(0f, dwell.update(true, slot0, 5_500L, keyKind).progress, 1e-4f)
         assertEquals(-1, dwell.update(true, slot0, 6_000L, keyKind).firedTileId)
         assertEquals(slot0, dwell.update(true, slot0, 6_700L, keyKind).firedTileId)
+        // Backward clock jump resets active cooldown cleanly without locking dwell out.
+        assertEquals(0f, dwell.update(true, slot0, 100L, keyFile).progress, 1e-4f)
+        assertEquals(slot0, dwell.update(true, slot0, 1_300L, keyFile).firedTileId)
+        // Cooldown arithmetic near Long.MAX_VALUE saturates instead of overflowing negative.
+        assertEquals(0f, dwell.update(true, slot0, Long.MAX_VALUE - 1_200L, keyA).progress, 1e-4f)
+        assertEquals(slot0, dwell.update(true, slot0, Long.MAX_VALUE, keyA).firedTileId)
+        assertEquals(-1, dwell.update(true, slot0, Long.MAX_VALUE, keyB).firedTileId)
     }
 
     @Test
@@ -135,7 +158,8 @@ class Cycle5EndToEndPolicyTest {
         // Enter VR -> open Deck Page 1 -> cycle pillars & toggles -> jump to Page 2.
         s.enterVrMode()
         assertTrue(s.isVrMode)
-        s.toggleDiegeticMenu()
+        assertTrue(s.toggleDiegeticMenu())
+        assertTrue(s.diegeticMenuOpen)
         assertEquals(CardooInputRouter.DECK_PAGE_CONTROL, s.deckPage)
         assertTrue(s.toggleAutoWalk())
         assertTrue(s.autoWalkEnabled)
@@ -151,15 +175,18 @@ class Cycle5EndToEndPolicyTest {
         assertTrue(s.toggleCinemaReclineMode())
         assertEquals(CinemaStereoMode.FULL_SBS, s.cycleCinemaStereoMode())
 
-        // BT step traverses Page 1 -> Page 2 page 0 -> Page 2 page 1 -> Page 1.
+        // BT step traverses Page 1 -> Page 2 page 0 -> Page 2 page 1 -> Page 1 wrap.
         s.selectDeckLibraryTab(CardooInputRouter.DeckLibraryTab.MOVIES)
         assertEquals(CardooInputRouter.DECK_PAGE_LIBRARY to 0, s.stepDeckForward())
         assertEquals(8, s.deckLibraryPageItems().size)
         assertEquals(CardooInputRouter.DeckLibraryStatus.OFFLINE, s.deckLibraryPageItems().first().status)
         assertEquals(CardooInputRouter.DECK_PAGE_LIBRARY to 1, s.stepDeckForward())
         assertEquals(2, s.deckLibraryPageItems().size)
+        assertEquals(CardooInputRouter.DECK_PAGE_CONTROL to 0, s.stepDeckForward())
 
         // Background shrink from 2 pages to 1 clamps deckLibraryPage back to 0.
+        assertEquals(CardooInputRouter.DECK_PAGE_LIBRARY to 0, s.stepDeckForward())
+        assertEquals(CardooInputRouter.DECK_PAGE_LIBRARY to 1, s.stepDeckForward())
         s.setCompanionState(
             cfg,
             CompanionCatalog(
@@ -178,9 +205,11 @@ class Cycle5EndToEndPolicyTest {
         assertEquals(ExperienceCatalog.ALL_EXPERIENCES.size, s.deckLibraryEntries().size)
         assertEquals(CardooInputRouter.DECK_PAGE_CONTROL to 0, s.stepDeckBackward())
 
-        // Back to LOOK resets cinema view flags safely and EXIT VR closes Deck cleanly.
+        // Returning to LOOK switches activeWorld back to Voxel Bastion while preserving cinema prefs.
         s.selectPillar(ChaosPillar.LOOK)
         assertEquals(StereoWorldScene.VOXEL_BASTION_SLUG, s.activeWorld)
+        assertTrue(s.cinemaImmersiveFullscreen)
+        assertTrue(s.cinemaReclineMode)
         s.exitVrMode()
         assertFalse(s.isVrMode)
         assertFalse(s.diegeticMenuOpen)
@@ -188,35 +217,67 @@ class Cycle5EndToEndPolicyTest {
     }
 
     @Test
-    fun endToEndOverlayEscapeSavedKeepScreenOnAndDwellGuardInvariantsHold() {
-        // 3-band non-overlap at 360dp landscape (3x density).
+    fun overlayEscapeSavedKeepScreenOnAndScopedDwellGuardsHold() {
+        // 3-band non-overlap at 360dp landscape (3x density) with positive scroll budgets.
         val vp = 360 * 3
         val topChrome = 130 * 3
         val cinemaFixed = 176 * 3
         val expFixed = 92 * 3
-        assertTrue(topChrome + OverlayLayoutPolicy.computeCinemaScrollMaxHeightPx(vp, topChrome, cinemaFixed) + cinemaFixed <= vp)
-        assertTrue(topChrome + OverlayLayoutPolicy.computePanelScrollMaxHeightPx(vp, topChrome, expFixed) + expFixed <= vp)
+        val cinemaMax = OverlayLayoutPolicy.computeCinemaScrollMaxHeightPx(vp, topChrome, cinemaFixed)
+        val expMax = OverlayLayoutPolicy.computePanelScrollMaxHeightPx(vp, topChrome, expFixed)
+        assertEquals(54 * 3, cinemaMax)
+        assertEquals(138 * 3, expMax)
+        assertTrue(topChrome + cinemaMax + cinemaFixed <= vp)
+        assertTrue(topChrome + expMax + expFixed <= vp)
 
-        // Idempotent SAVED guard never re-downloads ready offline media.
+        // Idempotent SAVED guard never re-downloads ready offline media or trusts stale percent=100.
         assertEquals(SaveActionKind.PLAY_LOCAL, DownloadProgressFormatter.resolveSaveAction(false, true, false))
         assertTrue(DownloadProgressFormatter.isExistingFileReady(true, 4_096L, 4_096L))
         assertFalse(DownloadProgressFormatter.isSlotSaved(isLocalReady = false, hasError = false))
+        assertTrue(DownloadProgressFormatter.isSlotSaved(isLocalReady = true, hasError = false))
+        assertFalse(DownloadProgressFormatter.isSlotSaved(isLocalReady = true, hasError = true))
 
         // KeepScreenOnPolicy remains awake only while resumed with an active reason.
         assertFalse(KeepScreenOnPolicy.shouldKeepScreenOn(false, true, true, 2, true))
         assertTrue(KeepScreenOnPolicy.shouldKeepScreenOn(true, true, false, 0, false))
         assertFalse(KeepScreenOnPolicy.shouldKeepScreenOn(true, false, false, 0, false))
 
-        // Source contracts: target-key dwell guard wired end-to-end across renderer & MainActivity,
-        // and ADR-007 RestSanctuaryOverlay remains strictly non-skippable.
+        // Scoped source contracts across renderer, MainActivity, overlays & ADR-007 rest screen.
         val renderer = File("src/main/java/org/automatest/chaosvr/gl/ChaosVrGlRenderer.kt").readText()
         val main = File("src/main/java/org/automatest/chaosvr/MainActivity.kt").readText()
+        val hub = File("src/main/java/org/automatest/chaosvr/ui/KidHubOverlay.kt").readText()
+        val parent = File("src/main/java/org/automatest/chaosvr/ui/ParentDrawerView.kt").readText()
+        val pair = File("src/main/java/org/automatest/chaosvr/ui/CompanionPairDialog.kt").readText()
         val rest = File("src/main/java/org/automatest/chaosvr/ui/RestSanctuaryOverlay.kt").readText()
+
         assertTrue(renderer.contains("CardooInputRouter.dwellTargetKey(hitTile, state)"))
         assertTrue(renderer.contains("deckDwellTracker.update(true, activeHitTile, nowMs, dwellKey)"))
+        assertTrue(renderer.contains("gazedDeckTarget = if (dwellSnap.tileId >= 0 && dwellKey != null) dwellSnap.tileId to dwellKey else null"))
         assertTrue(renderer.contains("onDeckTileActivated?.invoke(dwellSnap.firedTileId, dwellKey)"))
-        assertTrue(main.contains("CardooInputRouter.dwellTargetKey(tileId, session.snapshotDeckRenderState())"))
-        assertTrue(main.contains("if (currentKey != expectedTargetKey) return@runOnUiThread"))
+
+        val onActivated = sliceBetween(main, "onDeckTileActivated = {", "val root = FrameLayout")
+        assertTrue(onActivated.contains("activateDeckTile(tileId, viaDwell = true, expectedTargetKey = expectedTargetKey)"))
+
+        val btSelect = sliceBetween(main, "CardooInputRouter.CardooCommand.DeckSelectGazed -> {", "CardooInputRouter.CardooCommand.ToggleCinemaViewMode")
+        assertTrue(btSelect.contains("renderer.gazedDeckTarget"))
+        assertTrue(btSelect.contains("expectedTargetKey = target.second"))
+
+        val singleTap = sliceBetween(main, "private fun dispatchCardooSingleTap()", "val spriteHit =")
+        assertTrue(singleTap.contains("renderer.gazedDeckTarget"))
+        assertTrue(singleTap.contains("expectedTargetKey = target.second"))
+
+        val activateFn = sliceBetween(main, "private fun activateDeckTile(tileId: Int, viaDwell: Boolean, expectedTargetKey: String)", "CardooInputRouter.DECK_TILE_SEEK_BACK")
+        assertTrue(activateFn.contains("CardooInputRouter.dwellTargetKey(tileId, deckSnap) != expectedTargetKey"))
+        assertTrue(activateFn.contains("deckSnap.libraryPageItems.getOrNull("))
+
+        val syncDeck = sliceBetween(main, "private fun syncDeckStateToRenderer()", "private fun syncParentDrawer()")
+        assertTrue(syncDeck.indexOf("renderer.deckState = snap") < syncDeck.indexOf("renderer.diegeticMenuOpen = true"))
+
+        for (id in listOf("hint_dismiss_btn", "active_downloads_dismiss_btn", "look_panel_close_btn", "exp_panel_close_btn", "enjoy_panel_close_btn")) {
+            assertTrue("Missing $id in KidHubOverlay.kt", hub.contains("\"$id\""))
+        }
+        assertTrue(parent.contains("\"parent_close_x_btn\""))
+        assertTrue(pair.contains("\"companion_pair_close_x\""))
         assertFalse(rest.contains("✕"))
         assertFalse(rest.contains("setOnClickListener"))
     }
