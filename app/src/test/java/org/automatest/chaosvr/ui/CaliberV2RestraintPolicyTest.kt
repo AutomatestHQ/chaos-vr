@@ -133,7 +133,7 @@ class CaliberV2RestraintPolicyTest {
 
     @Test
     fun allTargetChromeTypographySnapsToThreeSizeScale() {
-        val files = listOf("KidHubOverlay.kt", "ParentDrawerView.kt", "BastionHudView.kt")
+        val files = listOf("KidHubOverlay.kt", "ParentDrawerView.kt", "BastionHudView.kt", "CompanionPairDialog.kt")
         for (file in files) {
             val src = readUiCode(file)
             assertFalse("Unexpected setTextSize() bypass in $file", setTextSizeRegex.containsMatchIn(src))
@@ -257,6 +257,69 @@ class CaliberV2RestraintPolicyTest {
 
         // #4ADE32 text must never sit on #3C8527 (2.58:1 fail)
         assertTrue(contrast("#4ADE32", "#3C8527") < 3.0)
+    }
+
+    @Test
+    fun caliberV2StragglersAndAsyncDeckStatContractsHold() {
+        val pair = readUiCode("CompanionPairDialog.kt")
+        assertFalse(pair.contains("AlertDialog"))
+        assertTrue(pair.contains("Dialog(context)"))
+        assertTrue(pair.contains("\"#162033\""))
+        assertTrue(pair.contains("\"#64748B\""))
+        assertTrue(pair.contains("\"#CBD5E1\""))
+        assertTrue(pair.contains("\"#1E293B\""))
+        assertTrue(pair.contains("\"companion_pair_close_x\""))
+        assertTrue(pair.contains("\"✕\""))
+        assertEquals(1, emeraldHexRegex.findAll(pair).count())
+        val connectBlock = sliceBetween(pair, "val connectBtn =", "actionsRow.addView", "connectBtn")
+        assertTrue(connectBlock.contains("\"#3C8527\""))
+        val btnHelper = sliceBetween(pair, "fun makeActionBtn(", "val actionsRow =", "makeActionBtn")
+        assertTrue(btnHelper.contains("setTextColor(Color.parseColor(\"#FFFFFF\"))"))
+        assertTrue(btnHelper.contains("\"#64748B\""))
+
+        val worldCard = readUiCode("WorldCardView.kt")
+        assertTrue(worldCard.contains("textSize = 12.5f * density"))
+        assertTrue(worldCard.contains("textSize = 11f * density"))
+        assertTrue(worldCard.contains("if (selectedWorld) 2f else 1.5f"))
+        assertFalse(worldCard.contains("3.4f"))
+        assertTrue(worldCard.contains("\"#4ADE32\""))
+
+        val shield = readUiCode("TouchShieldRingView.kt")
+        assertTrue(shield.contains("textSize = 14f * density"))
+        assertTrue(shield.contains("textSize = 11f * density"))
+
+        val thumbs = readUiCode("MediaThumbnailLoader.kt")
+        val thumbSizes = textSizeAssignRegex.findAll(thumbs).map { it.groupValues[1].lowercase() }.toList()
+        assertEquals(listOf("14f", "11f", "12.5f"), thumbSizes)
+
+        val main = stripKotlinComments(File("src/main/java/org/automatest/chaosvr/MainActivity.kt").readText())
+        val launchFn = sliceBetween(main, "private fun launchDeckLibraryEntry(", "private fun dispatchCardooDoubleTap()", "launchDeckLibraryEntry")
+        assertTrue(launchFn.contains("checkLocalReadyAsync("))
+        assertFalse(launchFn.contains(".isFile"))
+        assertFalse(launchFn.contains(".length()"))
+        val helperFn = sliceBetween(main, "private fun checkLocalReadyAsync(", "private fun launchDeckLibraryEntry(", "checkLocalReadyAsync")
+        assertTrue(helperFn.contains("statPool.execute"))
+        assertTrue(helperFn.contains("session.isVrMode && !session.parentDrawerOpen"))
+        assertTrue(helperFn.contains("session.diegeticMenuOpen"))
+        assertTrue(helperFn.contains("RejectedExecutionException"))
+        val pairFull = readUiCode("CompanionPairDialog.kt")
+        assertTrue(pairFull.contains("ScrollView(context)"))
+        assertTrue(pairFull.contains("errorView.visibility = View.VISIBLE"))
+        assertTrue(pairFull.contains("SOFT_INPUT_ADJUST_RESIZE"))
+        assertTrue(pairFull.contains("addTextChangedListener"))
+        assertTrue(sliceBetween(pairFull, "val closeBtn =", "titleRow.addView", "closeBtn").contains("isFocusable = true"))
+        assertTrue(worldCard.contains("tagPaint.breakText("))
+        assertTrue(worldCard.contains("isHighSurrogate()"))
+        assertTrue(thumbs.contains("paint.breakText("))
+        assertTrue(thumbs.contains("isHighSurrogate()"))
+        val nextPageBlock = sliceBetween(main, "CardooInputRouter.CardooCommand.DeckNextPage -> {", "CardooInputRouter.CardooCommand.DeckPrevPage -> {", "DeckNextPage")
+        assertTrue(nextPageBlock.contains("deckLaunchEpoch.incrementAndGet()"))
+        val prevPageBlock = sliceBetween(main, "CardooInputRouter.CardooCommand.DeckPrevPage -> {", "CardooInputRouter.CardooCommand.DeckSelectGazed -> {", "DeckPrevPage")
+        assertTrue(prevPageBlock.contains("deckLaunchEpoch.incrementAndGet()"))
+        val activateBlock = sliceBetween(main, "private fun activateDeckTile(", "CardooInputRouter.DECK_TILE_LOOK -> {", "activateDeckTile")
+        assertTrue(activateBlock.contains("deckLaunchEpoch.incrementAndGet()"))
+        val router = stripKotlinComments(File("src/main/java/org/automatest/chaosvr/media/CardooInputRouter.kt").readText())
+        assertFalse(router.contains("ToggleCinemaViewMode"))
     }
 
     @Test

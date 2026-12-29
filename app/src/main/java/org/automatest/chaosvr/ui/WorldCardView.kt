@@ -29,12 +29,12 @@ class WorldCardView(
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
-        textSize = 13.5f * density
+        textSize = 12.5f * density
         isFakeBoldText = true
     }
     private val tagPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.rgb(226, 232, 240)
-        textSize = 9.5f * density
+        textSize = 11f * density
     }
     private val cardRect = RectF()
     private val iconPath = Path()
@@ -91,13 +91,21 @@ class WorldCardView(
 
         drawBadgeIcon(canvas, width - 28f * density, 26f * density, 12f * density, accentCol)
 
-        // Title and short tagline
+        // Title and short tagline (surrogate-safe truncation inside 20dp corner clearance)
         canvas.drawText(theme.title, 14f * density, height - 28f * density, titlePaint)
-        val shortTag = if (theme.tagline.length > 22) theme.tagline.take(21) + "…" else theme.tagline
+        val maxTagWidth = (width - 32f * density).coerceAtLeast(0f)
+        val shortTag = if (tagPaint.measureText(theme.tagline) <= maxTagWidth) {
+            theme.tagline
+        } else {
+            val avail = (maxTagWidth - tagPaint.measureText("…")).coerceAtLeast(0f)
+            var cut = tagPaint.breakText(theme.tagline, true, avail, null).coerceAtLeast(0)
+            if (cut > 0 && theme.tagline[cut - 1].isHighSurrogate()) cut -= 1
+            theme.tagline.take(cut) + "…"
+        }
         canvas.drawText(shortTag, 14f * density, height - 13f * density, tagPaint)
 
         // Active Voxel Emerald focus border (#4ADE32) vs calm hairline
-        strokePaint.strokeWidth = (if (selectedWorld) 3.4f else 1.5f) * density
+        strokePaint.strokeWidth = (if (selectedWorld) 2f else 1.5f) * density
         strokePaint.color = if (selectedWorld) Color.parseColor("#4ADE32") else Color.parseColor("#64748B")
         canvas.drawRoundRect(cardRect, cornerPx, cornerPx, strokePaint)
     }

@@ -533,6 +533,7 @@ class ChaosVrSessionController {
                 cinemaPlaying = cinemaPlaying,
                 libraryTab = deckLibraryTab,
                 libraryPage = deckLibraryPage,
+                libraryPageCount = deckLibraryPageCount(deckLibraryTab),
                 worldCount = StereoWorldScene.ALL_THEMES.size,
             )
         }

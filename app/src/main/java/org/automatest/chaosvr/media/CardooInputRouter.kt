@@ -114,8 +114,6 @@ object CardooInputRouter {
     const val GAZE_RECENTER_EXIT_PITCH_DEG = -58f
     const val GAZE_RECENTER_DWELL_MS = 2_000L
     const val DEFAULT_MIN_KEY_INTERVAL_MS = 180L
-    const val DEFAULT_DOUBLE_CLICK_WINDOW_MS = 450L
-    const val DEFAULT_CONTACT_BOUNCE_MS = 35L
     const val FEEDBACK_CUE_DURATION_MS = DECK_TOAST_DURATION_MS
 
     const val CUE_SHAPE_RING = 0
@@ -139,7 +137,6 @@ object CardooInputRouter {
     sealed class CardooCommand {
         object None : CardooCommand()
         object ToggleDiegeticMenu : CardooCommand()
-        object ToggleCinemaViewMode : CardooCommand()
         object CycleStereoMode : CardooCommand()
         object NextItem : CardooCommand()
         object PrevItemOrSurround : CardooCommand()
@@ -860,24 +857,15 @@ object CardooInputRouter {
     }
 
     /**
-     * Stateful debounce + repeat suppression + HEADSETHOOK double-click detector for CardoO VR Max
-     * Bluetooth media/volume buttons. Uses injected timestamps so JVM tests are deterministic.
+     * Stateful debounce + repeat suppression for CardoO VR Max Bluetooth media/volume buttons.
+     * Single KEY_HEADSETHOOK tap toggles the 3D Control Deck when closed or selects the gazed tile
+     * when open (ADR-019); uses injected timestamps so JVM tests are deterministic.
      */
     class CardooKeyDebouncer(
         val minKeyIntervalMs: Long = DEFAULT_MIN_KEY_INTERVAL_MS,
-        val doubleClickWindowMs: Long = DEFAULT_DOUBLE_CLICK_WINDOW_MS,
-        private val contactBounceMs: Long = DEFAULT_CONTACT_BOUNCE_MS,
     ) {
         private var lastAcceptedMs: Long = 0L
         private var hasAccepted: Boolean = false
-        private var lastHeadsetHookMs: Long = 0L
-        private var hasHeadsetHook: Boolean = false
-        private var lastDeckOpen: Boolean = false
-
-        fun clearPendingDoubleClick() {
-            hasHeadsetHook = false
-            lastHeadsetHookMs = 0L
-        }
 
         fun routeKeyDown(
             pillar: ChaosPillar,
@@ -886,41 +874,12 @@ object CardooInputRouter {
             nowMs: Long,
             deckOpen: Boolean = false,
         ): CardooCommand {
-            if (deckOpen != lastDeckOpen) {
-                clearPendingDoubleClick()
-                lastDeckOpen = deckOpen
-            }
             if (repeatCount > 0) return CardooCommand.None
-            if (!deckOpen && keyCode == KEY_HEADSETHOOK) {
-                if (hasHeadsetHook) {
-                    val dtHook = nowMs - lastHeadsetHookMs
-                    if (dtHook in 0L until contactBounceMs) {
-                        return CardooCommand.None
-                    }
-                    if (dtHook in contactBounceMs..doubleClickWindowMs) {
-                        clearPendingDoubleClick()
-                        hasAccepted = true
-                        lastAcceptedMs = nowMs
-                        return CardooCommand.ToggleCinemaViewMode
-                    }
-                }
-                if (hasAccepted && (nowMs - lastAcceptedMs) in 0L until minKeyIntervalMs) {
-                    return CardooCommand.None
-                }
-                hasHeadsetHook = true
-                lastHeadsetHookMs = nowMs
-                hasAccepted = true
-                lastAcceptedMs = nowMs
-                return CardooCommand.ToggleDiegeticMenu
-            }
             if (hasAccepted && (nowMs - lastAcceptedMs) in 0L until minKeyIntervalMs) {
                 return CardooCommand.None
             }
             val cmd = CardooInputRouter.routeKeyDown(pillar, keyCode, deckOpen)
             if (cmd != CardooCommand.None) {
-                if (deckOpen) {
-                    clearPendingDoubleClick()
-                }
                 hasAccepted = true
                 lastAcceptedMs = nowMs
             }
@@ -930,8 +889,6 @@ object CardooInputRouter {
         fun reset() {
             lastAcceptedMs = 0L
             hasAccepted = false
-            clearPendingDoubleClick()
-            lastDeckOpen = false
         }
     }
 
