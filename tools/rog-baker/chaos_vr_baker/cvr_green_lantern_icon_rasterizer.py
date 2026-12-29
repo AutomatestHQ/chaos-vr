@@ -119,8 +119,12 @@ def rasterize_rgba(
     """Rasterize the crest via 1-sample center-point even-odd scanlines (fidelity target >= 32px)."""
     if isinstance(size, bool) or not isinstance(size, int) or size <= 0 or size > MAX_SIZE:
         raise ValueError(f"size must be an int in 1..{MAX_SIZE}, got {size!r}")
-    if viewport_max <= viewport_min:
-        raise ValueError("viewport_max must exceed viewport_min")
+    if (
+        not math.isfinite(viewport_min)
+        or not math.isfinite(viewport_max)
+        or viewport_max <= viewport_min
+    ):
+        raise ValueError("viewport bounds must be finite and viewport_max must exceed viewport_min")
 
     bg_rgba = _hex_to_rgba(BG_HEX)
     buf = bytearray(bg_rgba * (size * size))
@@ -180,6 +184,26 @@ def color_distribution(rgba: bytes, size: int = DEFAULT_SIZE) -> dict[str, float
 def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
     crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
     return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+
+def encode_rgb_png_bytes(rgba: bytes, size: int = DEFAULT_SIZE) -> bytes:
+    """Encode a square RGBA buffer into an opaque 24-bit RGB PNG (color_type=2, ITMS-90717 safe)."""
+    row_stride = size * 4
+    if len(rgba) != size * row_stride:
+        raise ValueError("RGBA buffer length does not match size")
+    raw = bytearray()
+    for py in range(size):
+        raw.append(0)
+        row = rgba[py * row_stride:(py + 1) * row_stride]
+        for x in range(0, row_stride, 4):
+            raw.extend(row[x:x + 3])
+    ihdr = struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"IDAT", zlib.compress(bytes(raw), level=6))
+        + _png_chunk(b"IEND", b"")
+    )
 
 
 def encode_png_bytes(rgba: bytes, size: int = DEFAULT_SIZE) -> bytes:

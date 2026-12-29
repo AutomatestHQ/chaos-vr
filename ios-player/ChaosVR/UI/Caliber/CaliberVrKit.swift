@@ -272,11 +272,14 @@ public struct CaliberActionButton: View {
         self.title = title; self.state = state; self.action = action
     }
     public var body: some View {
-        Button(title, action: action)
-            .padding(.horizontal, 16)
-            .frame(minWidth: CaliberVrTokens.iosMinHitTargetPt, minHeight: CaliberVrTokens.iosMinHitTargetPt)
-            .caliberStateChrome(.actionButton, state: state, darkTheme: colorScheme == .dark, cornerRadius: 12)
-            .disabled(state == .disabled || state == .loading)
+        Button(action: action) {
+            Text(title)
+                .padding(.horizontal, 16)
+                .frame(minWidth: CaliberVrTokens.iosMinHitTargetPt, minHeight: CaliberVrTokens.iosMinHitTargetPt)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .caliberStateChrome(.actionButton, state: state, darkTheme: colorScheme == .dark, cornerRadius: 12)
     }
 }
 
@@ -322,13 +325,19 @@ public struct CaliberSharedModalSheet<Content: View>: View {
     }
     public var body: some View {
         ZStack {
-            Color(caliberHex: CaliberVrTokens.darkBgL0Hex)
-                .opacity(CaliberVrMotion.stagedFocusScrimOpacity)
-                .ignoresSafeArea()
-                .contentShape(Rectangle())
-                .onTapGesture { onDismiss?() }
-                .accessibilityAddTraits(.isButton)
-                .accessibilityLabel("Dismiss")
+            if let onDismiss {
+                Color(caliberHex: CaliberVrTokens.darkBgL0Hex)
+                    .opacity(CaliberVrMotion.stagedFocusScrimOpacity)
+                    .ignoresSafeArea()
+                    .contentShape(Rectangle())
+                    .onTapGesture { onDismiss() }
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityLabel("Dismiss")
+            } else {
+                Color(caliberHex: CaliberVrTokens.darkBgL0Hex)
+                    .opacity(CaliberVrMotion.stagedFocusScrimOpacity)
+                    .ignoresSafeArea()
+            }
             content().padding(20)
                 .caliberStateChrome(.sharedModalSheet, state: state, darkTheme: colorScheme == .dark, cornerRadius: 20)
         }
@@ -346,13 +355,16 @@ public struct CaliberSegmentedSwitch: View {
     public var body: some View {
         HStack {
             ForEach(options.indices, id: \.self) { idx in
-                Button(options[idx]) { selection = idx }
-                    .frame(minWidth: CaliberVrTokens.iosMinHitTargetPt, minHeight: CaliberVrTokens.iosMinHitTargetPt)
+                Button(action: { selection = idx }) {
+                    Text(options[idx])
+                        .frame(minWidth: CaliberVrTokens.iosMinHitTargetPt, minHeight: CaliberVrTokens.iosMinHitTargetPt)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
         }
         .padding(4)
         .caliberStateChrome(.segmentedSwitch, state: state, darkTheme: colorScheme == .dark, cornerRadius: 12)
-        .disabled(state == .disabled || state == .loading)
     }
 }
 
@@ -382,7 +394,6 @@ public struct CaliberDisclosurePanel<Content: View>: View {
             .padding(.horizontal, 12)
             .frame(minHeight: CaliberVrTokens.iosMinHitTargetPt)
             .caliberStateChrome(.disclosurePanel, state: state, darkTheme: colorScheme == .dark, cornerRadius: 12)
-            .disabled(state == .disabled || state == .loading)
     }
 }
 
@@ -425,7 +436,6 @@ public struct CaliberSearchCommandBar: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
         .caliberStateChrome(.searchCommandBar, state: state, darkTheme: colorScheme == .dark, cornerRadius: 12)
-        .disabled(state == .disabled || state == .loading)
     }
 }
 
@@ -473,7 +483,7 @@ public struct CaliberEmptyErrorState: View {
             Text(title).font(.headline)
             Text(message).font(.body)
             if let primaryActionTitle, let primaryAction {
-                CaliberActionButton(title: primaryActionTitle, state: state, action: primaryAction)
+                CaliberActionButton(title: primaryActionTitle, state: .default, action: primaryAction)
             }
         }
         .padding(16)

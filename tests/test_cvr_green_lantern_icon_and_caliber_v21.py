@@ -110,15 +110,26 @@ def _read_png_chunks(raw: bytes) -> dict[bytes, list[bytes]]:
         raise AssertionError("invalid PNG signature")
     chunks: dict[bytes, list[bytes]] = {}
     pos = 8
+    saw_iend = False
     while pos < len(raw):
+        if pos + 12 > len(raw):
+            raise AssertionError("truncated PNG chunk header")
         length = struct.unpack(">I", raw[pos:pos + 4])[0]
+        end = pos + 12 + length
+        if end > len(raw):
+            raise AssertionError("truncated PNG chunk payload")
         ctype = raw[pos + 4:pos + 8]
         data = raw[pos + 8:pos + 8 + length]
-        crc = struct.unpack(">I", raw[pos + 8 + length:pos + 12 + length])[0]
+        crc = struct.unpack(">I", raw[pos + 8 + length:end])[0]
         if (zlib.crc32(ctype + data) & 0xFFFFFFFF) != crc:
             raise AssertionError(f"PNG CRC mismatch in chunk {ctype!r}")
         chunks.setdefault(ctype, []).append(data)
-        pos += 12 + length
+        pos = end
+        if ctype == b"IEND":
+            saw_iend = True
+            break
+    if not saw_iend or pos != len(raw):
+        raise AssertionError("missing IEND or trailing PNG bytes")
     return chunks
 
 
@@ -185,10 +196,9 @@ class GreenLanternIconAndCaliberV21Test(unittest.TestCase):
             self.assertTrue(png_path.is_file(), f"missing AppIcon asset {png_path}")
             chunks = _read_png_chunks(png_path.read_bytes())
             w, h, bit_depth, color_type, comp, flt, interlace = struct.unpack(">IIBBBBB", chunks[b"IHDR"][0])
-            self.assertEqual((w, h, bit_depth, comp, flt, interlace), (1024, 1024, 8, 0, 0, 0))
-            self.assertIn(color_type, (2, 6))
+            self.assertEqual((w, h, bit_depth, color_type, comp, flt, interlace), (1024, 1024, 8, 2, 0, 0, 0))
             raw_scan = zlib.decompress(b"".join(chunks[b"IDAT"]))
-            bpp = 4 if color_type == 6 else 3
+            bpp = 3
             stride = w * bpp
             self.assertEqual(len(raw_scan), h * (stride + 1))
             seen_hex: set[str] = set()
@@ -197,8 +207,6 @@ class GreenLanternIconAndCaliberV21Test(unittest.TestCase):
                 self.assertEqual(raw_scan[row_start], 0)
                 pixels = raw_scan[row_start + 1:row_start + 1 + stride]
                 for x in range(0, stride, bpp):
-                    if bpp == 4:
-                        self.assertEqual(pixels[x + 3], 255)
                     seen_hex.add(f"#{pixels[x]:02X}{pixels[x + 1]:02X}{pixels[x + 2]:02X}")
             self.assertNotIn("#" + "005596", seen_hex)
             self.assertEqual(seen_hex, expected_palette)

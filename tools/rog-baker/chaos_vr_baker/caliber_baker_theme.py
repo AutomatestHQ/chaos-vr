@@ -164,7 +164,7 @@ def within_doherty_budget(feedback_ms: int, settle_ms: int) -> bool:
 
 def build_dev_tuner_config(is_production: bool = True) -> dict[str, object] | None:
     """Return spatial spring dev-tuner configuration only outside production builds."""
-    if is_production:
+    if is_production is not False:
         return None
     return {
         "enabled": True,
