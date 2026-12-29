@@ -167,7 +167,8 @@ class ChaosVrGlRenderer(
     private val pendingSubtitleText = AtomicReference<String?>(null)
     @Volatile private var lastRequestedSubtitleText: String = ""
     private var subHasTexture = false
-    private val subBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(210, 15, 23, 42) }
+    private val subRect = RectF()
+    private val subBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(230, 15, 23, 42) }
     private val subStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = 2f
@@ -1070,7 +1071,12 @@ class ChaosVrGlRenderer(
             videoHeight = cinemaVideoHeight,
             metadataRotationDeg = cinemaMetadataRotationDeg,
             manualRotationDeg = cinemaManualRotationDeg,
-            screenAspect = if (fullscreen) (16f / 9f) else (16f / 9f),
+            screenAspect = if (fullscreen) {
+                MediaPlaybackPolicy.FULLSCREEN_SCREEN_ASPECT
+            } else {
+                MediaPlaybackPolicy.THEATER_SCREEN_ASPECT
+            },
+            stereoMode = cinemaStereoMode,
         )
         GLES30.glUniform2f(GLES30.glGetUniformLocation(cinemaScreenProgram, "uContentScale"), fit.scaleX, fit.scaleY)
         GLES30.glUniform1i(GLES30.glGetUniformLocation(cinemaScreenProgram, "uRotationDeg"), fit.effectiveRotationDeg)
@@ -1261,6 +1267,7 @@ class ChaosVrGlRenderer(
         deckGazedRect[2] = -1f; deckGazedRect[3] = -1f
         toastHasTexture = false
         subHasTexture = false
+        lastRequestedSubtitleText = ""
     }
 
     private fun updateHeadGesturesAndDeckState(nowNs: Long, timeS: Float) {
@@ -1539,7 +1546,7 @@ class ChaosVrGlRenderer(
         canvas.drawColor(Color.TRANSPARENT, android.graphics.PorterDuff.Mode.CLEAR)
         val maxTextW = (w - 80f).toInt()
         val direction = if (MediaPlaybackPolicy.containsRtlArabic(text)) {
-            TextDirectionHeuristics.FIRSTSTRONG_RTL
+            TextDirectionHeuristics.RTL
         } else {
             TextDirectionHeuristics.FIRSTSTRONG_LTR
         }
@@ -1556,9 +1563,9 @@ class ChaosVrGlRenderer(
         val rectR = (w + boxW) * 0.5f + padX
         val rectT = ((h - layout.height) * 0.5f - padY).coerceAtLeast(8f)
         val rectB = ((h + layout.height) * 0.5f + padY).coerceAtMost(h - 8f)
-        toastRect.set(rectL, rectT, rectR, rectB)
-        canvas.drawRoundRect(toastRect, 18f, 18f, subBgPaint)
-        canvas.drawRoundRect(toastRect, 18f, 18f, subStrokePaint)
+        subRect.set(rectL, rectT, rectR, rectB)
+        canvas.drawRoundRect(subRect, 18f, 18f, subBgPaint)
+        canvas.drawRoundRect(subRect, 18f, 18f, subStrokePaint)
         canvas.save()
         canvas.translate((w - maxTextW) * 0.5f, (h - layout.height) * 0.5f)
         layout.draw(canvas)
@@ -2552,24 +2559,28 @@ void main() {
     }
     vec2 rotUv = fitUv;
     if (uRotationDeg == 90) {
-        rotUv = vec2(fitUv.y, 1.0 - fitUv.x);
+        // 90 deg CW display rotation: screen top (0.5, 1.0) samples buffer left (0.0, 0.5).
+        rotUv = vec2(1.0 - fitUv.y, fitUv.x);
     } else if (uRotationDeg == 180) {
         rotUv = vec2(1.0 - fitUv.x, 1.0 - fitUv.y);
     } else if (uRotationDeg == 270) {
-        rotUv = vec2(1.0 - fitUv.y, fitUv.x);
+        // 270 deg CW (90 deg CCW): screen top (0.5, 1.0) samples buffer right (1.0, 0.5).
+        rotUv = vec2(fitUv.y, 1.0 - fitUv.x);
     }
     vec2 sampleUv = rotUv;
+    // Preserve physical L/R eye assignment when rotating packed stereo frames by 180 deg.
+    float effEye = (uRotationDeg == 180 && (uStereoMode == 1 || uStereoMode == 2 || uStereoMode == 3 || uStereoMode == 4 || uStereoMode == 6 || uStereoMode == 8 || uStereoMode == 9)) ? -uEye : uEye;
     bool isAnaglyph = (uStereoMode == 5);
     if (uStereoMode == 1 || uStereoMode == 2 || uStereoMode == 6 || uStereoMode == 9) {
         // FULL_SBS (1), HALF_SBS (2), VR180_SBS (6), VR360_SBS (9): left half L, right half R.
-        if (uEye > 0.5) {
+        if (effEye > 0.5) {
             sampleUv.x = 0.5 + rotUv.x * 0.5;
         } else {
             sampleUv.x = rotUv.x * 0.5;
         }
     } else if (uStereoMode == 3 || uStereoMode == 4 || uStereoMode == 8) {
         // FULL_OU (3), HALF_OU (4), VR360_OU (8): top half L, bottom half R.
-        if (uEye > 0.5) {
+        if (effEye > 0.5) {
             sampleUv.y = rotUv.y * 0.5;
         } else {
             sampleUv.y = 0.5 + rotUv.y * 0.5;

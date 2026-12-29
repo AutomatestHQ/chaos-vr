@@ -930,8 +930,10 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
                     ),
                     hdrFormat = obj["hdr_format"]?.toString().orEmpty(),
                     recommendedMode = obj["recommended_mode"]?.toString().orEmpty().ifEmpty { "direct" },
-                    streamRemuxPath = obj["stream_remux_path"]?.toString().orEmpty(),
-                    streamTranscodePath = obj["stream_transcode_path"]?.toString().orEmpty(),
+                    streamRemuxPath = obj["stream_remux_path"]?.toString().orEmpty()
+                        .takeIf { it.isNotEmpty() && MediaPlaybackPolicy.isValidRemoteStreamPath(it) }.orEmpty(),
+                    streamTranscodePath = obj["stream_transcode_path"]?.toString().orEmpty()
+                        .takeIf { it.isNotEmpty() && MediaPlaybackPolicy.isValidRemoteStreamPath(it) }.orEmpty(),
                     audioTracks = parseAudioTracks(obj["audio_tracks"] as? List<Any?>),
                     subtitleTracks = parseSubtitleTracks(obj["subtitle_tracks"] as? List<Any?>),
                     chapters = parseChapters(obj["chapters"] as? List<Any?>),

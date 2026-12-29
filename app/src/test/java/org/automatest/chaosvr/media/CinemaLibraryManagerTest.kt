@@ -115,4 +115,33 @@ class CinemaLibraryManagerTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun exact33ExtensionsAndNoSiblingSubtitlePrefixCollision() {
+        val expected33 = setOf(
+            "mp4", "m4v", "mkv", "mk3d", "webm", "mov",
+            "3gp", "3g2", "3gpp",
+            "avi", "divx", "xvid",
+            "ts", "m2ts", "mts", "m2t", "vob", "mpg", "mpeg", "m2v",
+            "flv", "f4v", "wmv", "asf",
+            "ogv", "ogg",
+            "rm", "rmvb",
+            "mxf", "dv",
+            "insv", "360", "lrv",
+        )
+        assertEquals(expected33, CinemaLibraryManager.SUPPORTED_EXTENSIONS)
+        val dir = Files.createTempDirectory("chaosvr-sub-collision-test").toFile()
+        try {
+            val movie = File(dir, "dune.mkv").apply { writeBytes(ByteArray(128)) }
+            val movie2 = File(dir, "dune.part2.mkv").apply { writeBytes(ByteArray(128)) }
+            val duneSub = File(dir, "dune.ar.srt").apply { writeText("1\n00:00:01,000 --> 00:00:02,000\nمرحبا\n") }
+            val part2Sub = File(dir, "dune.part2.en.srt").apply { writeText("1\n00:00:01,000 --> 00:00:02,000\nPart2\n") }
+            val scanned = CinemaLibraryManager.scanMoviesDir(dir).associateBy { it.videoFile.name }
+            assertEquals(2, scanned.size)
+            assertEquals(setOf(duneSub.name), scanned[movie.name]!!.subtitleSidecars.map { it.name }.toSet())
+            assertEquals(setOf(part2Sub.name), scanned[movie2.name]!!.subtitleSidecars.map { it.name }.toSet())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

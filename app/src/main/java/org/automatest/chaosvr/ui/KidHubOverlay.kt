@@ -561,11 +561,12 @@ class KidHubOverlay(
         sgsrBtn = makePill("SUPER-RES: ON", "#1E293B", "#64748B", "#4ADE32", "cinema_sgsr_btn") { onToggleSgsr() }
         interpBtn = makePill("SMOOTH FPS: ON", "#1E293B", "#64748B", "#4ADE32", "cinema_interp_btn") { onToggleInterp() }
         surroundBtn = makePill("SURROUND: WARM", "#162033", "#64748B", "#FFFFFF", "cinema_surround_btn") { onCycleSurround() }
-        rotateBtn = makePill("ROTATE: 0°", "#162033", "#64748B", "#FFFFFF", "cinema_rotate_btn") { onRotateCinema() }
-        audioTrackBtn = makePill("AUDIO: AUTO", "#162033", "#64748B", "#FFFFFF", "cinema_audio_track_btn") { onCycleAudioTrack() }
-        subtitleTrackBtn = makePill("SUBS: OFF", "#162033", "#64748B", "#CBD5E1", "cinema_subtitle_track_btn") { onCycleSubtitleTrack() }
-        chapterPrevBtn = makePill("CH <", "#162033", "#64748B", "#FFFFFF", "cinema_chapter_prev_btn") { onChapterStep(false) }
-        chapterNextBtn = makePill("CH >", "#162033", "#64748B", "#FFFFFF", "cinema_chapter_next_btn") { onChapterStep(true) }
+        val minPillH = (44f * density).toInt()
+        rotateBtn = makePill("ROTATE: 0°", "#162033", "#64748B", "#FFFFFF", "cinema_rotate_btn") { onRotateCinema() }.apply { minHeight = minPillH }
+        audioTrackBtn = makePill("AUDIO: AUTO", "#162033", "#64748B", "#FFFFFF", "cinema_audio_track_btn") { onCycleAudioTrack() }.apply { minHeight = minPillH }
+        subtitleTrackBtn = makePill("SUBS: OFF", "#162033", "#64748B", "#CBD5E1", "cinema_subtitle_track_btn") { onCycleSubtitleTrack() }.apply { minHeight = minPillH }
+        chapterPrevBtn = makePill("CH <", "#162033", "#64748B", "#FFFFFF", "cinema_chapter_prev_btn") { onChapterStep(false) }.apply { minHeight = minPillH }
+        chapterNextBtn = makePill("CH >", "#162033", "#64748B", "#FFFFFF", "cinema_chapter_next_btn") { onChapterStep(true) }.apply { minHeight = minPillH }
         val seekBackBtn = makePill("-15s", "#162033", "#64748B", "#FFFFFF", "cinema_seek_back_btn") {
             onSeekCinema(-CardooInputRouter.SEEK_STEP_MS)
         }

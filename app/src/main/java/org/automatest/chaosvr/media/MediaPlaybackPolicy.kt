@@ -84,10 +84,15 @@ object MediaPlaybackPolicy {
     const val MIN_ASPECT = 0.35f
     const val MAX_ASPECT = 3.0f
     const val DEFAULT_SCREEN_ASPECT = 16f / 9f
+    const val THEATER_SCREEN_ASPECT = 1.99f
+    const val FULLSCREEN_SCREEN_ASPECT = 1.87f
     const val MAX_SUBTITLE_DISPLAY_CHARS = 220
     const val MAX_FALLBACK_ATTEMPTS = 3
     private const val MAX_START_SECONDS = 604800.0
     private const val CHAPTER_REWIND_THRESHOLD_MS = 3_000L
+    private val ALLOWED_STREAM_QUERY_KEYS = setOf("mode", "audio", "start", "tonemap", "encoder")
+    private val SIDECAR_REF_RE = Regex("^sidecar-[0-9]{1,6}$")
+    private val SAFE_QUERY_VALUE_RE = Regex("^[A-Za-z0-9_.-]{1,24}$")
 
     fun fallbackModeAfterError(
         current: PlaybackStreamMode,
@@ -125,21 +130,12 @@ object MediaPlaybackPolicy {
                 targetColorTransfer = "sdr",
             )
         }
-        return if (apiLevel >= 31 && !isDolbyVision) {
-            HdrPlaybackPolicy(
-                isHdr = true,
-                useDeviceToneMap = true,
-                requireCompanionToneMap = false,
-                targetColorTransfer = "sdr_device",
-            )
-        } else {
-            HdrPlaybackPolicy(
-                isHdr = true,
-                useDeviceToneMap = false,
-                requireCompanionToneMap = true,
-                targetColorTransfer = "sdr_companion",
-            )
-        }
+        return HdrPlaybackPolicy(
+            isHdr = true,
+            useDeviceToneMap = false,
+            requireCompanionToneMap = true,
+            targetColorTransfer = "sdr_companion",
+        )
     }
 
     fun initialStreamMode(
@@ -152,12 +148,17 @@ object MediaPlaybackPolicy {
     }
 
     fun isValidRemoteStreamPath(path: String): Boolean {
-        val clean = path.trim()
-        if (clean.isEmpty() || clean.contains('\\') || clean.contains('#') || clean.any { it.code < 32 }) {
+        if (path.isEmpty() || path != path.trim()) return false
+        if (path.contains('\\') || path.contains('#') || path.any { it.code < 32 || it.code == 0x7F }) {
             return false
         }
-        val pathOnly = clean.substringBefore('?')
-        if (!pathOnly.startsWith("/api/v1/stream/") && !pathOnly.startsWith("/api/v1/media/")) {
+        val pathOnly = path.substringBefore('?')
+        val query = if ('?' in path) path.substringAfter('?') else ""
+        if (pathOnly.startsWith("/api/v1/media/")) {
+            if (query.isNotEmpty()) return false
+        } else if (pathOnly.startsWith("/api/v1/stream/")) {
+            if (query.isNotEmpty() && !isValidStreamQuery(query)) return false
+        } else {
             return false
         }
         val decoded = try {
@@ -165,7 +166,9 @@ object MediaPlaybackPolicy {
         } catch (_: Throwable) {
             return false
         }
-        if (decoded.contains("..") || decoded.contains('\\') || decoded.contains('%') || decoded.any { it.code < 32 }) {
+        if (decoded.contains("..") || decoded.contains('\\') || decoded.contains('%') ||
+            decoded.any { it.code < 32 || it.code == 0x7F }
+        ) {
             return false
         }
         val rest = when {
@@ -180,22 +183,34 @@ object MediaPlaybackPolicy {
             !parts[1].startsWith('.')
     }
 
+    private fun isValidStreamQuery(query: String): Boolean {
+        for (pair in query.split('&')) {
+            val eq = pair.indexOf('=')
+            if (eq <= 0 || eq >= pair.length - 1) return false
+            val key = pair.substring(0, eq)
+            val value = pair.substring(eq + 1)
+            if (key !in ALLOWED_STREAM_QUERY_KEYS) return false
+            if (!SAFE_QUERY_VALUE_RE.matches(value)) return false
+        }
+        return true
+    }
+
     fun isValidRemoteSubtitlePath(path: String): Boolean {
-        val clean = path.trim()
-        if (!clean.startsWith("/api/v1/subtitle/")) return false
-        if (clean.contains('?') || clean.contains('#') || clean.contains('\\') ||
-            clean.contains("..") || clean.any { it.code < 32 }
+        if (path.isEmpty() || path != path.trim()) return false
+        if (!path.startsWith("/api/v1/subtitle/")) return false
+        if (path.contains('?') || path.contains('#') || path.contains('\\') ||
+            path.contains("..") || path.any { it.code < 32 || it.code == 0x7F }
         ) {
             return false
         }
         val decoded = try {
-            URLDecoder.decode(clean, "UTF-8")
+            URLDecoder.decode(path, "UTF-8")
         } catch (_: Throwable) {
             return false
         }
         if (!decoded.startsWith("/api/v1/subtitle/") || decoded.contains('%') ||
             decoded.contains('?') || decoded.contains('#') || decoded.contains('\\') ||
-            decoded.contains("..") || decoded.any { it.code < 32 }
+            decoded.contains("..") || decoded.any { it.code < 32 || it.code == 0x7F }
         ) {
             return false
         }
@@ -205,7 +220,7 @@ object MediaPlaybackPolicy {
             parts[1].isNotBlank() &&
             !parts[1].startsWith('.') &&
             parts[2].isNotBlank() &&
-            (parts[2].all { it in '0'..'9' } || parts[2].matches(Regex("^sidecar-[0-9]+$")))
+            (parts[2].length <= 6 && parts[2].all { it in '0'..'9' } || SIDECAR_REF_RE.matches(parts[2]))
     }
 
     fun buildStreamRequestPath(
@@ -249,12 +264,24 @@ object MediaPlaybackPolicy {
         metadataRotationDeg: Int,
         manualRotationDeg: Int,
         screenAspect: Float = DEFAULT_SCREEN_ASPECT,
+        stereoMode: CinemaStereoMode = CinemaStereoMode.FLAT_2D,
     ): ScreenAspectFit {
         val rot = UniversalMediaFormatRegistry.normalizeRotationDeg(metadataRotationDeg + manualRotationDeg)
         if (videoWidth <= 0 || videoHeight <= 0) {
             return ScreenAspectFit(1f, 1f, rot, 0, 0)
         }
-        val (effW, effH) = UniversalMediaFormatRegistry.effectiveDisplaySize(videoWidth, videoHeight, rot)
+        // Account for packed Full-SBS / Full-OU dimensions before rotation & aspect fitting.
+        val eyeW = when (stereoMode) {
+            CinemaStereoMode.FULL_SBS, CinemaStereoMode.VR180_SBS, CinemaStereoMode.VR360_SBS ->
+                (videoWidth / 2).coerceAtLeast(1)
+            else -> videoWidth
+        }
+        val eyeH = when (stereoMode) {
+            CinemaStereoMode.FULL_OU, CinemaStereoMode.VR360_OU ->
+                (videoHeight / 2).coerceAtLeast(1)
+            else -> videoHeight
+        }
+        val (effW, effH) = UniversalMediaFormatRegistry.effectiveDisplaySize(eyeW, eyeH, rot)
         val safeScreen = if (screenAspect.isFinite() && screenAspect > 0f) screenAspect else DEFAULT_SCREEN_ASPECT
         val videoAspect = (effW.toFloat() / effH.toFloat().coerceAtLeast(1f)).coerceIn(MIN_ASPECT, MAX_ASPECT)
         val scaleX: Float
@@ -271,13 +298,13 @@ object MediaPlaybackPolicy {
 
     fun nextChapterStartMs(chapters: List<CompanionChapterInfo>, currentPositionMs: Long): Long? {
         if (chapters.isEmpty()) return null
-        val sorted = chapters.sortedBy { it.startMs }
+        val sorted = chapters.distinctBy { it.startMs }.sortedBy { it.startMs }
         return sorted.firstOrNull { it.startMs > currentPositionMs + 500L }?.startMs
     }
 
     fun prevChapterStartMs(chapters: List<CompanionChapterInfo>, currentPositionMs: Long): Long? {
         if (chapters.isEmpty()) return null
-        val sorted = chapters.sortedBy { it.startMs }
+        val sorted = chapters.distinctBy { it.startMs }.sortedBy { it.startMs }
         val activeIdx = sorted.indexOfLast { it.startMs <= currentPositionMs }
         if (activeIdx <= 0) return sorted.first().startMs.coerceAtLeast(0L)
         val active = sorted[activeIdx]

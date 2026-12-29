@@ -15,8 +15,8 @@ import javax.net.ssl.HttpsURLConnection
 /**
  * Media3 DataSource running strictly over CompanionLanClient's pinned TLSv1.3 transport.
  * Supports:
- *  - Direct byte-range seekable streams backed by SharedRangeChunkStore (8 MB LRU + prefetch).
- *  - Chunked sequential /api/v1/stream/...?mode=remux|transcode streams (C.LENGTH_UNSET).
+ *  - Direct byte-range seekable streams backed by a shared SharedRangeChunkStore (8 MB LRU + prefetch).
+ *  - Chunked sequential /api/v1/stream/...?mode=remux|transcode streams (C.LENGTH_UNSET, rejects offset > 0).
  */
 @OptIn(UnstableApi::class)
 class PinnedHttpsExoDataSource(
@@ -26,13 +26,14 @@ class PinnedHttpsExoDataSource(
     private val mode: PlaybackStreamMode,
     private val sharedStore: SharedRangeChunkStore? = null,
 ) : BaseDataSource(/* isNetwork = */ true) {
-    private var activeUri: Uri? = null
+    @Volatile private var activeUri: Uri? = null
+    @Volatile private var opened: Boolean = false
+    @Volatile private var ownStore: SharedRangeChunkStore? = null
+    @Volatile private var activeConn: HttpsURLConnection? = null
+    @Volatile private var activeStream: InputStream? = null
+
     private var readPosition: Long = 0L
     private var bytesRemaining: Long = C.LENGTH_UNSET.toLong()
-    private var opened: Boolean = false
-    private var ownStore: SharedRangeChunkStore? = null
-    private var activeConn: HttpsURLConnection? = null
-    private var activeStream: InputStream? = null
 
     override fun open(dataSpec: DataSpec): Long {
         require(MediaPlaybackPolicy.isValidRemoteStreamPath(requestPath)) { "Invalid pinned stream path" }
@@ -47,7 +48,9 @@ class PinnedHttpsExoDataSource(
                 knownSizeBytes = knownSizeBytes,
             ).also { ownStore = it.store }.store
             if (sharedStore != null) {
-                store.retain()
+                if (!store.retain()) {
+                    throw IOException("Shared stream cache already closed")
+                }
                 ownStore = store
             }
             val totalLen = store.getSize()
@@ -69,6 +72,9 @@ class PinnedHttpsExoDataSource(
             return bytesRemaining
         }
 
+        if (readPosition > 0L) {
+            throw IOException("Sequential pinned stream does not support byte offset seek: $readPosition")
+        }
         val (conn, stream) = client.openPinnedStream(requestPath)
         activeConn = conn
         activeStream = stream
@@ -112,18 +118,22 @@ class PinnedHttpsExoDataSource(
         val wasOpened = opened
         opened = false
         activeUri = null
-        try {
-            activeStream?.close()
-        } catch (_: Throwable) {
-        }
-        activeStream = null
-        try {
-            activeConn?.disconnect()
-        } catch (_: Throwable) {
-        }
+        val conn = activeConn
         activeConn = null
-        ownStore?.releaseHandle()
+        val stream = activeStream
+        activeStream = null
+        // Disconnect socket first to promptly unblock any concurrent read().
+        try {
+            conn?.disconnect()
+        } catch (_: Throwable) {
+        }
+        try {
+            stream?.close()
+        } catch (_: Throwable) {
+        }
+        val store = ownStore
         ownStore = null
+        store?.releaseHandle()
         if (wasOpened) {
             transferEnded()
         }
@@ -154,11 +164,11 @@ class PinnedHttpsExoDataSource(
 class LegacyMediaDataSourceAdapter(
     private val dataSourceFactory: () -> android.media.MediaDataSource,
 ) : BaseDataSource(/* isNetwork = */ true) {
-    private var activeUri: Uri? = null
-    private var delegate: android.media.MediaDataSource? = null
+    @Volatile private var activeUri: Uri? = null
+    @Volatile private var delegate: android.media.MediaDataSource? = null
+    @Volatile private var opened: Boolean = false
     private var pos: Long = 0L
     private var remaining: Long = C.LENGTH_UNSET.toLong()
-    private var opened: Boolean = false
 
     override fun open(dataSpec: DataSpec): Long {
         activeUri = dataSpec.uri
@@ -197,11 +207,12 @@ class LegacyMediaDataSourceAdapter(
         val wasOpened = opened
         opened = false
         activeUri = null
+        val ds = delegate
+        delegate = null
         try {
-            delegate?.close()
+            ds?.close()
         } catch (_: Throwable) {
         }
-        delegate = null
         if (wasOpened) {
             transferEnded()
         }

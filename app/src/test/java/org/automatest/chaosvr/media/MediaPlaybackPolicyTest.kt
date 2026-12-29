@@ -32,10 +32,10 @@ class MediaPlaybackPolicyTest {
 
         val hdr10Api34 = MediaPlaybackPolicy.resolveHdrPolicy(apiLevel = 34, hdrFormat = "hdr10", codec = "hevc")
         assertTrue(hdr10Api34.isHdr)
-        assertTrue(hdr10Api34.useDeviceToneMap)
-        assertFalse(hdr10Api34.requireCompanionToneMap)
-        assertEquals("sdr_device", hdr10Api34.targetColorTransfer)
-        assertEquals(PlaybackStreamMode.DIRECT, MediaPlaybackPolicy.initialStreamMode("direct", hdr10Api34))
+        assertFalse(hdr10Api34.useDeviceToneMap)
+        assertTrue(hdr10Api34.requireCompanionToneMap)
+        assertEquals("sdr_companion", hdr10Api34.targetColorTransfer)
+        assertEquals(PlaybackStreamMode.TRANSCODE, MediaPlaybackPolicy.initialStreamMode("direct", hdr10Api34))
 
         val hdr10Api29 = MediaPlaybackPolicy.resolveHdrPolicy(apiLevel = 29, hdrFormat = "smpte2084", codec = "hevc")
         assertTrue(hdr10Api29.isHdr)
@@ -54,6 +54,11 @@ class MediaPlaybackPolicyTest {
     fun validatesStreamAndSubtitlePathsAndBuildsSafeUrls() {
         assertTrue(MediaPlaybackPolicy.isValidRemoteStreamPath("/api/v1/media/movies/dune.mkv"))
         assertTrue(MediaPlaybackPolicy.isValidRemoteStreamPath("/api/v1/stream/experiences/ride.mp4?mode=remux"))
+        assertTrue(MediaPlaybackPolicy.isValidRemoteStreamPath("/api/v1/stream/movies/a.mkv?mode=transcode&audio=1&start=5.5&tonemap=on"))
+        assertFalse(MediaPlaybackPolicy.isValidRemoteStreamPath("/api/v1/media/movies/dune.mkv?mode=remux"))
+        assertFalse(MediaPlaybackPolicy.isValidRemoteStreamPath("/api/v1/stream/movies/a.mkv?evil=1"))
+        assertFalse(MediaPlaybackPolicy.isValidRemoteStreamPath(" /api/v1/media/movies/dune.mkv"))
+        assertFalse(MediaPlaybackPolicy.isValidRemoteStreamPath("/api/v1/media/movies/dune\u007F.mkv"))
         assertFalse(MediaPlaybackPolicy.isValidRemoteStreamPath(""))
         assertFalse(MediaPlaybackPolicy.isValidRemoteStreamPath("/api/v1/stream/movies/../secret.mkv"))
         assertFalse(MediaPlaybackPolicy.isValidRemoteStreamPath("/api/v1/stream/movies/%2e%2e/secret.mkv"))
@@ -65,6 +70,9 @@ class MediaPlaybackPolicyTest {
 
         assertTrue(MediaPlaybackPolicy.isValidRemoteSubtitlePath("/api/v1/subtitle/movies/dune.mkv/0"))
         assertTrue(MediaPlaybackPolicy.isValidRemoteSubtitlePath("/api/v1/subtitle/experiences/ride.mkv/sidecar-1"))
+        assertFalse(MediaPlaybackPolicy.isValidRemoteSubtitlePath("/api/v1/subtitle/experiences/ride.mkv/sidecar-1234567"))
+        assertFalse(MediaPlaybackPolicy.isValidRemoteSubtitlePath(" /api/v1/subtitle/movies/dune.mkv/0"))
+        assertFalse(MediaPlaybackPolicy.isValidRemoteSubtitlePath("/api/v1/subtitle/movies/dune\u007F.mkv/0"))
         assertFalse(MediaPlaybackPolicy.isValidRemoteSubtitlePath("/api/v1/subtitle/movies/dune.mkv/0?x=1"))
         assertFalse(MediaPlaybackPolicy.isValidRemoteSubtitlePath("/api/v1/subtitle/movies/..%2Fetc/0"))
         assertFalse(MediaPlaybackPolicy.isValidRemoteSubtitlePath("/api/v1/subtitle/movies/dune.mkv/bad"))
@@ -121,14 +129,41 @@ class MediaPlaybackPolicyTest {
         assertEquals(1f, empty.scaleX, 0.01f)
         assertEquals(1f, empty.scaleY, 0.01f)
         assertEquals(0, empty.effectiveRotationDeg)
+
+        val fullSbs = MediaPlaybackPolicy.computeScreenAspectFit(
+            videoWidth = 3840,
+            videoHeight = 1080,
+            metadataRotationDeg = 0,
+            manualRotationDeg = 0,
+            screenAspect = MediaPlaybackPolicy.THEATER_SCREEN_ASPECT,
+            stereoMode = CinemaStereoMode.FULL_SBS,
+        )
+        assertEquals(1920, fullSbs.effectiveWidth)
+        assertEquals(1080, fullSbs.effectiveHeight)
+        assertEquals(1f, fullSbs.scaleY, 0.01f)
+        assertTrue(fullSbs.scaleX > 0.85f)
+
+        val fullOu = MediaPlaybackPolicy.computeScreenAspectFit(
+            videoWidth = 1920,
+            videoHeight = 2160,
+            metadataRotationDeg = 0,
+            manualRotationDeg = 0,
+            screenAspect = MediaPlaybackPolicy.FULLSCREEN_SCREEN_ASPECT,
+            stereoMode = CinemaStereoMode.FULL_OU,
+        )
+        assertEquals(1920, fullOu.effectiveWidth)
+        assertEquals(1080, fullOu.effectiveHeight)
+        assertEquals(1f, fullOu.scaleY, 0.01f)
+        assertTrue(fullOu.scaleX > 0.90f)
     }
 
     @Test
     fun chapterSteppingAndRtlSubtitleFormattingWorkCorrectly() {
         val chapters = listOf(
+            CompanionChapterInfo("3", "Finale", 180_000L, 240_000L),
             CompanionChapterInfo("1", "Intro", 0L, 60_000L),
             CompanionChapterInfo("2", "Launch", 60_000L, 180_000L),
-            CompanionChapterInfo("3", "Finale", 180_000L, 240_000L),
+            CompanionChapterInfo("2b", "Launch Dup", 60_000L, 180_000L),
         )
         assertNull(MediaPlaybackPolicy.nextChapterStartMs(emptyList(), 0L))
         assertNull(MediaPlaybackPolicy.prevChapterStartMs(emptyList(), 0L))
@@ -163,7 +198,7 @@ class MediaPlaybackPolicyTest {
               "stream_path": "/api/v1/media/movies/dune.mkv",
               "download_path": "/api/v1/media/movies/dune.mkv",
               "stream_remux_path": "/api/v1/stream/movies/dune.mkv?mode=remux",
-              "stream_transcode_path": "/api/v1/stream/movies/dune.mkv?mode=transcode",
+              "stream_transcode_path": "/api/v1/stream/movies/../evil.mkv?mode=transcode",
               "rotation_deg": 270,
               "hdr_format": "hdr10",
               "recommended_mode": "remux",
@@ -190,6 +225,8 @@ class MediaPlaybackPolicyTest {
         assertEquals(270, item.rotationDeg)
         assertEquals("hdr10", item.hdrFormat)
         assertEquals("remux", item.recommendedMode)
+        assertEquals("/api/v1/stream/movies/dune.mkv?mode=remux", item.streamRemuxPath)
+        assertEquals("", item.streamTranscodePath)
         assertEquals(2, item.audioTracks.size)
         assertEquals("Atmos TRUEHD 8ch", item.audioTracks[0].displayLabel())
         assertEquals("ARA AAC 2ch", item.audioTracks[1].displayLabel())

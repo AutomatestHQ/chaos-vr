@@ -244,6 +244,7 @@ class CinemaMoviePlayer(
     private var exoPlayer: ExoPlayer? = null
     private var activeSurface: Surface? = null
     private var activeCompanionReq: PendingRequest.Companion? = null
+    private var activeDirectStore: SharedRangeChunkStore? = null
     private var activeSubtitleTrack: SubtitleTrack? = null
     private var embeddedAudioOptions: List<EmbeddedAudioOption> = emptyList()
     private var embeddedAudioSelectedIdx: Int = 0
@@ -267,14 +268,19 @@ class CinemaMoviePlayer(
     @Volatile var onBufferingChanged: ((buffering: Boolean) -> Unit)? = null
     @Volatile var onResumeApplied: ((title: String, positionMs: Long) -> Unit)? = null
     @Volatile var onFallbackModeChanged: ((mode: PlaybackStreamMode, title: String) -> Unit)? = null
+    @Volatile var onAudioLabelChanged: ((label: String) -> Unit)? = null
+
+    private fun currentBaseOffsetMs(): Long = activeCompanionReq?.let {
+        if (it.mode != PlaybackStreamMode.DIRECT) it.startPositionMs else 0L
+    } ?: 0L
 
     private val positionSyncRunnable = object : Runnable {
         override fun run() {
             val player = exoPlayer
             if (player != null) {
-                cachedPositionMs = player.currentPosition.coerceAtLeast(0L)
+                cachedPositionMs = currentBaseOffsetMs() + player.currentPosition.coerceAtLeast(0L)
                 val dur = player.duration
-                cachedDurationMs = if (dur > 0L && dur != C.TIME_UNSET) dur else 0L
+                cachedDurationMs = if (dur > 0L && dur != C.TIME_UNSET) dur else cachedDurationMs
                 cachedPlaying = player.isPlaying
                 if (player.isPlaying) {
                     mainHandler.postDelayed(this, 200L)
@@ -368,22 +374,35 @@ class CinemaMoviePlayer(
         audioTrackIndex: Int = 0,
         attemptIndex: Int = 0,
         keepSubtitles: Boolean = false,
+        preservePositionMs: Long? = null,
     ): Boolean {
         val hdrPolicy = MediaPlaybackPolicy.resolveHdrPolicy(Build.VERSION.SDK_INT, item.hdrFormat)
         cachedHdrPolicy = hdrPolicy
-        cachedRotationDeg = UniversalMediaFormatRegistry.normalizeRotationDeg(item.rotationDeg)
-        cachedChapters = item.chapters
         val resolvedMode = initialMode ?: MediaPlaybackPolicy.initialStreamMode(item.recommendedMode, hdrPolicy)
+        // FFmpeg transcode bakes rotation upright into output pixels; never double-rotate in GLSL.
+        cachedRotationDeg = if (resolvedMode == PlaybackStreamMode.TRANSCODE) {
+            0
+        } else {
+            UniversalMediaFormatRegistry.normalizeRotationDeg(item.rotationDeg)
+        }
+        cachedChapters = item.chapters
+        val safeStart = startPositionMs.coerceAtLeast(0L)
         val req = PendingRequest.Companion(
             client = client,
             item = item,
-            startPositionMs = startPositionMs.coerceAtLeast(0L),
+            startPositionMs = safeStart,
             mode = resolvedMode,
             attemptIndex = attemptIndex,
             audioTrackIndex = audioTrackIndex.coerceIn(0, 63),
         )
         val decision = coordinator.beginOpenOrQueue(req)
-        resetCachedPlayback(keepChapters = true, keepRotation = true, keepHdr = true, keepSubtitles = keepSubtitles)
+        resetCachedPlayback(
+            keepChapters = true,
+            keepRotation = resolvedMode != PlaybackStreamMode.TRANSCODE,
+            keepHdr = true,
+            keepSubtitles = keepSubtitles,
+            preservePositionMs = preservePositionMs,
+        )
         runOnMain { releasePlayerOnMain() }
         val ready = when (decision) {
             is CinemaPlaybackCoordinator.OpenDecision.Queued -> return true
@@ -453,14 +472,25 @@ class CinemaMoviePlayer(
                 }
                 // For remote remux/transcode streams starting at startPositionMs, server seeks cleanly.
                 val clientStartMs = if (req.mode == PlaybackStreamMode.DIRECT) req.startPositionMs else 0L
+                val sharedStore = if (req.mode == PlaybackStreamMode.DIRECT) {
+                    PinnedHttpsMediaDataSource(
+                        client = req.client,
+                        streamPath = requestPath,
+                        knownSizeBytes = req.item.sizeBytes,
+                    ).store
+                } else {
+                    null
+                }
                 val factory = PinnedHttpsExoDataSource.Factory(
                     client = req.client,
                     requestPath = requestPath,
                     knownSizeBytes = req.item.sizeBytes,
                     mode = req.mode,
+                    sharedStore = sharedStore,
                 )
                 cachedAudioLabel = req.item.audioTracks.firstOrNull { it.index == req.audioTrackIndex }?.displayLabel()
                     ?: "DEFAULT"
+                onAudioLabelChanged?.invoke(cachedAudioLabel)
                 startExoPlayerOnMain(
                     surface = surface,
                     gen = gen,
@@ -468,6 +498,7 @@ class CinemaMoviePlayer(
                     startPositionMs = clientStartMs,
                     mediaUri = Uri.parse("chaosvr://companion${requestPath.substringBefore('?')}"),
                     dataSourceFactory = factory,
+                    directStore = sharedStore,
                 )
             }
         }
@@ -480,9 +511,14 @@ class CinemaMoviePlayer(
         startPositionMs: Long,
         mediaUri: Uri,
         dataSourceFactory: androidx.media3.datasource.DataSource.Factory,
+        directStore: SharedRangeChunkStore? = null,
     ) {
         releasePlayerOnMain()
-        if (!coordinator.isCurrent(gen)) return
+        if (!coordinator.isCurrent(gen)) {
+            directStore?.releaseHandle()
+            return
+        }
+        activeDirectStore = directStore
 
         val renderersFactory = object : DefaultRenderersFactory(context) {
             override fun buildAudioSink(
@@ -494,7 +530,7 @@ class CinemaMoviePlayer(
                 .setEnableFloatOutput(false)
                 .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
                 .build()
-        }.setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
+        }.setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF)
 
         val player = ExoPlayer.Builder(context, renderersFactory)
             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
@@ -518,7 +554,7 @@ class CinemaMoviePlayer(
                         onBufferingChanged?.invoke(false)
                         val dur = player.duration.let { if (it > 0L && it != C.TIME_UNSET) it else 0L }
                         cachedDurationMs = dur
-                        cachedPositionMs = player.currentPosition.coerceAtLeast(0L)
+                        cachedPositionMs = currentBaseOffsetMs() + player.currentPosition.coerceAtLeast(0L)
                         if (coordinator.markPrepared(gen, title)) {
                             if (startPositionMs > 0L && resumeAnnouncedForGen != gen) {
                                 val resolved = CinemaPlaybackCoordinator.resolveResumeStartMs(startPositionMs, dur)
@@ -545,7 +581,7 @@ class CinemaMoviePlayer(
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 if (!coordinator.isCurrent(gen)) return
                 cachedPlaying = isPlaying
-                cachedPositionMs = player.currentPosition.coerceAtLeast(0L)
+                cachedPositionMs = currentBaseOffsetMs() + player.currentPosition.coerceAtLeast(0L)
                 mainHandler.removeCallbacks(positionSyncRunnable)
                 if (isPlaying) {
                     mainHandler.post(positionSyncRunnable)
@@ -558,15 +594,13 @@ class CinemaMoviePlayer(
             override fun onVideoSizeChanged(videoSize: VideoSize) {
                 if (!coordinator.isCurrent(gen)) return
                 if (videoSize.width > 0 && videoSize.height > 0) {
-                    val metaRot = UniversalMediaFormatRegistry.normalizeRotationDeg(
-                        @Suppress("DEPRECATION")
-                        if (videoSize.unappliedRotationDegrees != 0) videoSize.unappliedRotationDegrees
-                        else cachedRotationDeg,
-                    )
-                    cachedRotationDeg = metaRot
+                    @Suppress("DEPRECATION")
+                    val unapplied = UniversalMediaFormatRegistry.normalizeRotationDeg(videoSize.unappliedRotationDegrees)
+                    // Only apply unappliedRotationDegrees so SurfaceTexture-rotated or transcoded frames never double-rotate.
+                    cachedRotationDeg = unapplied
                     if (coordinator.recordVideoSize(gen, videoSize.width, videoSize.height)) {
                         onVideoSizeChanged?.invoke(videoSize.width, videoSize.height)
-                        onVideoMetadataChanged?.invoke(videoSize.width, videoSize.height, metaRot)
+                        onVideoMetadataChanged?.invoke(videoSize.width, videoSize.height, unapplied)
                     }
                 }
             }
@@ -592,40 +626,41 @@ class CinemaMoviePlayer(
                 }
                 embeddedAudioOptions = opts
                 if (opts.isNotEmpty() && activeCompanionReq?.mode != PlaybackStreamMode.TRANSCODE) {
-                    cachedAudioLabel = opts.getOrNull(embeddedAudioSelectedIdx)?.label ?: opts.first().label
+                    val label = opts.getOrNull(embeddedAudioSelectedIdx)?.label ?: opts.first().label
+                    cachedAudioLabel = label
+                    onAudioLabelChanged?.invoke(label)
                 }
             }
 
             override fun onPlayerError(error: PlaybackException) {
                 if (!coordinator.isCurrent(gen)) return
                 val compReq = activeCompanionReq
-                if (compReq != null) {
+                val surf = activeSurface
+                if (compReq != null && surf != null) {
                     val nextMode = MediaPlaybackPolicy.fallbackModeAfterError(compReq.mode, compReq.attemptIndex)
                     if (nextMode != null) {
                         val resumeAt = cachedPositionMs.coerceAtLeast(compReq.startPositionMs)
+                        val nextReq = compReq.copy(
+                            mode = nextMode,
+                            startPositionMs = resumeAt,
+                            attemptIndex = compReq.attemptIndex + 1,
+                        )
                         onFallbackModeChanged?.invoke(nextMode, compReq.item.title)
-                        val surf = activeSurface
-                        if (surf != null) {
-                            val nextReq = compReq.copy(
-                                mode = nextMode,
-                                startPositionMs = resumeAt,
-                                attemptIndex = compReq.attemptIndex + 1,
-                            )
-                            mainHandler.post {
-                                if (coordinator.isCurrent(gen)) {
-                                    openAndPlayCompanion(
-                                        client = nextReq.client,
-                                        item = nextReq.item,
-                                        startPositionMs = nextReq.startPositionMs,
-                                        initialMode = nextReq.mode,
-                                        audioTrackIndex = nextReq.audioTrackIndex,
-                                        attemptIndex = nextReq.attemptIndex,
-                                        keepSubtitles = true,
-                                    )
-                                }
+                        mainHandler.post {
+                            if (coordinator.isCurrent(gen) && activeSurface != null) {
+                                openAndPlayCompanion(
+                                    client = nextReq.client,
+                                    item = nextReq.item,
+                                    startPositionMs = nextReq.startPositionMs,
+                                    initialMode = nextReq.mode,
+                                    audioTrackIndex = nextReq.audioTrackIndex,
+                                    attemptIndex = nextReq.attemptIndex,
+                                    keepSubtitles = true,
+                                    preservePositionMs = resumeAt,
+                                )
                             }
-                            return
                         }
+                        return
                     }
                 }
                 onBufferingChanged?.invoke(false)
@@ -652,20 +687,23 @@ class CinemaMoviePlayer(
     fun positionMs(): Long = cachedPositionMs
 
     fun seekTo(positionMs: Long): Boolean {
-        if (!coordinator.isPrepared()) return false
+        val comp = activeCompanionReq
+        val canServerSeek = comp != null && comp.mode != PlaybackStreamMode.DIRECT
+        if (!coordinator.isPrepared() && !canServerSeek) return false
         val target = CinemaPlaybackCoordinator.clampSeekTarget(positionMs, cachedDurationMs)
         cachedPositionMs = target
         runOnMain {
-            val comp = activeCompanionReq
-            if (comp != null && comp.mode != PlaybackStreamMode.DIRECT && cachedDurationMs <= 0L) {
+            val curComp = activeCompanionReq
+            if (curComp != null && curComp.mode != PlaybackStreamMode.DIRECT) {
                 openAndPlayCompanion(
-                    client = comp.client,
-                    item = comp.item,
+                    client = curComp.client,
+                    item = curComp.item,
                     startPositionMs = target,
-                    initialMode = comp.mode,
-                    audioTrackIndex = comp.audioTrackIndex,
-                    attemptIndex = comp.attemptIndex,
+                    initialMode = curComp.mode,
+                    audioTrackIndex = curComp.audioTrackIndex,
+                    attemptIndex = curComp.attemptIndex,
                     keepSubtitles = true,
+                    preservePositionMs = target,
                 )
             } else {
                 exoPlayer?.seekTo(target)
@@ -675,7 +713,9 @@ class CinemaMoviePlayer(
     }
 
     fun seekBy(deltaMs: Long): Boolean {
-        if (!coordinator.isPrepared()) return false
+        val comp = activeCompanionReq
+        val canServerSeek = comp != null && comp.mode != PlaybackStreamMode.DIRECT
+        if (!coordinator.isPrepared() && !canServerSeek) return false
         val target = CinemaPlaybackCoordinator.computeSeekByTarget(cachedPositionMs, deltaMs, cachedDurationMs)
         return seekTo(target)
     }
@@ -697,15 +737,18 @@ class CinemaMoviePlayer(
         if (comp != null && comp.mode != PlaybackStreamMode.DIRECT && comp.item.audioTracks.size > 1) {
             val curPos = comp.item.audioTracks.indexOfFirst { it.index == comp.audioTrackIndex }.coerceAtLeast(0)
             val nextTrack = comp.item.audioTracks[(curPos + 1) % comp.item.audioTracks.size]
+            val resumeAt = cachedPositionMs.coerceAtLeast(comp.startPositionMs)
             cachedAudioLabel = nextTrack.displayLabel()
+            onAudioLabelChanged?.invoke(cachedAudioLabel)
             openAndPlayCompanion(
                 client = comp.client,
                 item = comp.item,
-                startPositionMs = cachedPositionMs,
+                startPositionMs = resumeAt,
                 initialMode = comp.mode,
                 audioTrackIndex = nextTrack.index,
                 attemptIndex = comp.attemptIndex,
                 keepSubtitles = true,
+                preservePositionMs = resumeAt,
             )
             return cachedAudioLabel
         }
@@ -714,6 +757,7 @@ class CinemaMoviePlayer(
         embeddedAudioSelectedIdx = (embeddedAudioSelectedIdx + 1) % opts.size
         val picked = opts[embeddedAudioSelectedIdx]
         cachedAudioLabel = picked.label
+        onAudioLabelChanged?.invoke(picked.label)
         runOnMain {
             val player = exoPlayer ?: return@runOnMain
             val group = lastTracks.groups.getOrNull(picked.groupIndex) ?: return@runOnMain
@@ -742,6 +786,7 @@ class CinemaMoviePlayer(
 
     fun release() {
         coordinator.invalidate(clearPending = true)
+        activeCompanionReq = null
         resetCachedPlayback()
         runOnMain { releasePlayerOnMain() }
     }
@@ -751,9 +796,12 @@ class CinemaMoviePlayer(
         keepRotation: Boolean = false,
         keepHdr: Boolean = false,
         keepSubtitles: Boolean = false,
+        preservePositionMs: Long? = null,
     ) {
-        cachedPositionMs = 0L
-        cachedDurationMs = 0L
+        cachedPositionMs = preservePositionMs?.coerceAtLeast(0L) ?: 0L
+        if (preservePositionMs == null) {
+            cachedDurationMs = 0L
+        }
         cachedPlaying = false
         embeddedAudioOptions = emptyList()
         embeddedAudioSelectedIdx = 0
@@ -776,6 +824,9 @@ class CinemaMoviePlayer(
             } catch (_: Throwable) {
             }
         }
+        val store = activeDirectStore
+        activeDirectStore = null
+        store?.releaseHandle()
     }
 
     private fun runOnMain(block: () -> Unit) {
