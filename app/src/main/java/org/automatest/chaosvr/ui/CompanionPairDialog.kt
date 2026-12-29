@@ -18,6 +18,7 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import org.automatest.chaosvr.R
 import org.automatest.chaosvr.media.CompanionPairingConfig
 
 /**
@@ -48,7 +49,7 @@ object CompanionPairDialog {
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#162033"))
                 cornerRadius = 16f * density
-                setStroke(strokePx, Color.parseColor("#64748B"))
+                setStroke(strokePx, context.getColor(R.color.caliber_focus_stroke))
             }
         }
 
@@ -57,7 +58,7 @@ object CompanionPairDialog {
             gravity = Gravity.CENTER_VERTICAL
         }
         val titleText = TextView(context).apply {
-            text = "Pair Companion Computer"
+            text = context.getString(R.string.companion_pair_title)
             textSize = 14f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#FFFFFF"))
@@ -75,9 +76,9 @@ object CompanionPairDialog {
             minWidth = sz
             minHeight = sz
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#0F172A"))
+                setColor(context.getColor(R.color.caliber_obsidian))
                 cornerRadius = 22f * density
-                setStroke(strokePx, Color.parseColor("#64748B"))
+                setStroke(strokePx, context.getColor(R.color.caliber_focus_stroke))
             }
             setOnClickListener { dialog.dismiss() }
         }
@@ -86,7 +87,7 @@ object CompanionPairDialog {
         card.addView(titleRow)
 
         val messageView = TextView(context).apply {
-            text = "Paste the pinned pairing URI printed by chaos-vr-baker --serve:"
+            text = context.getString(R.string.companion_pair_prompt)
             textSize = 12.5f
             setTextColor(Color.parseColor("#CBD5E1"))
             setPadding(0, (10f * density).toInt(), 0, (10f * density).toInt())
@@ -105,9 +106,9 @@ object CompanionPairDialog {
             val fieldPad = (10f * density).toInt()
             setPadding(fieldPad, fieldPad, fieldPad, fieldPad)
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#0F172A"))
+                setColor(context.getColor(R.color.caliber_obsidian))
                 cornerRadius = 10f * density
-                setStroke(strokePx, Color.parseColor("#64748B"))
+                setStroke(strokePx, context.getColor(R.color.caliber_focus_stroke))
             }
         }
         card.addView(
@@ -116,15 +117,15 @@ object CompanionPairDialog {
         )
 
         val errorView = TextView(context).apply {
-            text = "Invalid pairing URI. Paste the full chaosvr://pair?... link."
+            text = context.getString(R.string.companion_pair_invalid_uri)
             textSize = 11f
             setTextColor(Color.parseColor("#FFFFFF"))
             val ePad = (8f * density).toInt()
             setPadding(ePad, (6f * density).toInt(), ePad, (6f * density).toInt())
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#C4162A"))
+                setColor(context.getColor(R.color.caliber_cyber_garnet))
                 cornerRadius = 8f * density
-                setStroke(strokePx, Color.parseColor("#64748B"))
+                setStroke(strokePx, context.getColor(R.color.caliber_focus_stroke))
             }
             visibility = View.GONE
         }

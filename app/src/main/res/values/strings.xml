@@ -1,7 +1,49 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- SPDX-License-Identifier: MIT -->
-<resources>
+<resources xmlns:tools="http://schemas.android.com/tools">
     <string name="app_name">Chaos VR</string>
-    <string name="subtitle_offline">Offline Family VR Cinema &amp; Clean-Room Worlds</string>
-    <string name="safety_badge">Kid Safety: 5s Shield • 20-20-20 Emerald Timer • 82 dBA Cap</string>
+    <string name="subtitle_offline" tools:ignore="UnusedResources">Offline Family VR Cinema &amp; Clean-Room Worlds</string>
+    <string name="safety_badge" tools:ignore="UnusedResources">Kid Safety: 5s Shield • 20-20-20 Emerald Timer • 82 dBA Cap</string>
+
+    <!-- Bastion HUD -->
+    <string name="bastion_stats_initial">Walls: 0  Beacons: 0  Shards: 0</string>
+    <string name="bastion_stats_fmt">Walls: %1$d  Beacons: %2$d  Shards: %3$d  Sprites: %4$d</string>
+    <string name="bastion_parents_exit">PARENTS / EXIT</string>
+    <string name="bastion_action_label">DO ACTION / HOLD WALK</string>
+
+    <!-- Companion Pairing Dialog -->
+    <string name="companion_pair_title">Pair Companion Computer</string>
+    <string name="companion_pair_prompt">Paste the pinned pairing URI printed by chaos-vr-baker --serve:</string>
+    <string name="companion_pair_invalid_uri">Invalid pairing URI. Paste the full chaosvr://pair?... link.</string>
+
+    <!-- Parent Controls Drawer -->
+    <string name="parent_controls_title">Parent Controls</string>
+    <string name="parent_status_fmt">Thermal: %1$s • Dad Co-Pilot: Offline Ready</string>
+    <string name="parent_ipd_initial">54.0 mm</string>
+    <string name="parent_session_cap">Session Cap</string>
+    <string name="parent_look_down_recenter">Look-Down Recenter</string>
+
+    <!-- Rest Sanctuary Overlay -->
+    <string name="rest_title">Rest Your Eyes!</string>
+    <string name="rest_countdown_fmt">Rest your eyes! Look far away (%1$ds)</string>
+    <string name="rest_tip">Take slow breaths &amp; watch the glowing lanterns float up.</string>
+    <string name="rest_cap_title">Great adventure! Time to take a break.</string>
+    <string name="rest_cap_tip">Ask a grown-up to help put the headset away.</string>
+
+    <!-- Kid Hub Overlay -->
+    <string name="hub_look_legend">Zero-HUD VR • Walk in place to move • CardoO Tap=Mine/Use • Double=Build • Vol+/-=Tool • Hold 5s=Parents</string>
+    <string name="hub_companion_exp_default">Companion: Not paired • 9 Rides + #10 Built-In 3D</string>
+    <string name="hub_companion_not_paired">Companion: Not paired</string>
+    <string name="hub_play_in_vr">PLAY IN VR</string>
+    <string name="hub_movies_empty_hint">Tap PAIR to connect your Companion computer, or REFRESH to reload movies.</string>
+    <string name="hub_movie_title_fmt">%1$s [%2$s%3$s%4$s]</string>
+    <string name="hub_stereo_fmt">3D: %1$s</string>
+    <string name="hub_surround_fmt">SURROUND: %1$s</string>
+    <string name="hub_download_failed_fmt">Failed %1$s</string>
+    <string name="hub_action_retry">RETRY</string>
+    <string name="hub_action_saved">SAVED</string>
+    <string name="hub_hint_retry_fmt">%1$s  [TAP TO RETRY]</string>
+    <string name="hub_toggle_state_fmt">%1$s: %2$s</string>
+    <string name="hub_state_on">ON</string>
+    <string name="hub_state_off">OFF</string>
 </resources>

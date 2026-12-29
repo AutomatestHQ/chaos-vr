@@ -11,6 +11,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import org.automatest.chaosvr.R
 import java.util.Locale
 
 /**
@@ -47,7 +48,7 @@ class ParentDrawerView(
             val cpV = (14f * density).toInt()
             setPadding(cpH, cpV, cpH, cpV)
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#162033"))
+                setColor(context.getColor(R.color.caliber_surface))
                 cornerRadius = 24f * density
                 setStroke((1f * density).toInt(), Color.parseColor("#334155"))
             }
@@ -58,7 +59,7 @@ class ParentDrawerView(
             gravity = Gravity.CENTER_VERTICAL
         }
         val header = TextView(context).apply {
-            text = "Parent Controls"
+            text = context.getString(R.string.parent_controls_title)
             textSize = 14f
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
@@ -75,7 +76,7 @@ class ParentDrawerView(
             minWidth = sz
             minHeight = sz
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#0F172A"))
+                setColor(context.getColor(R.color.caliber_obsidian))
                 cornerRadius = 24f * density
                 setStroke((1f * density).toInt(), Color.parseColor("#64748B"))
             }
@@ -86,19 +87,19 @@ class ParentDrawerView(
         headerRow.addView(closeXBtn)
 
         statusVal = TextView(context).apply {
-            text = "Thermal: NOMINAL • Dad Co-Pilot: Offline Ready"
+            text = context.getString(R.string.parent_status_fmt, "NOMINAL")
             textSize = 11f
-            setTextColor(Color.parseColor("#CBD5E1"))
+            setTextColor(context.getColor(R.color.caliber_keyline))
             setPadding(0, (2f * density).toInt(), 0, (6f * density).toInt())
         }
 
         // IPD Row
         ipdVal = TextView(context).apply {
-            text = "54.0 mm"
+            text = context.getString(R.string.parent_ipd_initial)
             contentDescription = "ipd_value_text"
             textSize = 14f
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.parseColor("#4ADE32"))
+            setTextColor(context.getColor(R.color.voxel_emerald_luminous))
             gravity = Gravity.CENTER
             minWidth = (90f * density).toInt()
         }
@@ -117,7 +118,7 @@ class ParentDrawerView(
             contentDescription = "parallax_value_text"
             textSize = 14f
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.parseColor("#4ADE32"))
+            setTextColor(context.getColor(R.color.voxel_emerald_luminous))
             gravity = Gravity.CENTER
             minWidth = (90f * density).toInt()
         }
@@ -137,7 +138,7 @@ class ParentDrawerView(
             setPadding(0, (4f * density).toInt(), 0, (6f * density).toInt())
         }
         capRow.addView(TextView(context).apply {
-            text = "Session Cap"
+            text = context.getString(R.string.parent_session_cap)
             textSize = 12.5f
             setTextColor(Color.parseColor("#FFFFFF"))
             minWidth = (120f * density).toInt()
@@ -159,7 +160,7 @@ class ParentDrawerView(
             setPadding(0, 0, 0, (6f * density).toInt())
         }
         gazeRow.addView(TextView(context).apply {
-            text = "Look-Down Recenter"
+            text = context.getString(R.string.parent_look_down_recenter)
             textSize = 12.5f
             setTextColor(Color.parseColor("#FFFFFF"))
             minWidth = (150f * density).toInt()
@@ -224,17 +225,17 @@ class ParentDrawerView(
         exitVrBtn.visibility = if (inVrMode) VISIBLE else GONE
         ipdVal.text = String.format(Locale.US, "%.1f mm", ipdMm)
         parallaxVal.text = String.format(Locale.US, "%.1f°", parallaxDeg)
-        statusVal.text = "Thermal: $thermalLabel • Dad Co-Pilot: Offline Ready"
+        statusVal.text = context.getString(R.string.parent_status_fmt, thermalLabel)
         gazeRecenterBtn.text = if (gazeRecenterEnabled) "ON (2s)" else "OFF"
         gazeRecenterBtn.background = GradientDrawable().apply {
-            setColor(Color.parseColor(if (gazeRecenterEnabled) "#1E293B" else "#0F172A"))
+            setColor(context.getColor(if (gazeRecenterEnabled) R.color.caliber_surface_raised else R.color.caliber_obsidian))
             cornerRadius = 16f * density
             setStroke(((if (gazeRecenterEnabled) 2f else 1f) * density).toInt(), Color.parseColor(if (gazeRecenterEnabled) "#4ADE32" else "#64748B"))
         }
         capButtons.forEach { (minVal, btn) ->
             val active = minVal == sessionCapMin
             btn.background = GradientDrawable().apply {
-                setColor(Color.parseColor(if (active) "#1E293B" else "#0F172A"))
+                setColor(context.getColor(if (active) R.color.caliber_surface_raised else R.color.caliber_obsidian))
                 cornerRadius = 16f * density
                 setStroke(((if (active) 2f else 1f) * density).toInt(), Color.parseColor(if (active) "#4ADE32" else "#64748B"))
             }

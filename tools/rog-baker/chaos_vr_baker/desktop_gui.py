@@ -2,6 +2,7 @@
 """Native tkinter GUI for managing Chaos VR Companion movies, rides, and server status."""
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import http.client
@@ -23,6 +24,7 @@ import urllib.request
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
+from . import caliber_baker_theme, cvr_green_lantern_icon_rasterizer
 from .companion_server import (
     DEFAULT_CERT_DIR,
     DEFAULT_THUMBS_DIR,
@@ -40,17 +42,21 @@ from .companion_server import (
 from .library_manager import ChaosVrLibraryManager
 from .version_resolver import resolve_baker_version
 
-# Caliber v2.0 + Voxel Emerald 60/30/10 palette (zero legacy sapphire hexes).
-BG_DARK = "#0F172A"
-CARD_BG = "#162033"
-SURFACE_RAISED = "#1E293B"
-HAIRLINE_SUBTLE = "#293548"
-BORDER_SLATE = "#64748B"
-EMERALD_BG = "#3C8527"
-EMERALD_HI = "#4ADE32"
-GARNET_DEL = "#C4162A"
-TEXT_WHITE = "#FFFFFF"
-TEXT_MUTED = "#CBD5E1"
+# Caliber v2.1 + Voxel Emerald 60/30/10 palette (zero legacy sapphire hexes).
+BG_DARK = caliber_baker_theme.DARK_BG_L0
+CARD_BG = caliber_baker_theme.DARK_SURFACE_L1
+SURFACE_RAISED = caliber_baker_theme.DARK_SURFACE_L2
+HAIRLINE_SUBTLE = "#293548"  # matches caliber_baker_theme.DARK_HAIRLINE_SUBTLE
+BORDER_SLATE = caliber_baker_theme.BORDER_INTERACTIVE
+EMERALD_BG = caliber_baker_theme.VOXEL_EMERALD_LIGHT
+EMERALD_HI = caliber_baker_theme.VOXEL_EMERALD_DARK
+GARNET_DEL = caliber_baker_theme.GARNET_ERROR
+TEXT_WHITE = caliber_baker_theme.DARK_TEXT_PRIMARY
+TEXT_MUTED = caliber_baker_theme.DARK_TEXT_MUTED
+
+PAD_OUTER = 12
+PAD_SECTION = 8
+PAD_GAP = 4
 
 
 def resolve_ui_font_family(platform_name: str | None = None) -> str:
@@ -70,14 +76,92 @@ def ui_font(size: int, weight: str = "normal", platform_name: str | None = None)
 
 
 def button_palette(role: str = "secondary") -> dict[str, str]:
-    """Return Caliber v2.0 60/30/10 button colors (primary #3C8527, secondary #64748B border)."""
+    """Return Caliber v2.1 60/30/10 button colors sourced from caliber_baker_theme."""
+    spec = caliber_baker_theme.resolve_widget_spec("CaliberActionButton", dark_mode=True)
     if role == "primary":
         return {"bg": EMERALD_BG, "fg": TEXT_WHITE, "border": BORDER_SLATE, "active_bg": EMERALD_BG}
     if role == "destructive":
-        return {"bg": GARNET_DEL, "fg": TEXT_WHITE, "border": BORDER_SLATE, "active_bg": GARNET_DEL}
+        err = spec.states["error"]
+        return {"bg": err.container_hex, "fg": err.content_hex, "border": err.border_hex, "active_bg": err.container_hex}
     if role == "secondary":
-        return {"bg": CARD_BG, "fg": TEXT_WHITE, "border": BORDER_SLATE, "active_bg": SURFACE_RAISED}
+        default_st = spec.states["default"]
+        hover_st = spec.states["hover"]
+        return {
+            "bg": default_st.container_hex,
+            "fg": default_st.content_hex,
+            "border": default_st.border_hex,
+            "active_bg": hover_st.container_hex,
+        }
     raise ValueError(f"Unsupported button role: {role}")
+
+
+def button_interaction_styles(role: str = "secondary") -> dict[str, dict[str, object]]:
+    """Return default, hover, and focus_visible styles for Caliber v2.1 buttons."""
+    pal = button_palette(role)
+    spec = caliber_baker_theme.resolve_widget_spec("CaliberActionButton", dark_mode=True)
+    focus_st = spec.states["focus_visible"]
+    hover_bg = pal["active_bg"]
+    hover_border = pal["border"]
+    focus_bg = pal["bg"] if role != "secondary" else focus_st.container_hex
+    return {
+        "default": {"bg": pal["bg"], "fg": pal["fg"], "border": pal["border"], "ring_px": 1},
+        "hover": {"bg": hover_bg, "fg": pal["fg"], "border": hover_border, "ring_px": 1},
+        "focus_visible": {
+            "bg": focus_bg,
+            "fg": pal["fg"],
+            "border": focus_st.border_hex,
+            "ring_px": max(1, focus_st.focus_ring_px),
+        },
+    }
+
+
+def bind_button_hover(btn: tk.Widget, role: str = "secondary") -> None:
+    """Attach subtle Caliber v2.1 hover and focus-visible feedback safely."""
+    styles = button_interaction_styles(role)
+    state_flags = {"hovered": False, "focused": False}
+
+    def _sync() -> None:
+        state = "focus_visible" if state_flags["focused"] else ("hover" if state_flags["hovered"] else "default")
+        st = styles[state]
+        try:
+            btn.configure(
+                bg=st["bg"],
+                highlightbackground=st["border"],
+                highlightcolor=st["border"],
+                highlightthickness=st["ring_px"],
+            )
+        except (tk.TclError, AttributeError):
+            pass
+
+    def _set_flag(name: str, val: bool) -> None:
+        state_flags[name] = val
+        _sync()
+
+    try:
+        btn.bind("<Enter>", lambda _e: _set_flag("hovered", True), add="+")
+        btn.bind("<Leave>", lambda _e: _set_flag("hovered", False), add="+")
+        btn.bind("<FocusIn>", lambda _e: _set_flag("focused", True), add="+")
+        btn.bind("<FocusOut>", lambda _e: _set_flag("focused", False), add="+")
+    except (tk.TclError, AttributeError):
+        pass
+
+
+def load_window_icon_png_b64(size: int = 64) -> str:
+    """Rasterize the Green Lantern + Voxel Emerald icon as a base64 PNG string."""
+    rgba = cvr_green_lantern_icon_rasterizer.rasterize_rgba(size)
+    png_bytes = cvr_green_lantern_icon_rasterizer.encode_png_bytes(rgba, size)
+    return base64.b64encode(png_bytes).decode("ascii")
+
+
+def apply_window_icon(root: tk.Misc, *, size: int = 64) -> tk.PhotoImage | None:
+    """Set the Tk window icon safely, returning None in headless environments."""
+    try:
+        photo = tk.PhotoImage(data=load_window_icon_png_b64(size=size))
+        root._chaos_vr_icon = photo  # type: ignore[attr-defined]
+        root.iconphoto(True, photo)  # type: ignore[attr-defined]
+        return photo
+    except (tk.TclError, RuntimeError, ValueError):
+        return None
 
 SERVICE_NAME = "chaos-vr-companion.service"
 _MAX_GUI_PREVIEW_BYTES = 512 * 1024
@@ -503,6 +587,7 @@ class ChaosVrCompanionApp:
         self._busy = False
         self._verifying_tunnel = False
         self._preview_photos: dict[str, tk.PhotoImage] = {}
+        self._window_icon_photo: tk.PhotoImage | None = apply_window_icon(self.root)
         self._preview_tokens: dict[str, int] = {"movies": 0, "experiences": 0}
         self._rows_by_kind: dict[str, dict[str, dict[str, object]]] = {"movies": {}, "experiences": {}}
         self._preview_widgets: dict[str, tuple[tk.Label, tk.StringVar, tk.StringVar, tk.StringVar]] = {}
@@ -526,11 +611,12 @@ class ChaosVrCompanionApp:
             style.theme_use("clam")
         except tk.TclError:
             pass
+        row_h = caliber_baker_theme.enforce_desktop_hit_target_px(28)
         style.configure("TNotebook", background=BG_DARK, borderwidth=0)
-        style.configure("TNotebook.Tab", background=CARD_BG, foreground=TEXT_MUTED, padding=(16, 8))
+        style.configure("TNotebook.Tab", background=CARD_BG, foreground=TEXT_MUTED, font=ui_font(10, "bold"), padding=(16, 10))
         style.map("TNotebook.Tab", background=[("selected", SURFACE_RAISED)], foreground=[("selected", TEXT_WHITE)])
-        style.configure("Treeview", background=CARD_BG, foreground=TEXT_WHITE, fieldbackground=CARD_BG, rowheight=28)
-        style.configure("Treeview.Heading", background=BG_DARK, foreground=TEXT_MUTED, relief="flat")
+        style.configure("Treeview", background=CARD_BG, foreground=TEXT_WHITE, fieldbackground=CARD_BG, font=ui_font(10), rowheight=row_h)
+        style.configure("Treeview.Heading", background=BG_DARK, foreground=TEXT_MUTED, font=ui_font(9, "bold"), relief="flat")
 
     def _btn(
         self,
@@ -540,7 +626,7 @@ class ChaosVrCompanionApp:
         role: str = "secondary",
     ) -> tk.Button:
         pal = button_palette(role)
-        return tk.Button(
+        btn = tk.Button(
             parent,
             text=text,
             command=cmd,  # type: ignore[arg-type]
@@ -548,17 +634,20 @@ class ChaosVrCompanionApp:
             fg=pal["fg"],
             activebackground=pal["active_bg"],
             activeforeground=TEXT_WHITE,
+            font=ui_font(10, "bold"),
             relief="flat",
             highlightthickness=1,
             highlightbackground=pal["border"],
-            padx=12,
-            pady=6,
+            padx=PAD_OUTER,
+            pady=PAD_SECTION,
             cursor="hand2",
         )
+        bind_button_hover(btn, role)
+        return btn
 
     def _build_header(self) -> None:
         hdr = tk.Frame(self.root, bg=CARD_BG, highlightthickness=1, highlightbackground=HAIRLINE_SUBTLE, padx=14, pady=10)
-        hdr.pack(fill="x", padx=12, pady=(12, 6))
+        hdr.pack(fill="x", padx=PAD_OUTER, pady=(PAD_OUTER, PAD_GAP))
 
         left = tk.Frame(hdr, bg=CARD_BG)
         left.pack(side="left")
@@ -576,14 +665,14 @@ class ChaosVrCompanionApp:
 
         right = tk.Frame(hdr, bg=CARD_BG)
         right.pack(side="right")
-        self._btn(right, "Start / Stop Server", self._toggle_server, role="primary").pack(side="left", padx=4)
-        self._btn(right, "Verify Tunnel", self._verify_tunnel).pack(side="left", padx=4)
-        self._btn(right, "Copy Pairing URI (LAN + Internet)", self._copy_pairing_uri).pack(side="left", padx=4)
-        self._btn(right, "Refresh", self.refresh_all).pack(side="left", padx=4)
+        self._btn(right, "Start / Stop Server", self._toggle_server, role="primary").pack(side="left", padx=PAD_GAP)
+        self._btn(right, "Verify Tunnel", self._verify_tunnel).pack(side="left", padx=PAD_GAP)
+        self._btn(right, "Copy Pairing URI (LAN + Internet)", self._copy_pairing_uri).pack(side="left", padx=PAD_GAP)
+        self._btn(right, "Refresh", self.refresh_all).pack(side="left", padx=PAD_GAP)
 
     def _build_tabs(self) -> None:
         nb = ttk.Notebook(self.root)
-        nb.pack(fill="both", expand=True, padx=12, pady=6)
+        nb.pack(fill="both", expand=True, padx=PAD_OUTER, pady=PAD_GAP)
 
         movies_tab = tk.Frame(nb, bg=BG_DARK)
         exp_tab = tk.Frame(nb, bg=BG_DARK)
@@ -592,46 +681,46 @@ class ChaosVrCompanionApp:
 
         # Movies Tree + live preview poster panel
         m_body = tk.Frame(movies_tab, bg=BG_DARK)
-        m_body.pack(fill="both", expand=True, padx=8, pady=8)
+        m_body.pack(fill="both", expand=True, padx=PAD_SECTION, pady=PAD_SECTION)
         self.movies_tree = self._make_tree(m_body, ("filename", "stereo", "size", "status"))
         self.movies_tree.pack(side="left", fill="both", expand=True)
-        self._build_preview_panel(m_body, "movies").pack(side="right", fill="y", padx=(8, 0))
+        self._build_preview_panel(m_body, "movies").pack(side="right", fill="y", padx=(PAD_SECTION, 0))
         self.movies_tree.bind("<<TreeviewSelect>>", lambda _e: self._on_select_media("movies"))
 
         m_btns = tk.Frame(movies_tab, bg=BG_DARK)
-        m_btns.pack(fill="x", padx=8, pady=(0, 8))
-        self._btn(m_btns, "Import Movie...", self._import_movie, role="primary").pack(side="left", padx=3)
-        self._btn(m_btns, "Preprocess for Direct VR Stream (3D + 60fps)", self._preprocess_selected_movie).pack(side="left", padx=3)
-        self._btn(m_btns, "Push to Phone (ADB)", self._push_selected_movie).pack(side="left", padx=3)
-        self._btn(m_btns, "Move to Archive", lambda: self._archive_selected("movies")).pack(side="right", padx=3)
-        self._btn(m_btns, "Delete from Disk", lambda: self._delete_selected("movies"), role="destructive").pack(side="right", padx=3)
+        m_btns.pack(fill="x", padx=PAD_SECTION, pady=(0, PAD_SECTION))
+        self._btn(m_btns, "Import Movie...", self._import_movie, role="primary").pack(side="left", padx=PAD_GAP)
+        self._btn(m_btns, "Preprocess for Direct VR Stream (3D + 60fps)", self._preprocess_selected_movie).pack(side="left", padx=PAD_GAP)
+        self._btn(m_btns, "Push to Phone (ADB)", self._push_selected_movie).pack(side="left", padx=PAD_GAP)
+        self._btn(m_btns, "Move to Archive", lambda: self._archive_selected("movies")).pack(side="right", padx=PAD_GAP)
+        self._btn(m_btns, "Delete from Disk", lambda: self._delete_selected("movies"), role="destructive").pack(side="right", padx=PAD_GAP)
 
         # Experiences URL import bar
-        imp = tk.Frame(exp_tab, bg=CARD_BG, highlightthickness=1, highlightbackground=HAIRLINE_SUBTLE, padx=10, pady=8)
-        imp.pack(fill="x", padx=8, pady=(8, 4))
-        tk.Label(imp, text="URL:", bg=CARD_BG, fg=TEXT_MUTED).pack(side="left")
-        tk.Entry(imp, textvariable=self.url_var, bg=BG_DARK, fg=TEXT_WHITE, insertbackground=TEXT_WHITE, width=38).pack(side="left", padx=6)
-        tk.Label(imp, text="Title:", bg=CARD_BG, fg=TEXT_MUTED).pack(side="left")
-        tk.Entry(imp, textvariable=self.title_var, bg=BG_DARK, fg=TEXT_WHITE, insertbackground=TEXT_WHITE, width=18).pack(side="left", padx=6)
-        tk.Label(imp, text="Format:", bg=CARD_BG, fg=TEXT_MUTED).pack(side="left")
-        fmt = ttk.Combobox(imp, textvariable=self.stereo_var, values=("AUTO", "VR360_MONO", "VR360_SBS", "VR360_OU", "VR180_SBS"), width=12, state="readonly")
-        fmt.pack(side="left", padx=6)
-        self._btn(imp, "Import URL & Enhance", self._import_exp_url, role="primary").pack(side="left", padx=4)
+        imp = tk.Frame(exp_tab, bg=CARD_BG, highlightthickness=1, highlightbackground=HAIRLINE_SUBTLE, padx=10, pady=PAD_SECTION)
+        imp.pack(fill="x", padx=PAD_SECTION, pady=(PAD_SECTION, PAD_GAP))
+        tk.Label(imp, text="URL:", bg=CARD_BG, fg=TEXT_MUTED, font=ui_font(9, "bold")).pack(side="left")
+        tk.Entry(imp, textvariable=self.url_var, bg=BG_DARK, fg=TEXT_WHITE, insertbackground=TEXT_WHITE, font=ui_font(10), width=38).pack(side="left", padx=6, pady=2)
+        tk.Label(imp, text="Title:", bg=CARD_BG, fg=TEXT_MUTED, font=ui_font(9, "bold")).pack(side="left")
+        tk.Entry(imp, textvariable=self.title_var, bg=BG_DARK, fg=TEXT_WHITE, insertbackground=TEXT_WHITE, font=ui_font(10), width=18).pack(side="left", padx=6, pady=2)
+        tk.Label(imp, text="Format:", bg=CARD_BG, fg=TEXT_MUTED, font=ui_font(9, "bold")).pack(side="left")
+        fmt = ttk.Combobox(imp, textvariable=self.stereo_var, values=("AUTO", "VR360_MONO", "VR360_SBS", "VR360_OU", "VR180_SBS"), font=ui_font(10), width=12, state="readonly")
+        fmt.pack(side="left", padx=6, pady=2)
+        self._btn(imp, "Import URL & Enhance", self._import_exp_url, role="primary").pack(side="left", padx=PAD_GAP)
 
         e_body = tk.Frame(exp_tab, bg=BG_DARK)
-        e_body.pack(fill="both", expand=True, padx=8, pady=6)
+        e_body.pack(fill="both", expand=True, padx=PAD_SECTION, pady=PAD_GAP)
         self.exp_tree = self._make_tree(e_body, ("filename", "stereo", "size", "status"))
         self.exp_tree.pack(side="left", fill="both", expand=True)
-        self._build_preview_panel(e_body, "experiences").pack(side="right", fill="y", padx=(8, 0))
+        self._build_preview_panel(e_body, "experiences").pack(side="right", fill="y", padx=(PAD_SECTION, 0))
         self.exp_tree.bind("<<TreeviewSelect>>", lambda _e: self._on_select_media("experiences"))
 
         e_btns = tk.Frame(exp_tab, bg=BG_DARK)
-        e_btns.pack(fill="x", padx=8, pady=(0, 8))
-        self._btn(e_btns, "Import Local Experience...", self._import_exp_file).pack(side="left", padx=3)
-        self._btn(e_btns, "Polish / Enhance Selected", self._enhance_selected_exp).pack(side="left", padx=3)
-        self._btn(e_btns, "Sync Top 10 Curated Rides", self._sync_top_10).pack(side="left", padx=3)
-        self._btn(e_btns, "Move to Archive", lambda: self._archive_selected("experiences")).pack(side="right", padx=3)
-        self._btn(e_btns, "Delete from Disk", lambda: self._delete_selected("experiences"), role="destructive").pack(side="right", padx=3)
+        e_btns.pack(fill="x", padx=PAD_SECTION, pady=(0, PAD_SECTION))
+        self._btn(e_btns, "Import Local Experience...", self._import_exp_file).pack(side="left", padx=PAD_GAP)
+        self._btn(e_btns, "Polish / Enhance Selected", self._enhance_selected_exp).pack(side="left", padx=PAD_GAP)
+        self._btn(e_btns, "Sync Top 10 Curated Rides", self._sync_top_10).pack(side="left", padx=PAD_GAP)
+        self._btn(e_btns, "Move to Archive", lambda: self._archive_selected("experiences")).pack(side="right", padx=PAD_GAP)
+        self._btn(e_btns, "Delete from Disk", lambda: self._delete_selected("experiences"), role="destructive").pack(side="right", padx=PAD_GAP)
 
     def _build_preview_panel(self, parent: tk.Widget, kind: str) -> tk.Frame:
         panel = tk.Frame(
@@ -650,17 +739,18 @@ class ChaosVrCompanionApp:
             text="Select an item to preview",
             bg=BG_DARK,
             fg=TEXT_MUTED,
+            font=ui_font(9),
             width=40,
             height=10,
             highlightthickness=1,
             highlightbackground=HAIRLINE_SUBTLE,
         )
-        img_lbl.pack(fill="x", pady=(8, 10))
+        img_lbl.pack(fill="x", pady=(PAD_SECTION, 10))
         title_var = tk.StringVar(value="No selection")
-        specs_var = tk.StringVar(value="—")
-        source_var = tk.StringVar(value="—")
+        specs_var = tk.StringVar(value="-")
+        source_var = tk.StringVar(value="-")
         tk.Label(panel, textvariable=title_var, bg=CARD_BG, fg=TEXT_WHITE, font=ui_font(11, "bold"), wraplength=316, justify="left").pack(anchor="w")
-        tk.Label(panel, textvariable=specs_var, bg=CARD_BG, fg=TEXT_MUTED, font=ui_font(9, "bold"), wraplength=316, justify="left").pack(anchor="w", pady=(4, 2))
+        tk.Label(panel, textvariable=specs_var, bg=CARD_BG, fg=TEXT_MUTED, font=ui_font(9, "bold"), wraplength=316, justify="left").pack(anchor="w", pady=(PAD_GAP, 2))
         tk.Label(panel, textvariable=source_var, bg=CARD_BG, fg=TEXT_MUTED, font=ui_font(9), wraplength=316, justify="left").pack(anchor="w")
         self._preview_widgets[kind] = (img_lbl, title_var, specs_var, source_var)
         return panel
@@ -732,9 +822,9 @@ class ChaosVrCompanionApp:
         return tree
 
     def _build_footer(self) -> None:
-        ftr = tk.Frame(self.root, bg=CARD_BG, highlightthickness=1, highlightbackground=HAIRLINE_SUBTLE, padx=12, pady=6)
-        ftr.pack(fill="x", padx=12, pady=(0, 12))
-        tk.Label(ftr, textvariable=self.status_var, bg=CARD_BG, fg=TEXT_MUTED, anchor="w").pack(fill="x")
+        ftr = tk.Frame(self.root, bg=CARD_BG, highlightthickness=1, highlightbackground=HAIRLINE_SUBTLE, padx=PAD_OUTER, pady=PAD_SECTION)
+        ftr.pack(fill="x", padx=PAD_OUTER, pady=(PAD_GAP, PAD_OUTER))
+        tk.Label(ftr, textvariable=self.status_var, bg=CARD_BG, fg=TEXT_MUTED, font=ui_font(9), anchor="w").pack(fill="x")
 
     def _run_bg(self, label: str, fn: object) -> None:
         if self._busy:

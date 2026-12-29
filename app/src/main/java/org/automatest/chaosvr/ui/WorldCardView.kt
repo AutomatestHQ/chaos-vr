@@ -10,6 +10,7 @@ import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Shader
 import android.view.View
+import org.automatest.chaosvr.R
 import org.automatest.chaosvr.gl.WorldBadgeKind
 import org.automatest.chaosvr.gl.WorldTheme
 import org.automatest.chaosvr.ui.caliber.CaliberVrMotion
@@ -107,7 +108,7 @@ class WorldCardView(
 
         // Active Voxel Emerald focus border (#4ADE32) vs calm hairline
         strokePaint.strokeWidth = (if (selectedWorld) 2f else 1.5f) * density
-        strokePaint.color = if (selectedWorld) Color.parseColor("#4ADE32") else Color.parseColor("#64748B")
+        strokePaint.color = if (selectedWorld) Color.parseColor("#4ADE32") else context.getColor(R.color.caliber_focus_stroke)
         canvas.drawRoundRect(cardRect, cornerPx, cornerPx, strokePaint)
     }
 
@@ -151,7 +152,7 @@ class WorldCardView(
             }
             WorldBadgeKind.GEARS -> {
                 canvas.drawCircle(cx, cy, r * 0.68f, artPaint)
-                artPaint.color = Color.parseColor("#0F172A")
+                artPaint.color = context.getColor(R.color.caliber_obsidian)
                 canvas.drawCircle(cx, cy, r * 0.28f, artPaint)
             }
             WorldBadgeKind.LANTERN -> {

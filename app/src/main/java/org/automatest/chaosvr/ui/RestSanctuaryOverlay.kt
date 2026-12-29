@@ -9,6 +9,7 @@ import android.view.Gravity
 import android.view.View
 import android.widget.LinearLayout
 import android.widget.TextView
+import org.automatest.chaosvr.R
 
 /**
  * Non-skippable 20-20-20 Eye Break sanctuary overlay displayed over 09-zen-lantern-courtyard.
@@ -36,32 +37,32 @@ class RestSanctuaryOverlay(context: Context) : LinearLayout(context) {
             background = GradientDrawable().apply {
                 setColor(Color.argb(228, 15, 23, 42))
                 cornerRadius = 24f * density
-                setStroke((3f * density).toInt(), Color.parseColor("#4ADE32"))
+                setStroke((3f * density).toInt(), context.getColor(R.color.voxel_emerald_luminous))
             }
         }
 
         val title = TextView(context).apply {
-            text = "Rest Your Eyes!"
+            text = context.getString(R.string.rest_title)
             textSize = 24f
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.parseColor("#4ADE32"))
+            setTextColor(context.getColor(R.color.voxel_emerald_luminous))
             gravity = Gravity.CENTER
         }
 
         countdownView = TextView(context).apply {
-            text = "Rest your eyes! Look far away (20s)"
+            text = context.getString(R.string.rest_countdown_fmt, 20L)
             contentDescription = "rest_sanctuary_banner"
             textSize = 18f
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.parseColor("#FFFFFF"))
+            setTextColor(context.getColor(R.color.caliber_canvas))
             gravity = Gravity.CENTER
             setPadding(0, (12f * density).toInt(), 0, (10f * density).toInt())
         }
 
         tipView = TextView(context).apply {
-            text = "Take slow breaths & watch the glowing lanterns float up."
+            text = context.getString(R.string.rest_tip)
             textSize = 13f
-            setTextColor(Color.parseColor("#CBD5E1"))
+            setTextColor(context.getColor(R.color.caliber_keyline))
             gravity = Gravity.CENTER
         }
 
@@ -74,12 +75,12 @@ class RestSanctuaryOverlay(context: Context) : LinearLayout(context) {
     fun updateCountdown(remainingSeconds: Long, sessionCapReached: Boolean) {
         if (sessionCapReached) {
             visibility = VISIBLE
-            countdownView.text = "Great adventure! Time to take a break."
-            tipView.text = "Ask a grown-up to help put the headset away."
+            countdownView.text = context.getString(R.string.rest_cap_title)
+            tipView.text = context.getString(R.string.rest_cap_tip)
         } else {
             visibility = VISIBLE
-            countdownView.text = "Rest your eyes! Look far away (${remainingSeconds}s)"
-            tipView.text = "Take slow breaths & watch the glowing lanterns float up."
+            countdownView.text = context.getString(R.string.rest_countdown_fmt, remainingSeconds)
+            tipView.text = context.getString(R.string.rest_tip)
         }
     }
 

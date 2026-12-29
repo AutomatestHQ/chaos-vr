@@ -13,6 +13,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
+import org.automatest.chaosvr.R
 import org.automatest.chaosvr.worlds.BastionSlot
 
 /**
@@ -55,7 +56,7 @@ class BastionHudView(
         }
 
         statsView = TextView(context).apply {
-            text = "Walls: 0  Beacons: 0  Shards: 0"
+            text = context.getString(R.string.bastion_stats_initial)
             contentDescription = "bastion_stats_text"
             textSize = 12.5f
             typeface = Typeface.DEFAULT_BOLD
@@ -76,7 +77,7 @@ class BastionHudView(
         statsCard.addView(dawnBar)
 
         val unlockBtn = TextView(context).apply {
-            text = "PARENTS / EXIT"
+            text = context.getString(R.string.bastion_parents_exit)
             contentDescription = "vr_parent_unlock_btn"
             textSize = 12.5f
             typeface = Typeface.DEFAULT_BOLD
@@ -128,7 +129,7 @@ class BastionHudView(
         slotViews[BastionSlot.PICK] = pickBtn
 
         val actionBtn = TextView(context).apply {
-            text = "DO ACTION / HOLD WALK"
+            text = context.getString(R.string.bastion_action_label)
             contentDescription = "bastion_action_btn"
             textSize = 14f
             typeface = Typeface.DEFAULT_BOLD
@@ -179,7 +180,7 @@ class BastionHudView(
         dawnFrac: Float,
         activeSlot: BastionSlot,
     ) {
-        statsView.text = "Walls: $walls  Beacons: $beacons  Shards: $shards  Sprites: $sprites"
+        statsView.text = context.getString(R.string.bastion_stats_fmt, walls, beacons, shards, sprites)
         dawnBar.progress = (dawnFrac * 100f).toInt().coerceIn(0, 100)
         highlightSlot(activeSlot)
     }
@@ -188,7 +189,7 @@ class BastionHudView(
         slotViews.forEach { (slot, view) ->
             val active = slot == selected
             view.background = GradientDrawable().apply {
-                setColor(if (active) Color.parseColor("#1E293B") else Color.argb(220, 22, 32, 51))
+                setColor(if (active) context.getColor(R.color.caliber_surface_raised) else Color.argb(220, 22, 32, 51))
                 cornerRadius = 16f * density
                 setStroke((if (active) 2f else 1f).let { (it * density).toInt() }, Color.parseColor(if (active) "#4ADE32" else "#64748B"))
             }

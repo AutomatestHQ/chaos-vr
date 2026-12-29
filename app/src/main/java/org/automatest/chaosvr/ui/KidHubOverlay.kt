@@ -21,6 +21,7 @@ import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
+import org.automatest.chaosvr.R
 import org.automatest.chaosvr.gl.StereoWorldScene
 import org.automatest.chaosvr.gl.WorldTheme
 import org.automatest.chaosvr.media.CardooInputRouter
@@ -203,7 +204,7 @@ class KidHubOverlay(
             background = roundCard(Color.argb(220, 22, 32, 51), "#293548", 16f, 1f)
         }
         val appTitle = TextView(context).apply {
-            text = "Chaos VR"
+            text = context.getString(R.string.app_name)
             textSize = 11f
             typeface = Typeface.DEFAULT_BOLD
             isSingleLine = true
@@ -393,7 +394,7 @@ class KidHubOverlay(
         }
         carousel.addView(cardRow)
         val legend = TextView(context).apply {
-            text = "Zero-HUD VR • Walk in place to move • CardoO Tap=Mine/Use • Double=Build • Vol+/-=Tool • Hold 5s=Parents"
+            text = context.getString(R.string.hub_look_legend)
             textSize = 11f
             maxLines = 2
             ellipsize = android.text.TextUtils.TruncateAt.END
@@ -425,7 +426,7 @@ class KidHubOverlay(
             gravity = Gravity.CENTER_VERTICAL
         }
         companionStatusExp = TextView(context).apply {
-            text = "Companion: Not paired — 9 Rides + #10 Built-In 3D"
+            text = context.getString(R.string.hub_companion_exp_default)
             textSize = 11f
             typeface = Typeface.DEFAULT_BOLD
             maxLines = 1
@@ -484,7 +485,7 @@ class KidHubOverlay(
             gravity = Gravity.CENTER_VERTICAL
         }
         companionStatusEnjoy = TextView(context).apply {
-            text = "Companion: Not paired"
+            text = context.getString(R.string.hub_companion_not_paired)
             textSize = 11f
             typeface = Typeface.DEFAULT_BOLD
             maxLines = 1
@@ -655,7 +656,7 @@ class KidHubOverlay(
             setPadding(padH, 0, padH, 0)
         }
         playVrBtn = TextView(context).apply {
-            text = "PLAY IN VR"
+            text = context.getString(R.string.hub_play_in_vr)
             contentDescription = "play_vr_btn"
             textSize = 14f
             typeface = Typeface.DEFAULT_BOLD
@@ -1067,7 +1068,7 @@ class KidHubOverlay(
             companionMoviesList.removeAllViews()
             if (remoteMovies.isEmpty()) {
                 companionMoviesList.addView(TextView(context).apply {
-                    text = "Tap PAIR to connect your Companion computer, or REFRESH to reload movies."
+                    text = context.getString(R.string.hub_movies_empty_hint)
                     textSize = 11f
                     setTextColor(Color.parseColor("#CBD5E1"))
                     setPadding(0, (6f * density).toInt(), 0, (4f * density).toInt())
@@ -1095,7 +1096,7 @@ class KidHubOverlay(
                     val ch = if (m.audioChannels >= 6) " • ${m.audioChannels}ch" else ""
                     val enhancedTag = if (m.enhanced) " • 3D+" else ""
                     val info = TextView(context).apply {
-                        text = "${m.title} [${m.stereoMode.label}$ch$enhancedTag]"
+                        text = context.getString(R.string.hub_movie_title_fmt, m.title, m.stereoMode.label, ch, enhancedTag)
                         textSize = 12.5f
                         setTextColor(Color.parseColor("#FFFFFF"))
                         layoutParams = LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
@@ -1226,10 +1227,10 @@ class KidHubOverlay(
             1f,
         )
         styleToggle(reclineBtn, "RECLINE", reclineOn)
-        stereoBtn.text = "3D: ${stereoMode.label}"
+        stereoBtn.text = context.getString(R.string.hub_stereo_fmt, stereoMode.label)
         styleToggle(sgsrBtn, "SUPER-RES", sgsrOn)
         styleToggle(interpBtn, "SMOOTH FPS", interpOn)
-        surroundBtn.text = "SURROUND: $surroundLabel"
+        surroundBtn.text = context.getString(R.string.hub_surround_fmt, surroundLabel)
     }
 
     /**
@@ -1303,9 +1304,9 @@ class KidHubOverlay(
                         val p = (3f * density).toInt()
                         slot.progressContainer.setPadding(p * 2, p, p * 2, p)
                         slot.progressBar.visibility = GONE
-                        slot.progressLabel.text = "Failed $errTag"
+                        slot.progressLabel.text = context.getString(R.string.hub_download_failed_fmt, errTag)
                         slot.progressLabel.setTextColor(Color.parseColor("#FFFFFF"))
-                        slot.actionBtn.text = "RETRY"
+                        slot.actionBtn.text = context.getString(R.string.hub_action_retry)
                         slot.actionBtn.isEnabled = true
                         slot.actionBtn.alpha = 1.0f
                     }
@@ -1321,7 +1322,7 @@ class KidHubOverlay(
                         slot.actionBtn.alpha = 1.0f
                         if (DownloadProgressFormatter.isSlotSaved(slot.isLocalReady, hasError = false)) {
                             slot.isSavedReady = true
-                            slot.actionBtn.text = "SAVED"
+                            slot.actionBtn.text = context.getString(R.string.hub_action_saved)
                             slot.statusBadge?.text = if (slot.isExtra) {
                                 "#${slot.itemIndex} OFFLINE • ${slot.stereoLabel}"
                             } else {
@@ -1398,7 +1399,7 @@ class KidHubOverlay(
         return ImageView(context).apply {
             layoutParams = LinearLayout.LayoutParams(widthPx, heightPx)
             scaleType = ImageView.ScaleType.CENTER_CROP
-            background = roundCard(Color.parseColor("#0F172A"), "#293548", radiusDp, 1f)
+            background = roundCardColor(context.getColor(R.color.caliber_obsidian), context.getColor(R.color.caliber_hairline_subtle), radiusDp, 1f)
             outlineProvider = object : ViewOutlineProvider() {
                 override fun getOutline(view: View, outline: Outline) {
                     outline.setRoundRect(0, 0, view.width, view.height, radiusPx)
@@ -1410,7 +1411,7 @@ class KidHubOverlay(
 
     fun showHint(message: String, onRetry: (() -> Unit)? = null) {
         if (onRetry != null) {
-            hintBanner.text = "$message  [TAP TO RETRY]"
+            hintBanner.text = context.getString(R.string.hub_hint_retry_fmt, message)
             // Caliber v2.0 / ADR-007 WCAG 2.2 SC 1.4.11: #C4162A alert framed with #FFFFFF (17.85:1 vs #0F172A).
             hintBanner.background = roundCard(Color.parseColor("#C4162A"), "#FFFFFF", 14f, 2f)
             hintDismissBtn.background = roundCard(Color.parseColor("#0F172A"), "#FFFFFF", 20f, 1f)
@@ -1421,8 +1422,8 @@ class KidHubOverlay(
             }
         } else {
             hintBanner.text = message
-            hintBanner.background = roundCard(Color.argb(230, 22, 32, 51), "#334155", 14f, 1f)
-            hintDismissBtn.background = roundCard(Color.argb(225, 22, 32, 51), "#64748B", 20f, 1f)
+            hintBanner.background = roundCardColor(Color.argb(230, 22, 32, 51), context.getColor(R.color.caliber_hairline), 14f, 1f)
+            hintDismissBtn.background = roundCardColor(Color.argb(225, 22, 32, 51), context.getColor(R.color.caliber_focus_stroke), 20f, 1f)
             hintBanner.isClickable = false
             hintBanner.setOnClickListener(null)
         }
@@ -1446,7 +1447,11 @@ class KidHubOverlay(
     }
 
     private fun styleToggle(view: TextView, prefix: String, on: Boolean) {
-        view.text = "$prefix: ${if (on) "ON" else "OFF"}"
+        view.text = context.getString(
+            R.string.hub_toggle_state_fmt,
+            prefix,
+            context.getString(if (on) R.string.hub_state_on else R.string.hub_state_off),
+        )
         view.setTextColor(Color.parseColor(if (on) "#4ADE32" else "#CBD5E1"))
         view.background = roundCard(
             Color.parseColor(if (on) "#1E293B" else "#162033"),
@@ -1506,10 +1511,13 @@ class KidHubOverlay(
     }
 
     private fun roundCard(fillColor: Int, strokeHex: String, radiusDp: Float, strokeDp: Float) =
+        roundCardColor(fillColor, Color.parseColor(strokeHex), radiusDp, strokeDp)
+
+    private fun roundCardColor(fillColor: Int, strokeColor: Int, radiusDp: Float, strokeDp: Float) =
         GradientDrawable().apply {
             setColor(fillColor)
             cornerRadius = radiusDp * density
-            setStroke((strokeDp * density).toInt(), Color.parseColor(strokeHex))
+            setStroke((strokeDp * density).toInt(), strokeColor)
         }
 
     private fun gap(dp: Int) = View(context).apply {

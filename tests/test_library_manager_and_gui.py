@@ -574,6 +574,105 @@ class LibraryManagerAndGuiTest(unittest.TestCase):
         self.assertEqual(primary_counts["m_btns"], 1)
         self.assertEqual(primary_counts["imp"] + primary_counts["e_btns"], 1)
 
+    def test_desktop_gui_caliber_v21_theme_hover_font_and_icon_wiring(self) -> None:
+        import ast
+        import base64
+        import struct
+        import tkinter as tk
+        from chaos_vr_baker import (
+            caliber_baker_theme,
+            cvr_green_lantern_icon_rasterizer,
+            desktop_gui,
+        )
+
+        # Palette stays synchronized with caliber_baker_theme.
+        self.assertEqual(desktop_gui.BG_DARK, caliber_baker_theme.DARK_BG_L0)
+        self.assertEqual(desktop_gui.CARD_BG, caliber_baker_theme.DARK_SURFACE_L1)
+        self.assertEqual(desktop_gui.SURFACE_RAISED, caliber_baker_theme.DARK_SURFACE_L2)
+        self.assertEqual(desktop_gui.HAIRLINE_SUBTLE, caliber_baker_theme.DARK_HAIRLINE_SUBTLE)
+        self.assertEqual(desktop_gui.BORDER_SLATE, caliber_baker_theme.BORDER_INTERACTIVE)
+        self.assertEqual(desktop_gui.EMERALD_BG, caliber_baker_theme.VOXEL_EMERALD_LIGHT)
+        self.assertEqual(desktop_gui.EMERALD_HI, caliber_baker_theme.VOXEL_EMERALD_DARK)
+        self.assertEqual(desktop_gui.GARNET_DEL, caliber_baker_theme.GARNET_ERROR)
+        self.assertEqual(desktop_gui.TEXT_WHITE, caliber_baker_theme.DARK_TEXT_PRIMARY)
+        self.assertEqual(desktop_gui.TEXT_MUTED, caliber_baker_theme.DARK_TEXT_MUTED)
+
+        # Interaction states derive from CaliberActionButton spec.
+        sec_styles = desktop_gui.button_interaction_styles("secondary")
+        self.assertEqual(sec_styles["default"]["bg"], "#162033")
+        self.assertEqual(sec_styles["hover"]["bg"], "#1E293B")
+        self.assertEqual(sec_styles["focus_visible"]["border"], "#4ADE32")
+        self.assertEqual(sec_styles["focus_visible"]["ring_px"], 2)
+        pri_styles = desktop_gui.button_interaction_styles("primary")
+        self.assertEqual(pri_styles["hover"]["bg"], "#3C8527")
+        self.assertEqual(pri_styles["focus_visible"]["ring_px"], 2)
+
+        # Hover/focus callbacks mutate widget colors cleanly and restore defaults.
+        bindings: dict[str, object] = {}
+        fake_btn = mock.Mock()
+        fake_btn.bind.side_effect = lambda event, fn, add=None: bindings.setdefault(event, fn)
+        desktop_gui.bind_button_hover(fake_btn, "secondary")
+        self.assertEqual(set(bindings.keys()), {"<Enter>", "<Leave>", "<FocusIn>", "<FocusOut>"})
+        bindings["<Enter>"](None)  # type: ignore[operator]
+        self.assertEqual(fake_btn.configure.call_args.kwargs["bg"], "#1E293B")
+        bindings["<FocusIn>"](None)  # type: ignore[operator]
+        self.assertEqual(fake_btn.configure.call_args.kwargs["highlightbackground"], "#4ADE32")
+        self.assertEqual(fake_btn.configure.call_args.kwargs["highlightcolor"], "#4ADE32")
+        self.assertEqual(fake_btn.configure.call_args.kwargs["highlightthickness"], 2)
+        # Leaving pointer while focused must preserve focus_visible state (no clobber).
+        # assert-justified: strengthens assertion to verify focus survives pointer Leave
+        bindings["<Leave>"](None)  # type: ignore[operator]
+        self.assertEqual(fake_btn.configure.call_args.kwargs["bg"], "#1E293B")
+        self.assertEqual(fake_btn.configure.call_args.kwargs["highlightthickness"], 2)
+        bindings["<FocusOut>"](None)  # type: ignore[operator]
+        self.assertEqual(fake_btn.configure.call_args.kwargs["bg"], "#162033")
+        self.assertEqual(fake_btn.configure.call_args.kwargs["highlightthickness"], 1)
+
+        # Window icon helper encodes a valid Green Lantern PNG with 0% sapphire.
+        b64 = desktop_gui.load_window_icon_png_b64(64)
+        png = base64.b64decode(b64)
+        self.assertEqual(png[:8], b"\x89PNG\r\n\x1a\n")
+        w, h = struct.unpack(">II", png[16:24])
+        self.assertEqual((w, h), (64, 64))
+        dist = cvr_green_lantern_icon_rasterizer.color_distribution(
+            cvr_green_lantern_icon_rasterizer.rasterize_rgba(64),
+            64,
+        )
+        self.assertEqual(dist.get("#" + "005596", 0.0), 0.0)
+
+        # Headless failure returns None cleanly; working Tk sets iconphoto.
+        fake_root = mock.Mock()
+        fake_photo = mock.Mock()
+        with mock.patch("chaos_vr_baker.desktop_gui.tk.PhotoImage", return_value=fake_photo) as mock_img:
+            result = desktop_gui.apply_window_icon(fake_root, size=32)
+        self.assertIs(result, fake_photo)
+        self.assertIn("data", mock_img.call_args.kwargs)
+        fake_root.iconphoto.assert_called_once_with(True, fake_photo)
+
+        with mock.patch("chaos_vr_baker.desktop_gui.tk.PhotoImage", side_effect=tk.TclError("no display")):
+            self.assertIsNone(desktop_gui.apply_window_icon(fake_root, size=32))
+
+        # Every Tk text/button/input widget and ttk text style sets font=ui_font(...).
+        src = Path(desktop_gui.__file__).read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        checked = 0
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                continue
+            attr = node.func.attr
+            if attr in {"Label", "Entry", "Button", "Combobox"}:
+                font_kws = [kw for kw in node.keywords if kw.arg == "font"]
+                self.assertEqual(len(font_kws), 1, f"{attr} at line {node.lineno} missing font=ui_font(...)")
+                self.assertIsInstance(font_kws[0].value, ast.Call)
+                self.assertIsInstance(font_kws[0].value.func, ast.Name)
+                self.assertEqual(font_kws[0].value.func.id, "ui_font")
+                checked += 1
+        self.assertGreaterEqual(checked, 15)
+        self.assertIn("enforce_desktop_hit_target_px", src)
+        self.assertIn('style.configure("TNotebook.Tab", background=CARD_BG, foreground=TEXT_MUTED, font=ui_font(10, "bold")', src)
+        self.assertIn('style.configure("Treeview", background=CARD_BG, foreground=TEXT_WHITE, fieldbackground=CARD_BG, font=ui_font(10), rowheight=row_h)', src)
+        self.assertIn('style.configure("Treeview.Heading", background=BG_DARK, foreground=TEXT_MUTED, font=ui_font(9, "bold")', src)
+
 
 if __name__ == "__main__":
     unittest.main()
