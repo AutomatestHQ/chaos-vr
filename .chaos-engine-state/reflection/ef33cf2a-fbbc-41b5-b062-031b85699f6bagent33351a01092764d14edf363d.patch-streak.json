@@ -1,0 +1,25 @@
+{
+  "clearedByReplanAt": null,
+  "consecutiveFailures": 0,
+  "editedSinceLastPass": true,
+  "escalated": false,
+  "escalatedAt": null,
+  "failures": [],
+  "schemaVersion": 1,
+  "sessionId": "ef33cf2a-fbbc-41b5-b062-031b85699f6b:agent:33351a01092764d14edf363d",
+  "touchedFiles": [
+    "/tmp/wt-cvr-r4-fix/app/src/main/res/values/colors.xml",
+    "/tmp/wt-cvr-r4-fix/app/src/main/res/values/strings.xml",
+    "/tmp/wt-cvr-r4-fix/app/src/main/java/org/automatest/chaosvr/ui/TouchShieldRingView.kt",
+    "/tmp/wt-cvr-r4-fix/app/src/main/java/org/automatest/chaosvr/ui/RestSanctuaryOverlay.kt",
+    "/tmp/wt-cvr-r4-fix/app/src/main/java/org/automatest/chaosvr/ui/WorldCardView.kt",
+    "/tmp/wt-cvr-r4-fix/app/src/main/java/org/automatest/chaosvr/ui/BastionHudView.kt",
+    "/tmp/wt-cvr-r4-fix/app/src/main/java/org/automatest/chaosvr/ui/CompanionPairDialog.kt",
+    "/tmp/wt-cvr-r4-fix/app/src/main/java/org/automatest/chaosvr/MainActivity.kt",
+    "/tmp/wt-cvr-r4-fix/app/src/main/java/org/automatest/chaosvr/ui/ParentDrawerView.kt",
+    "/tmp/wt-cvr-r4-fix/app/src/main/java/org/automatest/chaosvr/ui/MediaThumbnailLoader.kt",
+    "/tmp/wt-cvr-r4-fix/app/src/main/java/org/automatest/chaosvr/ui/KidHubOverlay.kt",
+    "/tmp/wt-cvr-r4-fix/tools/rog-baker/chaos_vr_baker/desktop_gui.py",
+    "/tmp/wt-cvr-r4-fix/tests/test_library_manager_and_gui.py"
+  ]
+}

@@ -4,7 +4,6 @@ package org.automatest.chaosvr
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
-import android.graphics.Color
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
@@ -326,7 +325,7 @@ class MainActivity : Activity() {
         }
 
         val root = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#0F172A"))
+            setBackgroundColor(getColor(R.color.caliber_obsidian))
         }
 
         glView = GLSurfaceView(this).apply {

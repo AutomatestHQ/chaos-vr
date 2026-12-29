@@ -17,6 +17,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.LruCache
 import android.widget.ImageView
+import org.automatest.chaosvr.R
 import org.automatest.chaosvr.media.CinemaStereoMode
 import org.automatest.chaosvr.media.CompanionLanClient
 import org.automatest.chaosvr.media.CompanionMediaItem
@@ -35,7 +36,8 @@ import java.util.concurrent.RejectedExecutionException
  * for Experience #10 Emerald Sky Coaster.
  */
 class MediaThumbnailLoader(context: Context) {
-    private val cacheDir = File(context.applicationContext.cacheDir, "thumbs").apply { mkdirs() }
+    private val appContext = context.applicationContext
+    private val cacheDir = File(appContext.cacheDir, "thumbs").apply { mkdirs() }
     private val mainHandler = Handler(Looper.getMainLooper())
     private val pool = Executors.newFixedThreadPool(2)
     private val failedUntilMs = ConcurrentHashMap<String, Long>()
@@ -379,10 +381,10 @@ class MediaThumbnailLoader(context: Context) {
         paint.color = Color.parseColor("#475569")
         c.drawRect(22f, 128f, 102f, 154f, paint)
         c.drawRect(220f, 114f, 298f, 146f, paint)
-        paint.color = Color.parseColor("#3C8527")
+        paint.color = appContext.getColor(R.color.voxel_emerald_primary)
         c.drawRect(18f, 118f, 106f, 132f, paint)
         c.drawRect(216f, 104f, 302f, 118f, paint)
-        paint.color = Color.parseColor("#4ADE32")
+        paint.color = appContext.getColor(R.color.voxel_emerald_luminous)
         c.drawRect(18f, 114f, 106f, 120f, paint)
         c.drawRect(216f, 100f, 302f, 106f, paint)
 
@@ -394,23 +396,23 @@ class MediaThumbnailLoader(context: Context) {
         }
         paint.style = Paint.Style.STROKE
         paint.strokeWidth = 10f
-        paint.color = Color.parseColor("#0F172A")
+        paint.color = appContext.getColor(R.color.caliber_obsidian)
         c.drawPath(track, paint)
         paint.strokeWidth = 4.5f
-        paint.color = Color.parseColor("#4ADE32")
+        paint.color = appContext.getColor(R.color.voxel_emerald_luminous)
         c.drawPath(track, paint)
 
         // Emerald portal arch
         val archRect = RectF(132f, 28f, 180f, 82f)
         paint.strokeWidth = 5f
-        paint.color = Color.parseColor("#4ADE32")
+        paint.color = appContext.getColor(R.color.voxel_emerald_luminous)
         c.drawArc(archRect, 180f, 180f, false, paint)
 
         // Stylized cart
         paint.style = Paint.Style.FILL
-        paint.color = Color.parseColor("#FFFFFF")
+        paint.color = appContext.getColor(R.color.caliber_canvas)
         c.drawRoundRect(RectF(110f, 44f, 138f, 60f), 4f, 4f, paint)
-        paint.color = Color.parseColor("#3C8527")
+        paint.color = appContext.getColor(R.color.voxel_emerald_primary)
         c.drawRect(113f, 47f, 135f, 54f, paint)
 
         // Dark bottom scrim + badge
@@ -420,7 +422,7 @@ class MediaThumbnailLoader(context: Context) {
         )
         c.drawRect(0f, POSTER_H * 0.65f, POSTER_W.toFloat(), POSTER_H.toFloat(), paint)
         paint.shader = null
-        paint.color = Color.parseColor("#4ADE32")
+        paint.color = appContext.getColor(R.color.voxel_emerald_luminous)
         paint.textSize = 14f
         paint.isFakeBoldText = true
         c.drawText("#10 BUILT-IN 3D COASTER", 14f, POSTER_H - 14f, paint)
@@ -433,17 +435,17 @@ class MediaThumbnailLoader(context: Context) {
         val paint = Paint(Paint.ANTI_ALIAS_FLAG)
         paint.shader = LinearGradient(
             0f, 0f, POSTER_W.toFloat(), POSTER_H.toFloat(),
-            Color.parseColor("#0F172A"), Color.parseColor("#162033"), Shader.TileMode.CLAMP,
+            appContext.getColor(R.color.caliber_obsidian), appContext.getColor(R.color.caliber_surface), Shader.TileMode.CLAMP,
         )
         c.drawRect(0f, 0f, POSTER_W.toFloat(), POSTER_H.toFloat(), paint)
         paint.shader = null
 
         // Subtle emerald accent bar
-        paint.color = Color.parseColor("#3C8527")
+        paint.color = appContext.getColor(R.color.voxel_emerald_primary)
         c.drawRect(0f, 0f, 8f, POSTER_H.toFloat(), paint)
-        paint.color = Color.parseColor("#4ADE32")
+        paint.color = appContext.getColor(R.color.voxel_emerald_luminous)
         c.drawCircle(POSTER_W * 0.5f, POSTER_H * 0.44f, 24f, paint)
-        paint.color = Color.parseColor("#0F172A")
+        paint.color = appContext.getColor(R.color.caliber_obsidian)
         val play = Path().apply {
             moveTo(POSTER_W * 0.5f - 7f, POSTER_H * 0.44f - 10f)
             lineTo(POSTER_W * 0.5f + 11f, POSTER_H * 0.44f)
@@ -452,12 +454,12 @@ class MediaThumbnailLoader(context: Context) {
         }
         c.drawPath(play, paint)
 
-        paint.color = Color.parseColor("#CBD5E1")
+        paint.color = appContext.getColor(R.color.caliber_keyline)
         paint.textSize = 11f
         paint.textAlign = Paint.Align.CENTER
         paint.isFakeBoldText = true
         c.drawText(stereoMode.label, POSTER_W * 0.5f, POSTER_H * 0.78f, paint)
-        paint.color = Color.parseColor("#FFFFFF")
+        paint.color = appContext.getColor(R.color.caliber_canvas)
         paint.textSize = 12.5f
         val maxTitleWidth = POSTER_W - 28f
         val trimmed = if (paint.measureText(label) <= maxTitleWidth) {

@@ -7,6 +7,7 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
 import android.view.View
+import org.automatest.chaosvr.R
 import org.automatest.chaosvr.safety.ShieldState
 import kotlin.math.min
 
@@ -24,22 +25,22 @@ class TouchShieldRingView(context: Context) : View(context) {
     private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = 7f * density
-        color = Color.parseColor("#64748B")
+        color = context.getColor(R.color.caliber_focus_stroke)
     }
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = 7f * density
         strokeCap = Paint.Cap.ROUND
-        color = Color.parseColor("#4ADE32")
+        color = context.getColor(R.color.voxel_emerald_luminous)
     }
     private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#FFFFFF")
+        color = context.getColor(R.color.caliber_canvas)
         textSize = 14f * density
         textAlign = Paint.Align.CENTER
         isFakeBoldText = true
     }
     private val subPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#CBD5E1")
+        color = context.getColor(R.color.caliber_keyline)
         textSize = 11f * density
         textAlign = Paint.Align.CENTER
     }
@@ -69,12 +70,12 @@ class TouchShieldRingView(context: Context) : View(context) {
         arcRect.set(cx - radius, cy - radius, cx + radius, cy + radius)
         canvas.drawArc(arcRect, 0f, 360f, false, trackPaint)
         if (state == ShieldState.ABORT_FLASH) {
-            fillPaint.color = Color.parseColor("#C4162A")
+            fillPaint.color = context.getColor(R.color.caliber_cyber_garnet)
             canvas.drawArc(arcRect, 0f, 360f, false, fillPaint)
             canvas.drawText("HOLD", cx, cy + 2f * density, labelPaint)
             canvas.drawText("Keep holding 5s", cx, cy + 18f * density, subPaint)
         } else {
-            fillPaint.color = Color.parseColor("#4ADE32")
+            fillPaint.color = context.getColor(R.color.voxel_emerald_luminous)
             canvas.drawArc(arcRect, -90f, progress * 360f, false, fillPaint)
             canvas.drawText("${remainingSec}s", cx, cy + 4f * density, labelPaint)
             canvas.drawText("Unlocking…", cx, cy + 19f * density, subPaint)
