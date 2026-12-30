@@ -77,7 +77,7 @@ flowchart TD
   subgraph Safety["Audio, Kid Safety Guard & Remote Co-Pilot (ADR-005, ADR-007)"]
     A1["Resonance 5.1/7.1 head-tracked HRTF -> ITU-R BS.1770 82 dBA cap"]
     A2["5.0 s visor touch-shield + 20-20-20 Voxel Emerald rest timer"]
-    A3["ChaosControl TLSv1.3 dual-pin leaf-SPKI + ChaosEnvelope v3 Co-Pilot"]
+    A3["Chaos Control TLSv1.3 dual-pin leaf-SPKI + ChaosEnvelope v3 Co-Pilot"]
   end
 
   S1 --> Depth
@@ -127,7 +127,7 @@ Chaos VR follows **Caliber Design System v2.1** (`caliber-v1`, obsidian-first da
 | `W3` | `[CVR-W3-E1]` | LiteRT/QNN `Depth-Anything-V2-Small` W8A16 (`<= 1.5°` parallax) & ROG Companion Baker (`ADR-004`) | `W1`, `W2` |
 | `W4` | `[CVR-W4-E1]` | Media3 + dynamic LGPL FFmpeg, Resonance 5.1 HRTF & Widevine `EGL_EXT_protected_content` tiers (`ADR-005`) | `W1` |
 | `W5` | `[CVR-W5-E1]` | CC0 Voxel Bastion (1-button Survival Night) & 9 offline CAS 60 fps VR worlds (`ADR-006`) | `W0` |
-| `W6` | `[CVR-W6-E1]` | 5 s visor touch-shield, 20-20-20 Emerald rest timer, 82 dBA cap & ChaosControl mTLS Dad Co-Pilot (`ADR-007`) | `W2`, `W3`, `W4`, `W5` |
+| `W6` | `[CVR-W6-E1]` | 5 s visor touch-shield, 20-20-20 Emerald rest timer, 82 dBA cap & Chaos Control mTLS Dad Co-Pilot (`ADR-007`) | `W2`, `W3`, `W4`, `W5` |
 | Meta | `[CVR-ROADMAP]` | Master roadmap & wave execution DAG tracker | Unblocked (Tracker) |
 
 Dependency DAG: `W1 <- W0`, `W2 <- W0 + W1`, `W3 <- W1 + W2`, `W4 <- W1`, `W5 <- W0`, `W6 <- W2 + W3 + W4 + W5`.
@@ -136,4 +136,4 @@ Dependency DAG: `W1 <- W0`, `W2 <- W0 + W1`, `W3 <- W1 + W2`, `W4 <- W1`, `W5 <-
 
 **For AI Agents:** [llms.txt](llms.txt) · [AGENTS.md](AGENTS.md) · [Automatest Docs Portal](https://docs.automatest.org/llms.txt)
 
-[Releases](https://github.com/AutomatestHQ/chaos-vr/releases) · [License](LICENSE) · [NOTICE.md](NOTICE.md) · [ChaosControl](https://github.com/AutomatestHQ/chaos-control) · [AutomatestHQ](https://github.com/AutomatestHQ) · [automatest.org](https://www.automatest.org/)
+[Releases](https://github.com/AutomatestHQ/chaos-vr/releases) · [License](LICENSE) · [NOTICE.md](NOTICE.md) · [Chaos Control](https://github.com/AutomatestHQ/chaos-control) · [AutomatestHQ](https://github.com/AutomatestHQ) · [automatest.org](https://www.automatest.org/)
