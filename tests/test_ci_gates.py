@@ -215,9 +215,11 @@ class CiGatesTest(unittest.TestCase):
             svg_findings = check_brand_palette.audit_repo(root)
             self.assertTrue(any("Zero-CLS" in f for f in svg_findings), svg_findings)
 
-            # Verify 8-digit ARGB / 0xFF hex bypasses, truncated path H, and manifest path traversal fail cleanly
+            # Verify 8-digit ARGB / 0xFFL Kotlin typed hex bypasses, nested target/, truncated path H, and manifest traversal fail
             self._seed_valid_brand_tree(root)
-            (root / "ArgbLeak.kt").write_text("const val X = 0xFF005596\nconst val Y = \"#FF06080D\"\n", encoding="utf-8")
+            nested_kt = root / "app/src/main/java/org/automatest/target/ArgbLeak.kt"
+            nested_kt.parent.mkdir(parents=True, exist_ok=True)
+            nested_kt.write_text("const val X = 0xFF005596L\nconst val Y = \"#FF06080D\"\n", encoding="utf-8")
             (root / "docs/brand/brand-manifest.json").write_text(
                 json.dumps({
                     "canonicalName": "Chaos VR",

@@ -37,8 +37,8 @@ REQUIRED_CODEQL_LANGUAGES: tuple[str, ...] = (
     "swift",
 )
 
-# Matches block-style (`uses: foo@sha`) and flow-style (`{ uses: foo@sha }`) action references.
-USES_RE = re.compile(r'(?:^|[{,]\s*|-\s+)uses:\s*["\']?([^\s"\',}]+)["\']?')
+# Matches block-style (`uses: foo@sha`, `- uses: foo@sha`) and flow-style (`{ uses: foo@sha }`) action references.
+USES_RE = re.compile(r'(?:^\s*(?:-\s+)?|[{,]\s*)uses:\s*["\']?([^\s"\',}]+)["\']?')
 PINNED_SHA_RE = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
 DEPENDABOT_ECO_RE = re.compile(r'package-ecosystem:\s*["\']?([A-Za-z0-9_-]+)["\']?')
 DEPENDABOT_DIR_RE = re.compile(r'directory:\s*["\']?([^"\'\s#]+)["\']?')
@@ -142,9 +142,14 @@ def _check_top_level_permissions(lines: list[str], rel: str) -> list[str]:
     for idx, line in enumerate(lines):
         if re.match(r"^permissions\s*:", line):
             perm_idx = idx
-            rhs = line.split(":", 1)[1].strip().lower()
-            if rhs in ("write-all", "write"):
-                findings.append(f"{rel}: top-level permissions must be least-privilege, got {rhs!r}")
+            rhs = line.split(":", 1)[1].strip()
+            rhs_low = rhs.lower()
+            if rhs_low in ("write-all", "write"):
+                findings.append(f"{rel}: top-level permissions must be least-privilege, got {rhs_low!r}")
+            if re.search(r"\bcontents\s*:\s*write\b", rhs, re.IGNORECASE):
+                findings.append(f"{rel}: top-level permissions must not grant contents: write")
+            if re.search(r"\bwrite-all\b", rhs, re.IGNORECASE):
+                findings.append(f"{rel}: permissions must not grant write-all")
             break
     if perm_idx is None:
         return [f"{rel}: missing top-level least-privilege permissions block"]
@@ -171,6 +176,8 @@ def _check_checkout_persist_credentials(lines: list[str], rel: str) -> list[str]
     for idx, line in enumerate(lines):
         if "actions/checkout@" not in line:
             continue
+        if re.search(r"\bpersist-credentials\s*:\s*false\b", line, re.IGNORECASE):
+            continue
         step_indent = len(line) - len(line.lstrip(" "))
         if not line.lstrip().startswith("- "):
             for back in range(idx - 1, -1, -1):
@@ -196,6 +203,37 @@ def _check_checkout_persist_credentials(lines: list[str], rel: str) -> list[str]
         if not has_persist_false:
             findings.append(f"{rel}:{idx + 1}: actions/checkout step must set persist-credentials: false")
     return findings
+
+
+def _split_workflow_jobs(lines: list[str]) -> dict[str, list[str]]:
+    """Split top-level `jobs:` section into {job_id: job_lines}."""
+    jobs: dict[str, list[str]] = {}
+    in_jobs = False
+    cur_job: str | None = None
+    job_indent: int | None = None
+
+    for line in lines:
+        if not line.strip():
+            if cur_job is not None:
+                jobs[cur_job].append(line)
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        stripped = line.strip()
+        if indent == 0:
+            in_jobs = stripped == "jobs:"
+            cur_job = None
+            job_indent = None
+            continue
+        if not in_jobs:
+            continue
+        if (job_indent is None or indent == job_indent) and re.match(r"^[A-Za-z0-9_-]+\s*:\s*$", stripped):
+            job_indent = indent
+            cur_job = stripped[:-1].strip()
+            jobs[cur_job] = []
+            continue
+        if cur_job is not None:
+            jobs[cur_job].append(line)
+    return jobs
 
 
 def _extract_codeql_languages(lines: list[str]) -> set[str]:
@@ -252,7 +290,7 @@ def audit_workflows(root: Path) -> list[str]:
         lines = _clean_yaml_lines(wf.read_text(encoding="utf-8"))
         clean_text = "\n".join(lines)
         findings.extend(_check_top_level_permissions(lines, rel))
-        if re.search(r"^\s*pull_request_target\s*:", clean_text, re.MULTILINE):
+        if re.search(r"\bpull_request_target\b", clean_text):
             findings.append(f"{rel}: unsafe pull_request_target trigger forbidden")
         for line in lines:
             for m in USES_RE.finditer(line):
@@ -270,18 +308,32 @@ def audit_workflows(root: Path) -> list[str]:
         findings.append("missing .github/workflows/security.yml (CodeQL SAST workflow)")
     else:
         sec_lines = _clean_yaml_lines(sec_wf.read_text(encoding="utf-8"))
-        sec_clean = "\n".join(sec_lines)
-        init_pos = sec_clean.find("github/codeql-action/init@")
-        analyze_pos = sec_clean.find("github/codeql-action/analyze@")
-        if init_pos < 0:
-            findings.append(".github/workflows/security.yml: missing github/codeql-action/init")
-        if analyze_pos < 0:
-            findings.append(".github/workflows/security.yml: missing github/codeql-action/analyze")
-        if init_pos >= 0 and analyze_pos >= 0 and init_pos > analyze_pos:
-            findings.append(".github/workflows/security.yml: codeql-action/init must precede codeql-action/analyze")
-        if not re.search(r"^\s+security-events\s*:\s*write\b", sec_clean, re.MULTILINE):
-            findings.append(".github/workflows/security.yml: missing active security-events: write permission")
-        declared_langs = _extract_codeql_languages(sec_lines)
+        jobs = _split_workflow_jobs(sec_lines)
+        codeql_jobs = {
+            jid: jlines
+            for jid, jlines in jobs.items()
+            if any("github/codeql-action/" in ln for ln in jlines)
+        }
+        if not codeql_jobs:
+            findings.append(".github/workflows/security.yml: no CodeQL analysis jobs found")
+        declared_langs: set[str] = set()
+        for jid, jlines in codeql_jobs.items():
+            jtext = "\n".join(jlines)
+            init_pos = jtext.find("github/codeql-action/init@")
+            analyze_pos = jtext.find("github/codeql-action/analyze@")
+            if init_pos < 0:
+                findings.append(f".github/workflows/security.yml ({jid}): missing github/codeql-action/init")
+            if analyze_pos < 0:
+                findings.append(f".github/workflows/security.yml ({jid}): missing github/codeql-action/analyze")
+            if init_pos >= 0 and analyze_pos >= 0 and init_pos > analyze_pos:
+                findings.append(
+                    f".github/workflows/security.yml ({jid}): codeql-action/init must precede codeql-action/analyze"
+                )
+            if not re.search(r"\bsecurity-events\s*:\s*write\b", jtext):
+                findings.append(
+                    f".github/workflows/security.yml ({jid}): missing active security-events: write permission"
+                )
+            declared_langs.update(_extract_codeql_languages(jlines))
         for lang in REQUIRED_CODEQL_LANGUAGES:
             if lang not in declared_langs:
                 findings.append(f".github/workflows/security.yml: missing required CodeQL language {lang!r}")

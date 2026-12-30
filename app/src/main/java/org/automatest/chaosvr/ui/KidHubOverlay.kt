@@ -12,6 +12,7 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
+import android.view.ViewGroup
 import android.view.ViewOutlineProvider
 import kotlin.math.abs
 import android.widget.FrameLayout
@@ -1631,10 +1632,17 @@ class KidHubOverlay(
     }
 
     override fun onDetachedFromWindow() {
-        for (v in listOf(playVrBtn, lookTab, expTab, enjoyTab, consoleTab, sgsrBtn, interpBtn, reclineBtn, viewModeBtn)) {
-            v.animate().cancel()
-        }
+        cancelAnimatorsRecursively(this)
         super.onDetachedFromWindow()
+    }
+
+    private fun cancelAnimatorsRecursively(view: View) {
+        view.animate().cancel()
+        if (view is ViewGroup) {
+            for (i in 0 until view.childCount) {
+                cancelAnimatorsRecursively(view.getChildAt(i))
+            }
+        }
     }
 
     private fun isReducedMotion(): Boolean = !ValueAnimator.areAnimatorsEnabled()
@@ -1653,6 +1661,7 @@ class KidHubOverlay(
             .scaleY(plan.targetScale)
             .setDuration(halfMs)
             .withEndAction {
+                if (!view.isAttachedToWindow) return@withEndAction
                 view.animate()
                     .scaleX(CaliberVrMotion.ConfirmPulse.REST_SCALE)
                     .scaleY(CaliberVrMotion.ConfirmPulse.REST_SCALE)

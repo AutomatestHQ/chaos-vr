@@ -124,6 +124,7 @@ public struct ChaosVRRootView: View {
             .onChange(of: deepLinkRejected) { _, rejected in
                 if rejected {
                     pairingError = true
+                    showPairingFeedbackBanner = true
                     pairingFeedback = "Ignored invalid chaosvr://pair link."
                     deepLinkRejected = false
                 }

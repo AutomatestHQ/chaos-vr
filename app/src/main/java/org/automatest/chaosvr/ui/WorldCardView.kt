@@ -84,6 +84,7 @@ class WorldCardView(
             .scaleY(plan.targetScale)
             .setDuration(halfMs)
             .withEndAction {
+                if (!isAttachedToWindow) return@withEndAction
                 animate()
                     .scaleX(CaliberVrMotion.ConfirmPulse.REST_SCALE)
                     .scaleY(CaliberVrMotion.ConfirmPulse.REST_SCALE)

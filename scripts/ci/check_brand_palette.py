@@ -42,10 +42,15 @@ SCAN_EXTS = frozenset({
     ".kt", ".java", ".swift", ".xml", ".svg", ".glsl", ".vert", ".frag", ".comp",
     ".h", ".hpp", ".cpp", ".c", ".kts", ".py", ".sh", ".json", ".properties",
 })
-SKIP_DIRS = frozenset({
-    ".git", ".gradle", "build", "build-host", "build-codeql-cpp", "dist", ".cxx", "__pycache__",
-    "target", "allure-report", "allure-results", "execution-summary", "performanceReport",
+ALWAYS_SKIP_DIRS = frozenset({".git", ".gradle", ".cxx", "__pycache__"})
+ROOT_BUILD_SKIP_DIRS = frozenset({
+    "build", "build-host", "build-codeql-cpp", "dist", "target",
+    "allure-report", "allure-results", "execution-summary", "performanceReport",
 })
+MODULE_BUILD_SKIP_DIRS = frozenset({
+    "build", "target", "allure-report", "allure-results", "execution-summary", "performanceReport",
+})
+SKIP_DIRS = ALWAYS_SKIP_DIRS | ROOT_BUILD_SKIP_DIRS
 BAN_DOC_FILES = frozenset({
     "README.md",
     "NOTICE.md",
@@ -58,11 +63,11 @@ BAN_DOC_FILES = frozenset({
     "app/src/test/java/org/automatest/chaosvr/ui/caliber/CaliberV21ParityAndManifestTest.kt",
 })
 
-HEX_RE = re.compile(r"(?:#(?:[0-9A-Fa-f]{2})?|\b0[xX](?:[0-9A-Fa-f]{2})?)([0-9A-Fa-f]{6})\b")
+HEX_RE = re.compile(r"(?:#(?:[0-9A-Fa-f]{2})?|\b0[xX](?:[0-9A-Fa-f]{2})?)([0-9A-Fa-f]{6})(?![0-9A-Fa-f])")
 PATH_TOKEN_RE = re.compile(r"[A-Za-z]|[-+]?(?:\d*\.\d+|\d+)(?:[eE][-+]?\d+)?")
 ALLOWED_CMDS = frozenset("MLHVZ")
-FORBIDDEN_SVG_TAGS = frozenset({"text", "script", "foreignObject", "image", "style"})
-FORBIDDEN_URI_RE = re.compile(r"(?:https?://|url\s*\(|javascript:)", re.IGNORECASE)
+FORBIDDEN_SVG_TAGS = frozenset({"text", "script", "foreignObject", "image", "style", "use", "animate", "feImage"})
+FORBIDDEN_URI_RE = re.compile(r"(?:https?://|url\s*\(|javascript:|data:)", re.IGNORECASE)
 SVG_NS_RE = re.compile(r'xmlns="http://www\.w3\.org/2000/svg"')
 
 
@@ -71,11 +76,15 @@ def _extract_rgb_hexes(text: str) -> set[str]:
 
 
 def _should_skip(rel_parts: tuple[str, ...]) -> bool:
-    for idx, part in enumerate(rel_parts[:-1]):
-        if part == "build" and idx > 0 and rel_parts[0] == "scripts":
-            continue
-        if part in SKIP_DIRS:
-            return True
+    dirs = rel_parts[:-1]
+    if not dirs:
+        return False
+    if any(part in ALWAYS_SKIP_DIRS for part in dirs):
+        return True
+    if dirs[0] in ROOT_BUILD_SKIP_DIRS:
+        return True
+    if len(dirs) >= 2 and dirs[1] in MODULE_BUILD_SKIP_DIRS and dirs[0] not in ("scripts", "docs", "tests"):
+        return True
     return False
 
 
@@ -334,7 +343,7 @@ def audit_repo(root: Path) -> list[str]:
     if not bg_xml.is_file():
         findings.append("missing app/src/main/res/drawable/ic_launcher_background.xml")
     else:
-        bg_colors = {m.group(0).upper() for m in HEX_RE.finditer(bg_xml.read_text(encoding="utf-8"))}
+        bg_colors = _extract_rgb_hexes(bg_xml.read_text(encoding="utf-8"))
         if bg_colors != {"#FFFFFF"}:
             findings.append(f"ic_launcher_background.xml: expected only #FFFFFF, got {sorted(bg_colors)}")
 

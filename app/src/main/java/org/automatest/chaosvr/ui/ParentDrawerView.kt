@@ -8,6 +8,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -343,11 +344,17 @@ class ParentDrawerView(
     }
 
     override fun onDetachedFromWindow() {
-        exitVrBtn.animate().cancel()
-        gazeRecenterBtn.animate().cancel()
-        remotePlayWhitelistBtn.animate().cancel()
-        capButtons.values.forEach { it.animate().cancel() }
+        cancelAnimatorsRecursively(this)
         super.onDetachedFromWindow()
+    }
+
+    private fun cancelAnimatorsRecursively(view: View) {
+        view.animate().cancel()
+        if (view is ViewGroup) {
+            for (i in 0 until view.childCount) {
+                cancelAnimatorsRecursively(view.getChildAt(i))
+            }
+        }
     }
 
     private fun playConfirmPulse(view: View) {
@@ -367,6 +374,7 @@ class ParentDrawerView(
             .scaleY(plan.targetScale)
             .setDuration(halfMs)
             .withEndAction {
+                if (!view.isAttachedToWindow) return@withEndAction
                 view.animate()
                     .scaleX(CaliberVrMotion.ConfirmPulse.REST_SCALE)
                     .scaleY(CaliberVrMotion.ConfirmPulse.REST_SCALE)

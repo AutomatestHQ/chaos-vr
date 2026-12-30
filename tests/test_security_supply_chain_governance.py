@@ -53,15 +53,44 @@ class SecuritySupplyChainGovernanceTest(unittest.TestCase):
             self.assertEqual(check_supply_chain_governance.audit_repo(root), [])
 
             (root / ".github/workflows/bad.yml").write_text(
-                "name: Bad\npermissions: write-all\njobs:\n  j:\n    steps:\n"
+                "name: Bad\non: [pull_request_target]\npermissions: { contents: write }\njobs:\n  j:\n    steps:\n"
                 "      - { uses: actions/checkout@v4 }\n"
-                "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n",
+                "      - name: Unpinned named step\n"
+                "        uses: actions/setup-python@v5\n"
+                "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n"
+                "      - { uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1, with: { persist-credentials: false } }\n",
                 encoding="utf-8",
             )
             findings = check_supply_chain_governance.audit_repo(root)
-            self.assertTrue(any("40-hex commit SHA" in f for f in findings), findings)
-            self.assertTrue(any("write-all" in f for f in findings), findings)
-            self.assertTrue(any("persist-credentials: false" in f for f in findings), findings)
+            self.assertTrue(any("actions/checkout@v4" in f for f in findings), findings)
+            self.assertTrue(any("actions/setup-python@v5" in f for f in findings), findings)
+            self.assertTrue(any("contents: write" in f for f in findings), findings)
+            self.assertTrue(any("pull_request_target" in f for f in findings), findings)
+            persist_errs = [f for f in findings if "persist-credentials: false" in f]
+            self.assertEqual(len(persist_errs), 2, persist_errs)
+
+            # Per-job CodeQL validation catches a second CodeQL job missing security-events: write or inverting init/analyze
+            (root / ".github/workflows/bad.yml").unlink()
+            (root / ".github/workflows/security.yml").write_text(
+                "name: Security\npermissions:\n  contents: read\njobs:\n"
+                "  codeql-sast:\n"
+                "    permissions:\n      security-events: write\n"
+                "    strategy:\n      matrix:\n        language: [actions, python, cpp, java-kotlin]\n"
+                "    steps:\n"
+                "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n"
+                "        with:\n          persist-credentials: false\n"
+                "      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c\n"
+                "      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c\n"
+                "  codeql-swift:\n"
+                "    steps:\n"
+                "      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c\n"
+                "      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c\n"
+                "        with:\n          languages: swift\n",
+                encoding="utf-8",
+            )
+            sec_findings = check_supply_chain_governance.audit_workflows(root)
+            self.assertTrue(any("codeql-swift" in f and "security-events: write" in f for f in sec_findings), sec_findings)
+            self.assertTrue(any("codeql-swift" in f and "must precede" in f for f in sec_findings), sec_findings)
 
     def test_rejects_commented_codeql_config_and_spdx_or_nested_target_bypass(self) -> None:
         with tempfile.TemporaryDirectory() as td:
