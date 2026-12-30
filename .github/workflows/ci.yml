@@ -21,10 +21,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+      - name: Supply-Chain, Dependabot & CodeQL Workflow Gate
+        run: python3 scripts/ci/check_supply_chain_governance.py
       - name: Caliber v2.1 + Voxel Emerald & Icon Gate
         run: python3 scripts/ci/check_brand_palette.py
       - name: Clean-Room SPDX / LGPL / GL / ML-Weight Gate
@@ -45,6 +48,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Configure, Build & Run CTest
         run: |
           cmake -S native -B build-host -DCHAOSVR_BUILD_TESTS=ON
@@ -56,6 +61,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v4
         with:
           distribution: temurin
@@ -69,8 +76,10 @@ jobs:
             "build-tools;35.0.0" \
             "ndk;27.2.12479018" \
             "cmake;3.22.1"
-      - name: Assemble Debug APK, Unit Tests & Lint
-        run: ./gradlew --no-daemon :app:assembleDebug testDebugUnitTest :app:lintDebug
+      - name: Assemble Debug APK, Unit Tests, JaCoCo >=92% Gate & Lint
+        run: ./gradlew --no-daemon :app:assembleDebug testDebugUnitTest jacocoCoverageGate :app:lintDebug
+      - name: Audit Built APK for Zero GPL Codecs & Zero Bundled ML Weights
+        run: python3 scripts/ci/check_lgpl_ffmpeg_audit.py --apk app/build/outputs/apk/debug/app-debug.apk
 
   ios-xtool-ipa:
     name: iOS macOS-15 Zero-Secret xtool .ipa Build & Verify (#113)

@@ -3,6 +3,8 @@ package org.automatest.chaosvr.ui.caliber
 
 import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.pow
 
 /**
  * Caliber Design System v2.1 tokens for Chaos VR (pure JVM, zero external runtime deps).
@@ -37,6 +39,9 @@ object CaliberVrTokens {
     const val DEEP_NAVY_RAIL = "#00335C"
     const val VOXEL_EMERALD_LIGHT = "#3C8527"
     const val VOXEL_EMERALD_DARK = "#4ADE32"
+    const val PRIMARY_CTA_FILL_HEX = VOXEL_EMERALD_LIGHT
+    const val PRIMARY_CTA_TEXT_HEX = "#FFFFFF"
+    const val MIN_WCAG_AA_TEXT_CONTRAST = 4.5
     const val GARNET_ERROR = "#C4162A"
 
     // Typography, layout & cold-start constants ([T01]..[T20], [K01]..[K05], [R01]..[R05], [P01]..[P04])
@@ -62,6 +67,35 @@ object CaliberVrTokens {
     /** Optical concentric radius rule: R_outer = R_inner + padding. */
     fun concentricOuterRadius(innerRadius: Float, padding: Float): Float =
         max(0f, innerRadius) + max(0f, padding)
+
+    /** Relative WCAG 2.2 luminance for a #RRGGBB hex string. */
+    fun relativeLuminance(hex: String): Double {
+        val cleaned = hex.trim().removePrefix("#")
+        require(cleaned.length == 6) { "Expected 6-hex RGB color, got: $hex" }
+        fun channel(offset: Int): Double {
+            val srgb = cleaned.substring(offset, offset + 2).toInt(16) / 255.0
+            return if (srgb <= 0.03928) srgb / 12.92 else ((srgb + 0.055) / 1.055).pow(2.4)
+        }
+        return 0.2126 * channel(0) + 0.7152 * channel(2) + 0.0722 * channel(4)
+    }
+
+    /** WCAG 2.2 contrast ratio between two #RRGGBB hex strings. */
+    fun contrastRatio(hexA: String, hexB: String): Double {
+        val l1 = relativeLuminance(hexA)
+        val l2 = relativeLuminance(hexB)
+        return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
+    }
+
+    /**
+     * Enforces Caliber v2.1 primary CTA contrast law: #FFFFFF text on #3C8527 (4.59:1 >= 4.5:1),
+     * and explicitly forbids luminous #4ADE32 text on #3C8527 (2.58:1 fail).
+     */
+    fun isValidPrimaryCtaContrast(backgroundHex: String, foregroundHex: String): Boolean {
+        val bg = backgroundHex.trim().uppercase()
+        val fg = foregroundHex.trim().uppercase()
+        if (bg == VOXEL_EMERALD_LIGHT && fg == VOXEL_EMERALD_DARK) return false
+        return contrastRatio(bg, fg) >= MIN_WCAG_AA_TEXT_CONTRAST
+    }
 }
 
 /**
@@ -71,6 +105,14 @@ object CaliberVrMotion {
     enum class RevealDirection { START, END, UP, DOWN }
 
     data class SpringSpec(val stiffness: Float, val dampingRatio: Float)
+
+    data class MotionTransitionPlan(
+        val durationMs: Int,
+        val targetScale: Float,
+        val targetAlpha: Float,
+    )
+
+    const val REDUCED_MOTION_MS = 0
 
     val ALL_MOTION_AND_UX_LAWS: List<String> = listOf(
         "ConfirmPulse",
@@ -85,18 +127,25 @@ object CaliberVrMotion {
         "DohertyFlowBudget",
     )
 
-    /** [11] ConfirmPulse: SpringForce(520f, 0.72f), never collapses below 0.94f. */
+    /** [11] ConfirmPulse: SpringForce(520f, 0.72f), 220ms settle, never collapses below 0.94f, 0ms reduced motion. */
     object ConfirmPulse {
         val SPRING = SpringSpec(stiffness = 520f, dampingRatio = 0.72f)
         const val REST_SCALE = 1.0f
         const val PRESSED_SCALE = 0.96f
-        const val DURATION_MS = 180
+        const val DURATION_MS = 220
 
         fun scaleFor(pressed: Boolean, reduceMotion: Boolean): Float =
             if (pressed && !reduceMotion) PRESSED_SCALE else REST_SCALE
 
         fun durationMs(reduceMotion: Boolean): Int =
-            if (reduceMotion) 0 else DURATION_MS
+            if (reduceMotion) REDUCED_MOTION_MS else DURATION_MS
+
+        fun plan(pressed: Boolean, reduceMotion: Boolean): MotionTransitionPlan =
+            MotionTransitionPlan(
+                durationMs = durationMs(reduceMotion),
+                targetScale = scaleFor(pressed, reduceMotion),
+                targetAlpha = 1.0f,
+            )
     }
 
     /** [12] SharedElementMorph: SharedTransitionLayout world-card-to-detail descriptor. */
@@ -107,16 +156,30 @@ object CaliberVrMotion {
         fun keyForWorld(slug: String): String = "world_card_$slug"
 
         fun durationMs(reduceMotion: Boolean): Int =
-            if (reduceMotion) 0 else DURATION_MS
+            if (reduceMotion) REDUCED_MOTION_MS else DURATION_MS
     }
 
-    /** [13] OpticalIconSwap: 180ms optical swap with safe non-zero scale floor. */
+    /** [13] OpticalIconSwap: 180ms optical swap with safe non-zero scale floor, 0ms reduced motion. */
     object OpticalIconSwap {
         const val DURATION_MS = 180
         const val MIN_SCALE = 0.88f
+        const val MIN_ALPHA = 0.72f
 
         fun durationMs(reduceMotion: Boolean): Int =
-            if (reduceMotion) 0 else DURATION_MS
+            if (reduceMotion) REDUCED_MOTION_MS else DURATION_MS
+
+        fun scaleFor(swapping: Boolean, reduceMotion: Boolean): Float =
+            if (swapping && !reduceMotion) MIN_SCALE else 1.0f
+
+        fun alphaFor(swapping: Boolean, reduceMotion: Boolean): Float =
+            if (swapping && !reduceMotion) MIN_ALPHA else 1.0f
+
+        fun plan(swapping: Boolean, reduceMotion: Boolean): MotionTransitionPlan =
+            MotionTransitionPlan(
+                durationMs = durationMs(reduceMotion),
+                targetScale = scaleFor(swapping, reduceMotion),
+                targetAlpha = alphaFor(swapping, reduceMotion),
+            )
     }
 
     /** [14] RubberBandBoundary: overflow-safe d' = sign(d) * r / (1 + r / |d|), r = c * R, c = 0.55. */

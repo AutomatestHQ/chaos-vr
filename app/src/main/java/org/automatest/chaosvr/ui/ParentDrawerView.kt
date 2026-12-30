@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 package org.automatest.chaosvr.ui
 
+import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
@@ -12,6 +13,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import org.automatest.chaosvr.R
+import org.automatest.chaosvr.ui.caliber.CaliberVrMotion
 import java.util.Locale
 
 /**
@@ -333,6 +335,35 @@ class ParentDrawerView(
             cornerRadius = 16f * density
             setStroke((strokeDp * density).toInt(), Color.parseColor(strokeHex))
         }
-        setOnClickListener { onClick() }
+        setOnClickListener {
+            playConfirmPulse(this)
+            onClick()
+        }
+    }
+
+    private fun playConfirmPulse(view: View) {
+        val plan = CaliberVrMotion.ConfirmPulse.plan(
+            pressed = true,
+            reduceMotion = !ValueAnimator.areAnimatorsEnabled(),
+        )
+        view.animate().cancel()
+        if (plan.durationMs <= 0) {
+            view.scaleX = CaliberVrMotion.ConfirmPulse.REST_SCALE
+            view.scaleY = CaliberVrMotion.ConfirmPulse.REST_SCALE
+            return
+        }
+        val halfMs = (plan.durationMs / 2L).coerceAtLeast(1L)
+        view.animate()
+            .scaleX(plan.targetScale)
+            .scaleY(plan.targetScale)
+            .setDuration(halfMs)
+            .withEndAction {
+                view.animate()
+                    .scaleX(CaliberVrMotion.ConfirmPulse.REST_SCALE)
+                    .scaleY(CaliberVrMotion.ConfirmPulse.REST_SCALE)
+                    .setDuration(halfMs)
+                    .start()
+            }
+            .start()
     }
 }

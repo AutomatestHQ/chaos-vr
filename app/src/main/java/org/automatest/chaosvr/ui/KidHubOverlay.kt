@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 package org.automatest.chaosvr.ui
 
+import android.animation.ValueAnimator
 import android.content.Context
 import android.content.res.ColorStateList
 import android.graphics.Color
@@ -38,6 +39,7 @@ import org.automatest.chaosvr.media.RemotePlayImmersiveMode
 import org.automatest.chaosvr.media.RemotePlayPreflightReport
 import org.automatest.chaosvr.media.RemotePlayTargetApp
 import org.automatest.chaosvr.media.VrExperienceItem
+import org.automatest.chaosvr.ui.caliber.CaliberVrMotion
 
 /**
  * 3-Pillar Explorer Hub shown BEFORE entering zero-HUD VR mode:
@@ -728,7 +730,10 @@ class KidHubOverlay(
             setPadding((28f * density).toInt(), (10f * density).toInt(), (28f * density).toInt(), (10f * density).toInt())
             minHeight = (48f * density).toInt()
             background = roundCard(Color.parseColor("#3C8527"), "#4ADE32", 24f, 2f)
-            setOnClickListener { onPlayVr() }
+            setOnClickListener {
+                playConfirmPulse(this)
+                onPlayVr()
+            }
         }
         exploreButton = makePill("LOOK AROUND", "#162033", "#64748B", "#FFFFFF", "explore_window_btn") {
             when (currentPillar) {
@@ -1544,6 +1549,9 @@ class KidHubOverlay(
             20f,
             if (active) 2f else 1f,
         )
+        if (active) {
+            playOpticalIconSwap(view)
+        }
     }
 
     private fun styleToggle(view: TextView, prefix: String, on: Boolean) {
@@ -1559,6 +1567,7 @@ class KidHubOverlay(
             20f,
             1f,
         )
+        playOpticalIconSwap(view)
     }
 
     private fun makeCloseBtn(a11yId: String, strokeHex: String, onClick: () -> Unit): TextView =
@@ -1607,7 +1616,57 @@ class KidHubOverlay(
         setPadding((14f * density).toInt(), (9f * density).toInt(), (14f * density).toInt(), (9f * density).toInt())
         minHeight = (40f * density).toInt()
         background = roundCard(Color.parseColor(fillHex), strokeHex, 20f, strokeDp)
-        if (onClick != null) setOnClickListener { onClick() }
+        if (onClick != null) {
+            setOnClickListener {
+                playConfirmPulse(this)
+                onClick()
+            }
+        }
+    }
+
+    private fun isReducedMotion(): Boolean = !ValueAnimator.areAnimatorsEnabled()
+
+    private fun playConfirmPulse(view: View) {
+        val plan = CaliberVrMotion.ConfirmPulse.plan(pressed = true, reduceMotion = isReducedMotion())
+        view.animate().cancel()
+        if (plan.durationMs <= 0) {
+            view.scaleX = CaliberVrMotion.ConfirmPulse.REST_SCALE
+            view.scaleY = CaliberVrMotion.ConfirmPulse.REST_SCALE
+            return
+        }
+        val halfMs = (plan.durationMs / 2L).coerceAtLeast(1L)
+        view.animate()
+            .scaleX(plan.targetScale)
+            .scaleY(plan.targetScale)
+            .setDuration(halfMs)
+            .withEndAction {
+                view.animate()
+                    .scaleX(CaliberVrMotion.ConfirmPulse.REST_SCALE)
+                    .scaleY(CaliberVrMotion.ConfirmPulse.REST_SCALE)
+                    .setDuration(halfMs)
+                    .start()
+            }
+            .start()
+    }
+
+    private fun playOpticalIconSwap(view: View) {
+        val plan = CaliberVrMotion.OpticalIconSwap.plan(swapping = true, reduceMotion = isReducedMotion())
+        view.animate().cancel()
+        if (plan.durationMs <= 0) {
+            view.scaleX = 1.0f
+            view.scaleY = 1.0f
+            view.alpha = 1.0f
+            return
+        }
+        view.scaleX = plan.targetScale
+        view.scaleY = plan.targetScale
+        view.alpha = plan.targetAlpha
+        view.animate()
+            .scaleX(1.0f)
+            .scaleY(1.0f)
+            .alpha(1.0f)
+            .setDuration(plan.durationMs.toLong())
+            .start()
     }
 
     private fun roundCard(fillColor: Int, strokeHex: String, radiusDp: Float, strokeDp: Float) =

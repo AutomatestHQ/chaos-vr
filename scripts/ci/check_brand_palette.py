@@ -14,6 +14,8 @@ Checks:
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import math
 import re
 import sys
@@ -24,16 +26,20 @@ ROOT = Path(__file__).resolve().parents[2]
 ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
 
 FORBIDDEN_SAPPHIRE = "#005596"
-LEGACY_32_HEXES = frozenset({
-    "#06080D", "#10141C", "#161C28", "#F2F7FF", "#FF3B4D", "#2F7DFF", "#61D4FF", "#1B5FD6",
-    "#0A6FBF", "#0060A8", "#006EC0", "#0162AB", "#00E5FF", "#474747", "#484848", "#083344",
-    "#06B6D4", "#0B1220", "#07111F", "#102A31", "#00263F", "#AF0505", "#FFB547", "#FFC46B",
-    "#7FD8C4", "#4CC2FF", "#8CC8FF", "#7CC4FA", "#F5FDFF", "#DFF5F4", "#0EA5E9", "#14B8A6",
+LEGACY_33_HEXES = frozenset({
+    "#06080D", "#10141C", "#161C28", "#F2F7FF", "#F2F7FC", "#FF3B4D", "#2F7DFF", "#61D4FF",
+    "#1B5FD6", "#0A6FBF", "#0060A8", "#006EC0", "#0162AB", "#00E5FF", "#474747", "#484848",
+    "#083344", "#06B6D4", "#0B1220", "#07111F", "#102A31", "#00263F", "#AF0505", "#FFB547",
+    "#FFC46B", "#7FD8C4", "#4CC2FF", "#8CC8FF", "#7CC4FA", "#F5FDFF", "#DFF5F4", "#0EA5E9",
+    "#14B8A6",
 })
-FORBIDDEN_HEXES = LEGACY_32_HEXES | {FORBIDDEN_SAPPHIRE}
+LEGACY_32_HEXES = LEGACY_33_HEXES - {"#F2F7FC"}
+FORBIDDEN_HEXES = LEGACY_33_HEXES | {FORBIDDEN_SAPPHIRE}
+MAX_ADAPTIVE_VERTEX_RADIUS_DP = 31.0
+MIN_RAIL_TO_RING_MOAT_DP = 3.9375
 
 SCAN_EXTS = frozenset({
-    ".kt", ".java", ".xml", ".svg", ".glsl", ".vert", ".frag", ".comp",
+    ".kt", ".java", ".swift", ".xml", ".svg", ".glsl", ".vert", ".frag", ".comp",
     ".h", ".hpp", ".cpp", ".c", ".kts", ".py", ".sh", ".json", ".properties",
 })
 SKIP_DIRS = frozenset({
@@ -44,7 +50,12 @@ BAN_DOC_FILES = frozenset({
     "README.md",
     "NOTICE.md",
     "scripts/ci/check_brand_palette.py",
+    "scripts/ci/check_ios_xtool_package.py",
     "tests/test_ci_gates.py",
+    "tests/test_cvr_green_lantern_icon_and_caliber_v21.py",
+    "tests/test_xtool_ios_and_setup_113.py",
+    "app/src/test/java/org/automatest/chaosvr/ui/caliber/CaliberVrMotionAndComponentsTest.kt",
+    "app/src/test/java/org/automatest/chaosvr/ui/caliber/CaliberV21ParityAndManifestTest.kt",
 })
 
 HEX_RE = re.compile(r"#[0-9A-Fa-f]{6}\b")
@@ -57,6 +68,158 @@ SVG_NS_RE = re.compile(r'xmlns="http://www\.w3\.org/2000/svg"')
 
 def _is_ban_doc(rel: str) -> bool:
     return rel in BAN_DOC_FILES or rel.startswith("docs/adr/")
+
+
+def _parse_subpath_polygons(d_attr: str) -> tuple[list[list[tuple[float, float]]], set[str]]:
+    tokens = PATH_TOKEN_RE.findall(d_attr)
+    bad_cmds: set[str] = set()
+    subpaths: list[list[tuple[float, float]]] = []
+    cur_poly: list[tuple[float, float]] = []
+    i = 0
+    cmd = ""
+    cx, cy = 0.0, 0.0
+    sx, sy = 0.0, 0.0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok.isalpha():
+            cmd = tok
+            i += 1
+            if cmd == "Z":
+                cx, cy = sx, sy
+                if cur_poly:
+                    subpaths.append(cur_poly)
+                    cur_poly = []
+            elif cmd not in ALLOWED_CMDS:
+                bad_cmds.add(cmd)
+            continue
+        if cmd in ("M", "L"):
+            if i + 1 >= len(tokens):
+                bad_cmds.add(f"{cmd}:truncated")
+                break
+            x, y = float(tokens[i]), float(tokens[i + 1])
+            i += 2
+            cx, cy = x, y
+            if cmd == "M":
+                if cur_poly:
+                    subpaths.append(cur_poly)
+                    cur_poly = []
+                sx, sy = x, y
+                cmd = "L"
+            cur_poly.append((cx, cy))
+        elif cmd == "H":
+            x = float(tokens[i])
+            i += 1
+            cx = x
+            cur_poly.append((cx, cy))
+        elif cmd == "V":
+            y = float(tokens[i])
+            i += 1
+            cy = y
+            cur_poly.append((cx, cy))
+        else:
+            bad_cmds.add(cmd or "?")
+            i += 1
+    if cur_poly:
+        subpaths.append(cur_poly)
+    return subpaths, bad_cmds
+
+
+def _segment_y_extrema_in_x_band(
+    poly: list[tuple[float, float]],
+    x_min: float,
+    x_max: float,
+) -> tuple[float | None, float | None]:
+    """Return (min_y, max_y) of polygon edges clipped to [x_min, x_max]."""
+    ys: list[float] = []
+    n = len(poly)
+    for idx in range(n):
+        x1, y1 = poly[idx]
+        x2, y2 = poly[(idx + 1) % n]
+        if abs(x2 - x1) < 1e-9:
+            if x_min - 1e-6 <= x1 <= x_max + 1e-6:
+                ys.extend((y1, y2))
+            continue
+        if x1 > x2:
+            x1, y1, x2, y2 = x2, y2, x1, y1
+        lo = max(x1, x_min)
+        hi = min(x2, x_max)
+        if lo <= hi + 1e-9:
+            t_lo = (lo - x1) / (x2 - x1)
+            t_hi = (hi - x1) / (x2 - x1)
+            ys.append(y1 + t_lo * (y2 - y1))
+            ys.append(y1 + t_hi * (y2 - y1))
+    if not ys:
+        return None, None
+    return min(ys), max(ys)
+
+
+def _compute_rail_to_ring_moat_dp(
+    tree: ET.Element,
+    parent_map: dict[ET.Element, ET.Element],
+    scale_to_dp: float,
+) -> tuple[float | None, str | None]:
+    """Compute minimum vertical rail-to-ring moat (dp) between top/bottom rails and emerald ring."""
+    top_rails: list[list[tuple[float, float]]] = []
+    bottom_rails: list[list[tuple[float, float]]] = []
+    emerald_polys: list[list[tuple[float, float]]] = []
+
+    for elem in tree.iter():
+        if elem.tag.rsplit("}", 1)[-1] != "path":
+            continue
+        fill = elem.attrib.get(f"{ANDROID_NS}fillColor", "").strip().upper()
+        d_attr = elem.attrib.get(f"{ANDROID_NS}pathData", "")
+        subpaths, _ = _parse_subpath_polygons(d_attr)
+        transformed = [
+            [
+                (
+                    _apply_group_chain(elem, parent_map, px, py)[0] * scale_to_dp,
+                    _apply_group_chain(elem, parent_map, px, py)[1] * scale_to_dp,
+                )
+                for px, py in poly
+            ]
+            for poly in subpaths
+            if len(poly) >= 3
+        ]
+        if fill == "#526378":
+            top_rails.extend(transformed)
+        elif fill == "#00335C":
+            bottom_rails.extend(transformed)
+        elif fill == "#3C8527":
+            emerald_polys.extend(transformed)
+
+    if not top_rails or not bottom_rails or not emerald_polys:
+        return None, "missing required Green Lantern rails (#526378/#00335C) or emerald ring (#3C8527)"
+
+    def _bbox_area(poly: list[tuple[float, float]]) -> float:
+        xs = [p[0] for p in poly]
+        ys = [p[1] for p in poly]
+        return (max(xs) - min(xs)) * (max(ys) - min(ys))
+
+    ring = max(emerald_polys, key=_bbox_area)
+    ring_top_y = min(p[1] for p in ring)
+    ring_bot_y = max(p[1] for p in ring)
+    top_xs = [p[0] for p in ring if abs(p[1] - ring_top_y) <= 1e-4]
+    bot_xs = [p[0] for p in ring if abs(p[1] - ring_bot_y) <= 1e-4]
+    top_x_min, top_x_max = min(top_xs), max(top_xs)
+    bot_x_min, bot_x_max = min(bot_xs), max(bot_xs)
+
+    top_rail_max_ys: list[float] = []
+    for rail in top_rails:
+        _, max_y = _segment_y_extrema_in_x_band(rail, top_x_min, top_x_max)
+        if max_y is not None:
+            top_rail_max_ys.append(max_y)
+    bot_rail_min_ys: list[float] = []
+    for rail in bottom_rails:
+        min_y, _ = _segment_y_extrema_in_x_band(rail, bot_x_min, bot_x_max)
+        if min_y is not None:
+            bot_rail_min_ys.append(min_y)
+
+    if not top_rail_max_ys or not bot_rail_min_ys:
+        return None, "rail geometry does not span emerald ring corridor"
+
+    top_moat = ring_top_y - max(top_rail_max_ys)
+    bot_moat = min(bot_rail_min_ys) - ring_bot_y
+    return min(top_moat, bot_moat), None
 
 
 def _parse_path_vertices(d_attr: str) -> tuple[list[tuple[float, float]], set[str]]:
@@ -227,10 +390,20 @@ def audit_repo(root: Path) -> list[str]:
                     max_r = r_dp
         if max_r == 0.0:
             findings.append(f"{icon_name}: no path vertices found")
-        elif max_r > 31.0 + 1e-6:
-            findings.append(f"{icon_name}: vertex radius {max_r:.2f}dp exceeds caliber-v1 cap 31.00dp")
+        elif max_r > MAX_ADAPTIVE_VERTEX_RADIUS_DP + 1e-6:
+            findings.append(
+                f"{icon_name}: vertex radius {max_r:.2f}dp exceeds caliber-v1 cap {MAX_ADAPTIVE_VERTEX_RADIUS_DP:.2f}dp"
+            )
+        if require_emerald:
+            moat_dp, moat_err = _compute_rail_to_ring_moat_dp(tree, parent_map, scale_to_dp)
+            if moat_err is not None:
+                findings.append(f"{icon_name}: {moat_err}")
+            elif moat_dp is not None and moat_dp < MIN_RAIL_TO_RING_MOAT_DP - 1e-6:
+                findings.append(
+                    f"{icon_name}: rail_to_ring_moat_dp {moat_dp:.4f}dp below minimum {MIN_RAIL_TO_RING_MOAT_DP:.4f}dp"
+                )
 
-    # 5. Pure-vector caliber-v1 SVGs under docs/brand/
+    # 5. Pure-vector caliber-v1 SVGs under docs/brand/ (Zero-CLS explicit width/height/viewBox)
     brand_dir = root / "docs/brand"
     svgs = sorted(brand_dir.glob("*.svg")) if brand_dir.is_dir() else []
     if not svgs:
@@ -247,6 +420,9 @@ def audit_repo(root: Path) -> list[str]:
             continue
         if tree.attrib.get("data-geometry") != "caliber-v1":
             findings.append(f'{rel}: missing root attribute data-geometry="caliber-v1"')
+        for attr in ("width", "height", "viewBox"):
+            if not tree.attrib.get(attr, "").strip():
+                findings.append(f"{rel}: missing Zero-CLS attribute {attr!r}")
         for elem in tree.iter():
             tag = elem.tag.rsplit("}", 1)[-1]
             if tag in FORBIDDEN_SVG_TAGS:
@@ -255,6 +431,34 @@ def audit_repo(root: Path) -> list[str]:
                 _, bad_cmds = _parse_path_vertices(elem.attrib.get("d", ""))
                 if bad_cmds:
                     findings.append(f"{rel}: non-MLHVZ path command(s): {sorted(bad_cmds)}")
+
+    # 6. Validate brand-manifest.json metrics & file SHA-256 parity when present
+    manifest_path = brand_dir / "brand-manifest.json"
+    if manifest_path.is_file():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            findings.append(f"docs/brand/brand-manifest.json: invalid JSON ({exc})")
+        else:
+            if manifest.get("canonicalName") != "Chaos VR":
+                findings.append("docs/brand/brand-manifest.json: canonicalName must be 'Chaos VR'")
+            metrics = manifest.get("adaptiveIconMetrics") or {}
+            if float(metrics.get("safeZoneLimitDp", 999)) > MAX_ADAPTIVE_VERTEX_RADIUS_DP:
+                findings.append("docs/brand/brand-manifest.json: safeZoneLimitDp exceeds 31.0dp")
+            if float(metrics.get("maxVertexRadiusDp", 999)) > MAX_ADAPTIVE_VERTEX_RADIUS_DP:
+                findings.append("docs/brand/brand-manifest.json: maxVertexRadiusDp exceeds 31.0dp")
+            if float(metrics.get("railToRingMoatDp", 0.0)) < MIN_RAIL_TO_RING_MOAT_DP - 1e-6:
+                findings.append(
+                    f"docs/brand/brand-manifest.json: railToRingMoatDp below {MIN_RAIL_TO_RING_MOAT_DP:.4f}dp"
+                )
+            for rel_file, meta in (manifest.get("files") or {}).items():
+                target = root / rel_file
+                if not target.is_file():
+                    findings.append(f"docs/brand/brand-manifest.json: missing listed asset {rel_file}")
+                    continue
+                actual_sha = hashlib.sha256(target.read_bytes()).hexdigest()
+                if meta.get("sha256") != actual_sha:
+                    findings.append(f"docs/brand/brand-manifest.json: sha256 mismatch for {rel_file}")
 
     return findings
 
@@ -268,7 +472,10 @@ def main(argv: list[str] | None = None) -> int:
         for item in findings:
             print(f"[BRAND-FAIL] {item}", file=sys.stderr)
         return 1
-    print("PASS: Caliber v2.1 + Voxel Emerald & caliber-v1 icon gate passed (0% #005596, r <= 31dp).")
+    print(
+        "PASS: Caliber v2.1 + Voxel Emerald & caliber-v1 icon gate passed "
+        "(0% #005596, 0% 33 legacy hexes, r <= 31.0dp, moat >= 3.9375dp)."
+    )
     return 0
 
 

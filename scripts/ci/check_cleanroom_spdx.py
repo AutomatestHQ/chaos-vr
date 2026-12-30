@@ -17,13 +17,14 @@ SKIP_DIRS = frozenset({
 SKIP_GEN_FILES = frozenset({"e2e-shaft/generate_allure_report.sh"})
 
 SPDX_EXTS = frozenset({
-    ".kt", ".java", ".h", ".hpp", ".cpp", ".c",
+    ".kt", ".java", ".swift", ".h", ".hpp", ".cpp", ".c",
     ".glsl", ".vert", ".frag", ".comp", ".py", ".sh", ".xml", ".kts",
 })
 SGSR_BSD_PREFIX = "native/shaders/sgsr_"
 
 BANNED_BINARY_EXTS = frozenset({
-    ".tflite", ".litertlm", ".onnx", ".pt", ".pth", ".safetensors", ".gguf", ".so", ".cvrmc",
+    ".tflite", ".litertlm", ".onnx", ".pt", ".pth", ".safetensors", ".gguf",
+    ".mlmodel", ".mlpackage", ".so", ".cvrmc",
 })
 AUDITED_WRAPPER_JAR = "gradle/wrapper/gradle-wrapper.jar"
 # Pinned after Gradle 8.11.1 wrapper generation
@@ -43,6 +44,7 @@ ALLOW_TERM_FILES = frozenset({
     "scripts/ci/check_lgpl_ffmpeg_audit.py",
     "tests/test_ci_gates.py",
     "tests/test_lgpl_audit.py",
+    "tests/test_security_supply_chain_governance.py",
 })
 # Clean-room BYOA path-validator & host launcher files (0 Mojang assets/bytes committed).
 # Exempts ONLY the Mojang/Minecraft text-token rule; GPL, blocking-GL, binary & SPDX checks stay enforced.
@@ -57,6 +59,15 @@ ALLOW_BYOA_REF_FILES = frozenset({
 })
 
 
+def _should_skip(rel_parts: tuple[str, ...]) -> bool:
+    for idx, part in enumerate(rel_parts[:-1]):
+        if part == "build" and idx > 0 and rel_parts[0] == "scripts":
+            continue
+        if part in SKIP_DIRS:
+            return True
+    return False
+
+
 def _sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -68,7 +79,7 @@ def audit_repo(root: Path, expected_wrapper_sha256: str = PINNED_WRAPPER_JAR_SHA
         if not path.is_file():
             continue
         rel_parts = path.relative_to(root).parts
-        if any(part in SKIP_DIRS for part in rel_parts):
+        if _should_skip(rel_parts):
             continue
         rel = path.relative_to(root).as_posix()
         if rel in SKIP_GEN_FILES:

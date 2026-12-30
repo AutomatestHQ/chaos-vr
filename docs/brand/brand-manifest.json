@@ -3,6 +3,7 @@
     "canvasDp": 108,
     "maxVertexRadiusDp": 29.03,
     "minAirGapMoatDp": 3.38,
+    "railToRingMoatDp": 3.9375,
     "safeZoneLimitDp": 31.0,
     "translateDp": [
       0,

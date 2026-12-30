@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 package org.automatest.chaosvr.ui
 
+import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
@@ -55,7 +56,34 @@ class WorldCardView(
         contentDescription = "world_card_${theme.slug}"
         minimumWidth = (146f * density).toInt()
         minimumHeight = (CaliberVrMotion.FittsHitTargetGuard.enforceAndroidDp(82f) * density).toInt()
-        setOnClickListener { onSelected(theme) }
+        setOnClickListener {
+            playConfirmPulse()
+            onSelected(theme)
+        }
+    }
+
+    private fun playConfirmPulse() {
+        val reduceMotion = !ValueAnimator.areAnimatorsEnabled()
+        val plan = CaliberVrMotion.ConfirmPulse.plan(pressed = true, reduceMotion = reduceMotion)
+        animate().cancel()
+        if (plan.durationMs <= 0) {
+            scaleX = CaliberVrMotion.ConfirmPulse.REST_SCALE
+            scaleY = CaliberVrMotion.ConfirmPulse.REST_SCALE
+            return
+        }
+        val halfMs = (plan.durationMs / 2L).coerceAtLeast(1L)
+        animate()
+            .scaleX(plan.targetScale)
+            .scaleY(plan.targetScale)
+            .setDuration(halfMs)
+            .withEndAction {
+                animate()
+                    .scaleX(CaliberVrMotion.ConfirmPulse.REST_SCALE)
+                    .scaleY(CaliberVrMotion.ConfirmPulse.REST_SCALE)
+                    .setDuration(halfMs)
+                    .start()
+            }
+            .start()
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {

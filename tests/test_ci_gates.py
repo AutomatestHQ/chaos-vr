@@ -20,9 +20,9 @@ import verify_cas_manifest  # noqa: E402
 
 class CiGatesTest(unittest.TestCase):
     def _seed_valid_brand_tree(self, root: Path) -> None:
-        (root / "app/src/main/res/values").mkdir(parents=True)
-        (root / "app/src/main/res/drawable").mkdir(parents=True)
-        (root / "docs/brand").mkdir(parents=True)
+        (root / "app/src/main/res/values").mkdir(parents=True, exist_ok=True)
+        (root / "app/src/main/res/drawable").mkdir(parents=True, exist_ok=True)
+        (root / "docs/brand").mkdir(parents=True, exist_ok=True)
         (root / "app/src/main/res/values/colors.xml").write_text(
             '<!-- SPDX-License-Identifier: MIT -->\n'
             '<resources>'
@@ -40,7 +40,9 @@ class CiGatesTest(unittest.TestCase):
         (root / "app/src/main/res/drawable/ic_launcher_foreground.xml").write_text(
             '<vector xmlns:android="http://schemas.android.com/apk/res/android" '
             'android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">'
-            '<path android:fillColor="#3C8527" android:pathData="M44 44 H64 V64 H44 Z"/>'
+            '<path android:fillColor="#526378" android:pathData="M34.875,32.625L73.125,32.625L77.625,37.125L77.625,40.5L69.75,40.5L67.5,38.25L40.5,38.25L38.25,40.5L30.375,40.5L30.375,37.125Z"/>'
+            '<path android:fillColor="#00335C" android:pathData="M34.875,75.375L73.125,75.375L77.625,70.875L77.625,67.5L69.75,67.5L67.5,69.75L40.5,69.75L38.25,67.5L30.375,67.5L30.375,70.875Z"/>'
+            '<path android:fillColor="#3C8527" android:pathData="M42.1875,42.1875L65.8125,42.1875L72,48.375L72,59.625L65.8125,65.8125L42.1875,65.8125L36,59.625L36,48.375Z"/>'
             '<path android:fillColor="#4ADE32" android:pathData="M54 48 L60 54 L54 60 L48 54 Z"/></vector>\n',
             encoding="utf-8",
         )
@@ -51,7 +53,7 @@ class CiGatesTest(unittest.TestCase):
             encoding="utf-8",
         )
         (root / "docs/brand/mark.svg").write_text(
-            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108" data-geometry="caliber-v1">'
+            '<svg xmlns="http://www.w3.org/2000/svg" width="108" height="108" viewBox="0 0 108 108" data-geometry="caliber-v1">'
             '<path fill="#3C8527" d="M 44 44 H 64 V 64 H 44 Z"/></svg>\n',
             encoding="utf-8",
         )
@@ -175,6 +177,43 @@ class CiGatesTest(unittest.TestCase):
             findings = verify_cas_manifest.verify_manifest(manifest)
             self.assertTrue(any("path traversal" in f for f in findings))
 
+
+    def test_brand_rejects_narrow_rail_to_ring_moat_and_legacy_hex_in_swift(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._seed_valid_brand_tree(root)
+            self.assertEqual(check_brand_palette.audit_repo(root), [])
+
+            # Inject narrow 2.0dp rail-to-ring moat (< 3.9375dp floor)
+            fg = root / "app/src/main/res/drawable/ic_launcher_foreground.xml"
+            fg.write_text(
+                '<vector xmlns:android="http://schemas.android.com/apk/res/android" '
+                'android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">'
+                '<path android:fillColor="#526378" android:pathData="M34.875,34.5L73.125,34.5L77.625,38L77.625,40.5L69.75,40.5L67.5,40.1875L40.5,40.1875L38.25,40.5L30.375,40.5L30.375,38Z"/>'
+                '<path android:fillColor="#00335C" android:pathData="M34.875,75.375L73.125,75.375L77.625,70.875L77.625,67.5L69.75,67.5L67.5,69.75L40.5,69.75L38.25,67.5L30.375,67.5L30.375,70.875Z"/>'
+                '<path android:fillColor="#3C8527" android:pathData="M42.1875,42.1875L65.8125,42.1875L72,48.375L72,59.625L65.8125,65.8125L42.1875,65.8125L36,59.625L36,48.375Z"/>'
+                '<path android:fillColor="#4ADE32" android:pathData="M54 48 L60 54 L54 60 L48 54 Z"/></vector>\n',
+                encoding="utf-8",
+            )
+            moat_findings = check_brand_palette.audit_repo(root)
+            self.assertTrue(any("rail_to_ring_moat_dp" in f for f in moat_findings), moat_findings)
+
+            # Reset valid tree and verify 33rd legacy hex (#F2F7FC) rejected in Swift source
+            self._seed_valid_brand_tree(root)
+            bad_swift = root / "Sample.swift"
+            bad_swift.write_text('let bg = "#F2F7FC"\n', encoding="utf-8")
+            swift_findings = check_brand_palette.audit_repo(root)
+            self.assertTrue(any("#F2F7FC" in f for f in swift_findings), swift_findings)
+
+            # Verify Zero-CLS SVG missing width/height fails
+            bad_swift.unlink()
+            (root / "docs/brand/mark.svg").write_text(
+                '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108" data-geometry="caliber-v1">'
+                '<path fill="#3C8527" d="M 44 44 H 64 V 64 H 44 Z"/></svg>\n',
+                encoding="utf-8",
+            )
+            svg_findings = check_brand_palette.audit_repo(root)
+            self.assertTrue(any("Zero-CLS" in f for f in svg_findings), svg_findings)
 
     def test_brand_rejects_multicolor_opaque_overpaint_in_monochrome(self) -> None:
         with tempfile.TemporaryDirectory() as td:

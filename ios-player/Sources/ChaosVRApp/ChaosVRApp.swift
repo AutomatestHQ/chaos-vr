@@ -54,6 +54,7 @@ private extension Color {
 
 @MainActor
 public struct ChaosVRRootView: View {
+    @Environment(\.accessibilityReduceMotion) private var accessibilityReduceMotion
     @ObservedObject private var reconnectController: CompanionReconnectController
     @Binding private var pendingDeepLinkConfig: CompanionPairingConfig?
     @Binding private var deepLinkRejected: Bool
@@ -61,11 +62,14 @@ public struct ChaosVRRootView: View {
     @State private var pairingUriInput: String = ""
     @State private var pairingFeedback: String = "Paste a chaosvr://pair URI from your ROG Companion Baker."
     @State private var pairingError: Bool = false
+    @State private var showPairingFeedbackBanner: Bool = true
     @State private var showingRestSanctuary: Bool = false
     @State private var restRemainingSeconds: Int = ChaosVrSafetyInvariants.restBreakDurationSeconds
     @State private var selectedAudioPreset: Int = 1
+    @State private var isSwappingAudioIcon: Bool = false
 
     private let audioPresets = ["Stereo", "HRTF 5.1", "Cinema"]
+    private let audioPresetGlyphs = ["speaker.wave.2", "headphones", "film"]
 
     public init(
         reconnectController: CompanionReconnectController,
@@ -233,13 +237,25 @@ public struct ChaosVRRootView: View {
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
                             .stroke(Color(vrHex: CaliberVrTokens.borderInteractiveHex), lineWidth: 1)
                     )
-                Text(pairingFeedback)
-                    .font(.footnote)
-                    .foregroundStyle(pairingError ? .white : Color(vrHex: "#CBD5E1"))
+                if showPairingFeedbackBanner {
+                    HStack(alignment: .center, spacing: 10) {
+                        Text(pairingFeedback)
+                            .font(.footnote)
+                            .foregroundStyle(pairingError ? .white : Color(vrHex: "#CBD5E1"))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        if pairingError {
+                            CaliberCloseButton(accessibilityLabelText: "Dismiss pairing alert") {
+                                pairingError = false
+                                showPairingFeedbackBanner = false
+                            }
+                        }
+                    }
+                }
                 HStack(spacing: 12) {
                     CaliberActionButton(
                         title: "Pair Companion",
                         state: reconnectController.activeConfig == nil ? .active : .default,
+                        isPrimaryCta: true,
                         action: applyPairingUri
                     )
                     if reconnectController.activeConfig != nil {
@@ -266,16 +282,34 @@ public struct ChaosVRRootView: View {
     }
 
     private var cinemaControlsSection: some View {
-        CaliberCardSurface(state: .default) {
+        let reduceMotion = accessibilityReduceMotion || CaliberVrMotion.reduceMotionEnabled
+        let glyphName = audioPresetGlyphs[min(max(selectedAudioPreset, 0), audioPresetGlyphs.count - 1)]
+        return CaliberCardSurface(state: .default) {
             VStack(alignment: .leading, spacing: 12) {
-                Text("Cinema Acoustic Preset")
-                    .font(.headline.weight(.semibold))
-                    .foregroundStyle(.white)
+                HStack(spacing: 8) {
+                    Image(systemName: glyphName)
+                        .font(.headline)
+                        .foregroundStyle(Color(vrHex: CaliberVrTokens.emeraldDarkHex))
+                        .scaleEffect(CaliberVrMotion.opticalIconSwapScale(swapping: isSwappingAudioIcon, reduceMotion: reduceMotion))
+                        .animation(CaliberVrMotion.opticalIconSwapAnimation(reduceMotion: reduceMotion), value: isSwappingAudioIcon)
+                    Text("Cinema Acoustic Preset")
+                        .font(.headline.weight(.semibold))
+                        .foregroundStyle(.white)
+                }
                 CaliberSegmentedSwitch(
                     options: audioPresets,
                     selection: $selectedAudioPreset,
                     state: .default
                 )
+                .onChange(of: selectedAudioPreset) { _, _ in
+                    guard !reduceMotion else { return }
+                    isSwappingAudioIcon = true
+                    let swapNs = UInt64(CaliberVrMotion.opticalIconSwapDurationMs(reduceMotion: false)) * 500_000
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: swapNs)
+                        isSwappingAudioIcon = false
+                    }
+                }
                 Text("Strict zero-telemetry playback. Keychain pairing survives kill, update, and reboot.")
                     .font(.caption)
                     .foregroundStyle(Color(vrHex: "#CBD5E1"))
@@ -285,6 +319,7 @@ public struct ChaosVRRootView: View {
 
     private func applyPairingUri() {
         let trimmed = pairingUriInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        showPairingFeedbackBanner = true
         guard let config = CompanionPairingConfig.parsePairingUri(trimmed) else {
             pairingError = true
             pairingFeedback = "Invalid chaosvr://pair URI. Require host, port, 64-hex SPKI pin, and >=16-char token."
@@ -294,6 +329,7 @@ public struct ChaosVRRootView: View {
     }
 
     private func commitPairing(_ config: CompanionPairingConfig) {
+        showPairingFeedbackBanner = true
         guard reconnectController.updatePairedConfig(config) else {
             pairingError = true
             pairingFeedback = "Failed to save pairing credentials to Keychain. Please retry."
@@ -307,6 +343,7 @@ public struct ChaosVRRootView: View {
     private func clearCompanionPairing() {
         reconnectController.unpair()
         pairingError = false
+        showPairingFeedbackBanner = true
         pairingFeedback = "Companion unpaired. Credentials cleared from Keychain."
     }
 

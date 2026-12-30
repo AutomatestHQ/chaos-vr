@@ -74,6 +74,24 @@ final class ChaosVRCoreTests: XCTestCase {
         XCTAssertFalse(CaliberVrMotion.withinDohertyBudget(feedbackMs: 120, settleMs: 320))
         XCTAssertEqual(CaliberVrMotion.frequencyZeroDurationMs(requestedMs: 200, highFrequency: true, reduceMotion: false), 0)
         XCTAssertEqual(CaliberVrMotion.frequencyZeroDurationMs(requestedMs: 200, highFrequency: false, reduceMotion: true), 0)
+        XCTAssertEqual(CaliberVrMotion.reducedMotionMs, 0)
+        XCTAssertEqual(CaliberVrMotion.confirmPulseDurationMs(reduceMotion: false), 220)
+        XCTAssertEqual(CaliberVrMotion.confirmPulseDurationMs(reduceMotion: true), 0)
+        XCTAssertEqual(CaliberVrMotion.confirmPulseScale(pressed: true, reduceMotion: false), 0.96, accuracy: 0.0001)
+        XCTAssertEqual(CaliberVrMotion.confirmPulseScale(pressed: true, reduceMotion: true), 1.0, accuracy: 0.0001)
+        XCTAssertNil(CaliberVrMotion.confirmPulseAnimation(reduceMotion: true))
+        XCTAssertNotNil(CaliberVrMotion.confirmPulseAnimation(reduceMotion: false))
+        XCTAssertEqual(CaliberVrMotion.opticalIconSwapDurationMs(reduceMotion: false), 180)
+        XCTAssertEqual(CaliberVrMotion.opticalIconSwapDurationMs(reduceMotion: true), 0)
+        XCTAssertEqual(CaliberVrMotion.opticalIconSwapScale(swapping: true, reduceMotion: false), 0.88, accuracy: 0.0001)
+        XCTAssertEqual(CaliberVrMotion.opticalIconSwapScale(swapping: true, reduceMotion: true), 1.0, accuracy: 0.0001)
+        XCTAssertNil(CaliberVrMotion.opticalIconSwapAnimation(reduceMotion: true))
+        XCTAssertNotNil(CaliberVrMotion.opticalIconSwapAnimation(reduceMotion: false))
+        XCTAssertEqual(CaliberVrTokens.primaryCtaFillHex, "#3C8527")
+        XCTAssertEqual(CaliberVrTokens.primaryCtaTextHex, "#FFFFFF")
+        XCTAssertGreaterThanOrEqual(CaliberVrTokens.contrastRatio("#FFFFFF", "#3C8527") ?? 0.0, 4.55)
+        XCTAssertTrue(CaliberVrTokens.isValidPrimaryCtaContrast(backgroundHex: "#3C8527", foregroundHex: "#FFFFFF"))
+        XCTAssertFalse(CaliberVrTokens.isValidPrimaryCtaContrast(backgroundHex: "#3C8527", foregroundHex: "#4ADE32"))
         XCTAssertEqual(CaliberVrMotion.rubberBandOffset(distance: .nan, range: 200), 0)
         XCTAssertGreaterThan(CaliberVrMotion.rubberBandOffset(distance: 100, range: 200), 0)
 
@@ -85,6 +103,23 @@ final class ChaosVRCoreTests: XCTestCase {
                 XCTAssertNotEqual(style.contentHex.uppercased(), "#" + "005596")
             }
         }
+    }
+
+    func testInfoXtoolPlistCoppaZeroMicAndZeroCameraParity() throws {
+        let packageRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let plistURL = packageRoot.appendingPathComponent("Support/Info.xtool.plist")
+        let data = try Data(contentsOf: plistURL)
+        let raw = try PropertyListSerialization.propertyList(from: data, options: [], format: nil)
+        let dict = try XCTUnwrap(raw as? [String: Any])
+        XCTAssertEqual(dict["CFBundleDisplayName"] as? String, "Chaos VR")
+        XCTAssertNil(dict["NSMicrophoneUsageDescription"])
+        XCTAssertNil(dict["NSCameraUsageDescription"])
+        XCTAssertNil(dict["NSUserTrackingUsageDescription"])
+        let ats = try XCTUnwrap(dict["NSAppTransportSecurity"] as? [String: Any])
+        XCTAssertEqual(ats["NSAllowsArbitraryLoads"] as? Bool, false)
     }
 
     @MainActor
