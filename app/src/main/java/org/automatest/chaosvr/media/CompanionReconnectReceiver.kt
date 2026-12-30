@@ -7,12 +7,15 @@ import android.content.Intent
 import android.content.SharedPreferences
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+import javax.net.ssl.HttpsURLConnection
 
 /**
  * Verifies pairing & preferences durability across device reboot (`ACTION_BOOT_COMPLETED`) and
  * APK upgrade (`ACTION_MY_PACKAGE_REPLACED`), and executes a hard-bounded (`<= 6.5s`, well below
  * Android's 10s `goAsync()` ANR budget) COPPA-safe background `CVRB1` rendezvous beacon refresh
- * when paired with a relay URL. Never resurrects an explicit `manual_unpaired` state.
+ * when paired with a relay URL. Disconnects sockets immediately on timeout and verifies both
+ * `manual_unpaired` and exact server identity (`host/port/spki/token`) before committing updates.
  */
 class CompanionReconnectReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
@@ -34,6 +37,7 @@ class CompanionReconnectReceiver : BroadcastReceiver() {
         }
 
         val pendingResult = goAsync()
+        val activeConn = AtomicReference<HttpsURLConnection?>(null)
         val worker = Executors.newSingleThreadExecutor { r ->
             Thread(r, "chaosvr-boot-beacon").apply { isDaemon = true }
         }
@@ -42,18 +46,28 @@ class CompanionReconnectReceiver : BroadcastReceiver() {
         }
         watchdog.execute {
             val future = worker.submit {
-                // Direct CVRB1 beacon lookup only (strictly bounded under 6.5s, never chains 30s LAN+tunnel retries).
                 val relay = cfg.normalizedRelayUrl() ?: return@submit
                 val beacon = EncryptedRendezvousBeacon.pollLatestBeacon(
                     token = cfg.token,
                     spkiPinHex = cfg.spkiPinHex,
                     currentTunnelUrl = cfg.normalizedTunnelUrl(),
                     relayUrl = relay,
+                    connectionFactory = { url ->
+                        val conn = (url.openConnection() as HttpsURLConnection).apply {
+                            connectTimeout = 2_500
+                            readTimeout = 3_000
+                        }
+                        activeConn.set(conn)
+                        conn
+                    },
                 )
                 val newTunnel = CompanionPairingConfig.validateTunnelUrl(beacon?.url)
                 if (newTunnel != null && newTunnel != cfg.normalizedTunnelUrl()) {
-                    // Re-check explicit unpair before committing so a slow boot response never resurrects cleared pairing.
-                    if (!companionPrefs.getBoolean(CompanionPairingConfig.PREF_KEY_MANUAL_UNPAIRED, false)) {
+                    val manuallyUnpaired = companionPrefs.getBoolean(CompanionPairingConfig.PREF_KEY_MANUAL_UNPAIRED, false)
+                    val liveSaved = companionPrefs.getString(CompanionPairingConfig.PREF_KEY_PAIRING_URI, null)
+                        ?.let { CompanionPairingConfig.parsePairingUri(it) }
+                    // Guard against both explicit unpair and re-pairing to a different server while in flight.
+                    if (!manuallyUnpaired && CompanionPersistencePolicy.isSameCompanionServer(liveSaved, cfg)) {
                         val updated = cfg.copy(tunnelUrl = newTunnel)
                         companionPrefs.edit()
                             .putString(CompanionPairingConfig.PREF_KEY_PAIRING_URI, updated.toPairingUri())
@@ -65,8 +79,10 @@ class CompanionReconnectReceiver : BroadcastReceiver() {
             try {
                 future.get(CompanionPersistencePolicy.RECEIVER_BEACON_TIMEOUT_MS, TimeUnit.MILLISECONDS)
             } catch (_: Throwable) {
+                activeConn.getAndSet(null)?.disconnect()
                 future.cancel(true)
             } finally {
+                activeConn.set(null)
                 pendingResult.finish()
                 worker.shutdownNow()
                 watchdog.shutdownNow()

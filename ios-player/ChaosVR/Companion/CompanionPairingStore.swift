@@ -86,14 +86,18 @@ public struct CompanionPairingConfig: Equatable, Codable, Sendable {
         guard let comps = URLComponents(string: trimmed),
               comps.scheme?.lowercased() == "chaosvr",
               comps.host?.lowercased() == "pair",
-              let items = comps.queryItems
+              let items = comps.percentEncodedQueryItems
         else { return nil }
         var map: [String: String] = [:]
         for item in items {
+            let decodedName = item.name.replacingOccurrences(of: "+", with: "%20").removingPercentEncoding ?? item.name
             // Reject duplicate-key parameter pollution
-            if map[item.name] != nil { return nil }
-            if let v = item.value {
-                map[item.name] = v.replacingOccurrences(of: "+", with: " ")
+            if map[decodedName] != nil { return nil }
+            if let rawVal = item.value {
+                // Replace only unencoded literal '+' before percent-decoding so '%2B' preserves '+'
+                let formReady = rawVal.replacingOccurrences(of: "+", with: "%20")
+                guard let decodedVal = formReady.removingPercentEncoding else { return nil }
+                map[decodedName] = decodedVal
             }
         }
         guard let host = map["host"]?.trimmingCharacters(in: .whitespacesAndNewlines), !host.isEmpty,

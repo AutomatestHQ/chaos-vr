@@ -89,9 +89,9 @@ class CinemaSpatialSurroundProcessor(
         val energyTotal = left * left + right * right + 1e-8f
         val corrRatio = ((2.0f * mid * mid) / energyTotal).coerceIn(0.0f, 1.0f)
 
-        // Active Center Dialogue Lock: high correlation steers speech cleanly to screen center (ch 2).
-        val center = mid * (0.55f + 0.35f * corrRatio)
-        val frontResidual = 1.0f - 0.45f * corrRatio
+        // Active Center Dialogue Lock: energy-normalized matrix keeps correlated mono <= 0.85 peak (unity headroom).
+        val center = mid * (0.42f + 0.20f * corrRatio)
+        val frontResidual = 0.68f - 0.34f * corrRatio
         val fl = left * frontResidual
         val fr = right * frontResidual
 
@@ -101,13 +101,13 @@ class CinemaSpatialSurroundProcessor(
         allpassStateX = side
         allpassStateY = quadSide
 
-        // Asymmetric Haas side (14ms/17ms) & rear (22ms/26ms) delays preserve mono compatibility.
+        // Asymmetric Haas side (14ms/17ms) & rear (22ms/26ms) delays with opposite-side (-side) stereo decorrelation.
         val delayedSideL = sideRingL[sideIdxL]
         sideRingL[sideIdxL] = quadSide * (1.0f - 0.35f * corrRatio)
         sideIdxL = (sideIdxL + 1) % sideDelaySamplesL
 
         val delayedSideR = sideRingR[sideIdxR]
-        sideRingR[sideIdxR] = side * (1.0f - 0.35f * corrRatio)
+        sideRingR[sideIdxR] = -side * (1.0f - 0.35f * corrRatio)
         sideIdxR = (sideIdxR + 1) % sideDelaySamplesR
 
         val delayedRearL = rearRingL[rearIdxL]
@@ -115,15 +115,15 @@ class CinemaSpatialSurroundProcessor(
         rearIdxL = (rearIdxL + 1) % rearDelaySamplesL
 
         val delayedRearR = rearRingR[rearIdxR]
-        rearRingR[rearIdxR] = side * (1.0f - 0.45f * corrRatio)
+        rearRingR[rearIdxR] = -side * (1.0f - 0.45f * corrRatio)
         rearIdxR = (rearIdxR + 1) % rearDelaySamplesR
 
         rearWallLpL += wallAlpha * (delayedRearL - rearWallLpL)
         rearWallLpR += wallAlpha * (delayedRearR - rearWallLpR)
 
-        // 80 Hz sub-bass LFE extraction.
+        // 80 Hz sub-bass LFE extraction (unity-safe shelf gain).
         lfeLowpassState += lfeAlpha * (mid - lfeLowpassState)
-        val lfe = lfeLowpassState * 0.65f
+        val lfe = lfeLowpassState * 0.25f
 
         // Standard 7.1 order: FL, FR, FC, LFE, SL, SR, SBL, SBR
         return floatArrayOf(

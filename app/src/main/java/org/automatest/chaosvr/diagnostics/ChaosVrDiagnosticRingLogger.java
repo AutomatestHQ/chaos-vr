@@ -48,17 +48,19 @@ public final class ChaosVrDiagnosticRingLogger {
     private static final Set<PosixFilePermission> FILE_PERMS_0600 = PosixFilePermissions.fromString("rw-------");
 
     private static final Pattern QUERY_SECRET_RE = Pattern.compile(
-            "(?i)([?&](?:token|access_token|jwt|session|pin|key|sig|auth|secret|pwd|password)=)[^&\\s\"']+");
+            "(?i)([?&](?:token|access_token|auth_token|jwt|session|session_id|pin|key|apikey|api_key|client_secret|sig|auth|secret|pwd|password|cookie)=)[^&\\s\"']+");
     private static final Pattern QUOTED_SECRET_RE = Pattern.compile(
-            "(?i)\\b(bearer|basic|token|access_token|jwt|session|pin|apikey|api_key|secret|password|authorization|cookie)([:=\\s]+)([\"'])[^\"']*\\3");
+            "(?i)\\b(bearer|basic|token|access_token|auth_token|jwt|session|session_id|pin|apikey|api_key|client_secret|secret|password|authorization|cookie)([:=\\s]+)([\"'])[^\"']*\\3");
+    private static final Pattern COOKIE_HEADER_RE = Pattern.compile(
+            "(?i)\\b(cookie)(\\s*:\\s*)[^\\r\\n]+");
     private static final Pattern HEADER_AUTH_RE = Pattern.compile(
-            "(?i)\\b(authorization|cookie)(\\s*:\\s*(?:bearer|basic)?\\s*)[^\\r\\n,;\"']+");
+            "(?i)\\b(authorization)(\\s*:\\s*(?:bearer|basic)?\\s*)[^\\r\\n,;\"']+");
     private static final Pattern BEARER_RE = Pattern.compile(
-            "(?i)\\b(bearer|basic|token|access_token|jwt|session|pin|apikey|api_key|secret|password)([:=\\s]+)[^\\s\"'&,;]+");
+            "(?i)\\b(bearer|basic|token|access_token|auth_token|jwt|session|session_id|pin|apikey|api_key|client_secret|secret|password)([:=\\s]+)[^\\s\"'&,;]+");
     private static final Pattern EMAIL_RE = Pattern.compile(
             "\\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}\\b");
     private static final Pattern IPV6_RE = Pattern.compile(
-            "(?i)(?:::ffff:(?:\\d{1,3}\\.){3}\\d{1,3}|(?:[0-9a-f]{1,4}:){2,7}[0-9a-f]{1,4}|(?:[0-9a-f]{1,4}:){1,6}:(?:[0-9a-f]{1,4})?(?:%[A-Za-z0-9_.-]+)?|::[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*|(?<![0-9a-f:])::(?![0-9a-f:]))");
+            "(?i)(?:::ffff:(?:\\d{1,3}\\.){3}\\d{1,3}|(?:[0-9a-f]{1,4}:){2,7}[0-9a-f]{1,4}|(?:[0-9a-f]{1,4}:){1,6}:(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*)?(?:%[A-Za-z0-9_.-]+)?|::[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*(?:%[A-Za-z0-9_.-]+)?|(?<![0-9a-f:])::(?![0-9a-f:]))");
     private static final Pattern IPV4_RE = Pattern.compile(
             "\\b(?:\\d{1,3}\\.){3}\\d{1,3}(?::\\d{1,5})?\\b");
     private static final Pattern USER_PATH_RE = Pattern.compile(
@@ -126,6 +128,7 @@ public final class ChaosVrDiagnosticRingLogger {
         }
         String s = QUERY_SECRET_RE.matcher(raw).replaceAll("$1[REDACTED]");
         s = QUOTED_SECRET_RE.matcher(s).replaceAll("$1$2$3[REDACTED]$3");
+        s = COOKIE_HEADER_RE.matcher(s).replaceAll("$1$2[REDACTED]");
         s = HEADER_AUTH_RE.matcher(s).replaceAll("$1$2[REDACTED]");
         s = BEARER_RE.matcher(s).replaceAll("$1$2[REDACTED]");
         s = EMAIL_RE.matcher(s).replaceAll("[REDACTED_EMAIL]");
@@ -231,8 +234,11 @@ public final class ChaosVrDiagnosticRingLogger {
                 sb.append(row).append('\n');
             }
             sb.append(line);
-            Files.write(ledger, sb.toString().getBytes(StandardCharsets.UTF_8),
+            Path tmp = diagnosticsDir.resolve("crash-ledger.jsonl.tmp");
+            Files.write(tmp, sb.toString().getBytes(StandardCharsets.UTF_8),
                     StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
+            applyPrivateFilePermissions(tmp);
+            Files.move(tmp, ledger, StandardCopyOption.REPLACE_EXISTING);
         } else {
             Files.write(ledger, lineBytes, StandardOpenOption.CREATE, StandardOpenOption.APPEND);
         }

@@ -13,10 +13,11 @@ MAX_BUNDLE_BYTES = 1_048_576
 
 _PII_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?i)(?:bearer|basic)\s+(?!\[REDACTED\])[^\s\"'&]+"),
-    re.compile(r"(?i)[?&](?:token|access_token|jwt|session|pin|key|sig|auth|secret|pwd)=(?!\[REDACTED\])[^&\s\"']+"),
+    re.compile(r"(?i)\b(?:authorization|cookie)\s*:\s*(?!\[REDACTED\])[^\r\n\"']+"),
+    re.compile(r"(?i)[?&](?:token|access_token|auth_token|jwt|session|session_id|pin|key|apikey|api_key|client_secret|sig|auth|secret|pwd|password|cookie)=(?!\[REDACTED\])[^&\s\"']+"),
     re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
     re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b"),
-    re.compile(r"(?i)(?:::ffff:(?:\d{1,3}\.){3}\d{1,3}|(?:[0-9a-f]{1,4}:){2,7}[0-9a-f]{1,4}|fe80::[0-9a-f]{0,4})"),
+    re.compile(r"(?i)(?:::ffff:(?:\d{1,3}\.){3}\d{1,3}|(?:[0-9a-f]{1,4}:){2,7}[0-9a-f]{1,4}|(?:[0-9a-f]{1,4}:){1,6}:(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*)?)"),
     re.compile(r"(?:/storage/emulated/\d+/|/sdcard/|/data/(?:user/\d+|data)/|/home/[A-Za-z0-9_.-]+/|/Users/[A-Za-z0-9_.-]+/|[A-Za-z]:\\Users\\)"),
 )
 

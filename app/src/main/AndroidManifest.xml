@@ -79,11 +79,10 @@
                 <data android:mimeType="video/quicktime" />
                 <data android:mimeType="video/mp2t" />
             </intent-filter>
-            <!-- Filter 2: Multi-dot .mkv/.mp4/.webm/.avi/.mov/.m4v/.ts octet-stream fallback (API 29-35) -->
+            <!-- Filter 2: Multi-dot .mkv/.mp4/.webm/.avi/.mov/.m4v/.ts octet-stream fallback (API 29-35, local-only) -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
-                <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="content" />
                 <data android:scheme="file" />
                 <data android:host="*" />
@@ -112,15 +111,29 @@
                 <data android:pathPattern=".*\\.MKV" />
                 <data android:pathPattern=".*\\..*\\.MKV" />
                 <data android:pathPattern=".*\\..*\\..*\\.MKV" />
+                <data android:pathPattern=".*\\..*\\..*\\..*\\.MKV" />
+                <data android:pathPattern=".*\\..*\\..*\\..*\\..*\\.MKV" />
                 <data android:pathPattern=".*\\.mp4" />
                 <data android:pathPattern=".*\\..*\\.mp4" />
                 <data android:pathPattern=".*\\..*\\..*\\.mp4" />
+                <data android:pathPattern=".*\\..*\\..*\\..*\\.mp4" />
+                <data android:pathPattern=".*\\..*\\..*\\..*\\..*\\.mp4" />
                 <data android:pathPattern=".*\\.MP4" />
+                <data android:pathPattern=".*\\..*\\.MP4" />
+                <data android:pathPattern=".*\\..*\\..*\\.MP4" />
                 <data android:pathPattern=".*\\.webm" />
+                <data android:pathPattern=".*\\..*\\.webm" />
+                <data android:pathPattern=".*\\..*\\..*\\.webm" />
                 <data android:pathPattern=".*\\.avi" />
+                <data android:pathPattern=".*\\..*\\.avi" />
+                <data android:pathPattern=".*\\..*\\..*\\.avi" />
                 <data android:pathPattern=".*\\.mov" />
+                <data android:pathPattern=".*\\..*\\.mov" />
+                <data android:pathPattern=".*\\..*\\..*\\.mov" />
                 <data android:pathPattern=".*\\.m4v" />
+                <data android:pathPattern=".*\\..*\\.m4v" />
                 <data android:pathPattern=".*\\.ts" />
+                <data android:pathPattern=".*\\..*\\.ts" />
             </intent-filter>
         </activity-alias>
     </application>

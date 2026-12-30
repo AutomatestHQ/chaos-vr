@@ -35,16 +35,17 @@ public final class ChaosVrDiagnosticRingLoggerTest {
 
     private static void runAllAssertions() throws Exception {
         // 1. Zero-PII redaction: tokens, pins, quoted secrets, Auth/Cookie headers, IPv4, IPv6 (fe80::1, ::ffff:), paths, emails.
-        String raw = "Bearer tok_secret Authorization: Basic dXNlcjpwYXNz Cookie: sid=abc "
-                + "chaosvr://pair?host=10.0.0.8&port=8765&pin=deadbeef00112233&token=xyz "
-                + "token=\"my spaced secret\" fe80::1 ::ffff:192.0.2.1 2001:db8:: "
-                + "/storage/emulated/0/DCIM/v.mp4 /data/data/org.pkg/f /sdcard/x.mkv /Users/alice/a user@test.org";
+        String raw = "Bearer tok_secret Authorization: Basic dXNlcjpwYXNz "
+                + "chaosvr://pair?host=10.0.0.8&port=8765&pin=deadbeef00112233&token=xyz&apikey=my_api_key "
+                + "token=\"my spaced secret\" fe80::1:2:3%wlan0 ::ffff:192.0.2.1 2001:db8::1:2:3 "
+                + "/storage/emulated/0/DCIM/v.mp4 /data/data/org.pkg/f /sdcard/x.mkv /Users/alice/a user@test.org\n"
+                + "Cookie: sid=abc; sessionid=real_cookie_secret";
         String clean = ChaosVrDiagnosticRingLogger.scrubZeroPii(raw);
-        assertTrue(!clean.contains("tok_secret") && !clean.contains("xyz") && !clean.contains("deadbeef00112233"),
-                "token/pin leaked: " + clean);
-        assertTrue(!clean.contains("dXNlcjpwYXNz") && !clean.contains("sid=abc") && !clean.contains("spaced secret"),
+        assertTrue(!clean.contains("tok_secret") && !clean.contains("xyz") && !clean.contains("deadbeef00112233") && !clean.contains("my_api_key"),
+                "token/pin/apikey leaked: " + clean);
+        assertTrue(!clean.contains("dXNlcjpwYXNz") && !clean.contains("sid=abc") && !clean.contains("real_cookie_secret") && !clean.contains("spaced secret"),
                 "auth/cookie/quoted secret leaked: " + clean);
-        assertTrue(!clean.contains("fe80::1") && !clean.contains("192.0.2.1") && !clean.contains("2001:db8::"),
+        assertTrue(!clean.contains("fe80::1") && !clean.contains("wlan0") && !clean.contains("192.0.2.1") && !clean.contains("2001:db8") && !clean.contains(":2:3"),
                 "IPv6 scrub defect: " + clean);
         assertTrue(!clean.contains("10.0.0.8") && !clean.contains("/storage/emulated/0")
                 && !clean.contains("/data/data/") && !clean.contains("/sdcard/") && !clean.contains("/Users/alice")

@@ -127,6 +127,13 @@ public final class ChaosVrBackNavigationEngine {
         Objects.requireNonNull(source, "source");
         Objects.requireNonNull(state, "state");
 
+        // 0. When inside headset with VisorTouchShield locked, raw screen edge brushes are blocked
+        //    WITHOUT consuming the 180ms dedup slot so an immediate BT/hardware back is never dropped.
+        if (!state.restSanctuaryActive() && state.visorTouchShieldLocked() && source == BackSource.EDGE_SWIPE_FALLBACK) {
+            return new NavigationDecision(
+                    NavigationAction.BLOCKED_VISOR_TOUCH_SHIELD_LOCKED, false, false, hiddenToast(darkTheme));
+        }
+
         if ((nowElapsedMs - this.lastHandledElapsedMs) < BACK_DEDUP_WINDOW_MS) {
             return new NavigationDecision(NavigationAction.IGNORED_DEDUP, this.exitArmed, false, hiddenToast(darkTheme));
         }
@@ -137,13 +144,6 @@ public final class ChaosVrBackNavigationEngine {
             resetExitArm();
             return new NavigationDecision(
                     NavigationAction.BLOCKED_REST_SANCTUARY_MANDATORY, false, false, hiddenToast(darkTheme));
-        }
-
-        // 2. When inside headset with VisorTouchShield locked, raw screen edge brushes are blocked,
-        //    whereas explicit BT controller / hardware back still unwinds cleanly.
-        if (state.visorTouchShieldLocked() && source == BackSource.EDGE_SWIPE_FALLBACK) {
-            return new NavigationDecision(
-                    NavigationAction.BLOCKED_VISOR_TOUCH_SHIELD_LOCKED, false, false, hiddenToast(darkTheme));
         }
 
         // 3. Pop-by-one hierarchy: transient dialogs/drawers -> diegetic menu -> active streams/worlds.

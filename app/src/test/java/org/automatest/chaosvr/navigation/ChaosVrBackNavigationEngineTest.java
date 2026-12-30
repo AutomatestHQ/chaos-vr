@@ -63,18 +63,18 @@ public final class ChaosVrBackNavigationEngineTest {
                 1_200L, true);
         assertTrue(restEdge.action() == NavigationAction.BLOCKED_REST_SANCTUARY_MANDATORY, "RestSanctuary must block edge swipe");
 
-        // 3. Locked VisorTouchShield blocks raw screen edge brushes but permits BT/hardware back.
+        // 3. Locked VisorTouchShield blocks raw screen edge brushes WITHOUT consuming 180ms dedup slot for BT back.
         NavigationDecision shield = eng.dispatchBack(
                 BackSource.EDGE_SWIPE_FALLBACK,
                 new RuntimeSnapshot(false, true, false, false, false, false, true, true),
                 1_400L, true);
         assertTrue(shield.action() == NavigationAction.BLOCKED_VISOR_TOUCH_SHIELD_LOCKED, "shield must block edge brush");
 
-        // 4. Full 7-rung pop-by-one hierarchy (including BT back while VisorTouchShield is locked).
+        // 4. Immediate BT back 50ms later must NOT be dropped as IGNORED_DEDUP.
         NavigationDecision popDialog = eng.dispatchBack(
                 BackSource.HARDWARE_OR_BT_KEY_BACK,
                 new RuntimeSnapshot(false, true, true, true, true, true, true, true),
-                1_600L, true);
+                1_450L, true);
         assertTrue(popDialog.action() == NavigationAction.DISMISS_COMPANION_DIALOG, "must dismiss dialog first");
 
         NavigationDecision popDrawer = eng.dispatchBack(

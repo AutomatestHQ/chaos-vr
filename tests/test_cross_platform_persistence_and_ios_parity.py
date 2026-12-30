@@ -77,6 +77,7 @@ class CrossPlatformPersistenceAndVrParityE2ETest(unittest.TestCase):
         # #101 Open-With ACTION_VIEW Direct-to-Cinema
         self.assertIn("CinemaMediaIntentAndFormatDetector.buildDirectCinemaLaunchPlan", main_kt)
         self.assertIn("handleIncomingViewIntent", main_kt)
+        self.assertIn("isSafeExternalFilePath", main_kt)
         # #102 Predictive Back + One UI edge swipe + Caliber floating exit toast (0 OS Toast.makeText)
         self.assertIn("OnBackInvokedCallback", main_kt)
         self.assertIn("ChaosVrBackNavigationEngine.isQualifyingInwardEdgeSwipe", main_kt)
@@ -93,12 +94,14 @@ class CrossPlatformPersistenceAndVrParityE2ETest(unittest.TestCase):
         self.assertIn("kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly", store_swift)
         self.assertIn("SecItemUpdate", store_swift)
         self.assertIn("errSecItemNotFound", store_swift)
+        self.assertIn("percentEncodedQueryItems", store_swift)
         self.assertIn("NSLock", store_swift)
         self.assertIn("CinemaPreferencesMirror", store_swift)
 
         ctrl_swift = (ROOT / "ios-player/ChaosVR/Companion/CompanionReconnectController.swift").read_text(encoding="utf-8")
         self.assertIn("NWPathMonitor", ctrl_swift)
         self.assertIn("deinit", ctrl_swift)
+        self.assertIn("wasOffline", ctrl_swift)
         self.assertIn("phase == .active", ctrl_swift)
         self.assertIn("usesInterfaceType(.cellular)", ctrl_swift)
         self.assertIn("usesInterfaceType(.wifi)", ctrl_swift)
@@ -116,7 +119,7 @@ class CrossPlatformPersistenceAndVrParityE2ETest(unittest.TestCase):
         self.assertIn("#version 320 es", shader)
         self.assertIn("SPDX-License-Identifier: MIT", shader)
         self.assertIn("in highp vec2 vUv;", shader)
-        self.assertIn("W8_MAX_DISPARITY_UV", shader)
+        self.assertIn("W8_MAX_DISPARITY_UV_96FOV", shader)
         self.assertIn("eyeLocalV < 0.06 || eyeLocalV > 0.94", shader)
 
         strings_xml = (ROOT / "app/src/main/res/values/strings.xml").read_text(encoding="utf-8")

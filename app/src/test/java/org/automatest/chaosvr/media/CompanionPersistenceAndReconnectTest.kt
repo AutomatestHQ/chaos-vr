@@ -150,18 +150,29 @@ class CompanionPersistenceAndReconnectTest {
         assertTrue(cellDecision.transportChanged)
         assertEquals(CompanionPersistencePolicy.NetworkTransport.CELLULAR, tracker.currentTransport())
 
+        // Routine RSSI / capability update on the SAME already-online transport must NEVER re-trigger fetches
+        assertEquals(
+            CompanionPersistencePolicy.NetworkReconnectAction.IGNORE_SAME_TRANSPORT,
+            tracker.onTransportChanged(CompanionPersistencePolicy.NetworkTransport.CELLULAR, true, 5_000L),
+        )
+
         // Brief OFFLINE drop followed by same CELLULAR within debounce window must still debounce
         assertEquals(
             CompanionPersistencePolicy.NetworkReconnectAction.IGNORE_OFFLINE,
-            tracker.onTransportChanged(CompanionPersistencePolicy.NetworkTransport.OFFLINE, true, 650L),
+            tracker.onTransportChanged(CompanionPersistencePolicy.NetworkTransport.OFFLINE, true, 5_100L),
         )
         assertEquals(
-            CompanionPersistencePolicy.NetworkReconnectAction.IGNORE_DEBOUNCED,
-            tracker.onTransportChanged(CompanionPersistencePolicy.NetworkTransport.CELLULAR, true, 750L),
+            CompanionPersistencePolicy.NetworkReconnectAction.FAILOVER_CELLULAR_TUNNEL,
+            tracker.onTransportChanged(CompanionPersistencePolicy.NetworkTransport.CELLULAR, true, 5_800L),
         )
 
+        // Server identity equality check prevents stale boot beacon from clobbering newly paired host
+        val otherCfg = CompanionPairingConfig("192.168.1.99", 8765, samplePin, sampleToken)
+        assertTrue(CompanionPersistencePolicy.isSameCompanionServer(otherCfg, otherCfg.copy(tunnelUrl = "https://t.example.org")))
+        assertFalse(CompanionPersistencePolicy.isSameCompanionServer(otherCfg, otherCfg.copy(host = "192.168.1.100")))
+
         // Genuine switch back to Wi-Fi past min window reconnects LAN/tunnel
-        val wifiDecision = tracker.recordTransition(CompanionPersistencePolicy.NetworkTransport.WIFI, true, 1_200L)
+        val wifiDecision = tracker.recordTransition(CompanionPersistencePolicy.NetworkTransport.WIFI, true, 6_500L)
         assertEquals(CompanionPersistencePolicy.NetworkReconnectAction.RECONNECT_LAN_OR_TUNNEL, wifiDecision.action)
         assertTrue(wifiDecision.transportChanged)
 

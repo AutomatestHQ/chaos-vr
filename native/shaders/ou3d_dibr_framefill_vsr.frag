@@ -11,21 +11,23 @@ uniform sampler2D uAsyncDepthTex;      // Depth-Anything-V2-Small (Apache-2.0) /
 uniform highp vec2 uSourceTexelSize;   // (1.0 / width, 1.0 / height)
 uniform highp vec2 uActiveCropV;       // (cropTopNorm, cropBottomNorm) from hysteresis letterbox detector
 uniform float uStereoDisparityMaxUv;   // Clamped <= 1.5 deg angular disparity (W8)
+uniform float uHfovDeg;                // Active cinema horizontal FoV in degrees (default 96.0)
 uniform float uConvergenceZ0;          // Zero-parallax screen plane (default 0.50)
 uniform int uFrameFillMode;            // 0 = Anamorphic Native, 1 = Smart Saliency Fill, 2 = Ambient Canvas
 uniform highp float uSaliencyPanX;     // Saliency-safe horizontal center offset clamped to zoom slack
 uniform float uRcasSharpness;          // Contrast-adaptive VSR sharpening [0.25..0.60]
 
-const float W8_MAX_DISPARITY_UV = 0.025; // Defensive W8 ceiling (<= 1.5 deg at >= 60 deg HFoV)
+const float W8_MAX_DISPARITY_DEG = 1.5;
+const float W8_MAX_DISPARITY_UV_96FOV = 0.015625; // 1.5 / 96.0
 
 float luma(vec3 c) {
     return dot(c, vec3(0.2126, 0.7152, 0.0722));
 }
 
-// Fast 5-tap cross Joint Bilateral Luma-Guided Depth Upsampler (10 fetches vs 18):
-// snaps low-res NPU depth to crisp 1080p/4K RGB silhouettes within 60/90 Hz mobile budget.
-float sampleGuidedDepth(highp vec2 uv) {
-    highp vec2 cUv = clamp(uv, vec2(0.001), vec2(0.999));
+// Fast 5-tap cross Joint Bilateral Luma-Guided Depth Upsampler (10 fetches):
+// snaps low-res NPU depth to crisp 1080p/4K RGB silhouettes while clamping inside active crop bounds.
+float sampleGuidedDepth(highp vec2 uv, highp float vMin, highp float vMax) {
+    highp vec2 cUv = vec2(clamp(uv.x, 0.001, 0.999), clamp(uv.y, vMin, vMax));
     float centerY = luma(texture(uVideoRgbTex, cUv).rgb);
     float centerD = texture(uAsyncDepthTex, cUv).r;
     highp float sumD = centerD;
@@ -39,7 +41,7 @@ float sampleGuidedDepth(highp vec2 uv) {
         vec2(0.0, stepXY.y)
     );
     for (int i = 0; i < 4; ++i) {
-        highp vec2 suv = clamp(cUv + offsets[i], vec2(0.001), vec2(0.999));
+        highp vec2 suv = vec2(clamp(cUv.x + offsets[i].x, 0.001, 0.999), clamp(cUv.y + offsets[i].y, vMin, vMax));
         float d = texture(uAsyncDepthTex, suv).r;
         float y = luma(texture(uVideoRgbTex, suv).rgb);
         highp float w = exp(-abs(y - centerY) * 18.0) * 0.65;
@@ -49,7 +51,7 @@ float sampleGuidedDepth(highp vec2 uv) {
     return float(sumD / max(sumW, 1e-4));
 }
 
-// Seam-safe edge-adaptive Super-Resolution + RCAS contrast-adaptive sharpening.
+// Seam-safe edge-adaptive Super-Resolution + RCAS contrast-adaptive sharpening (5 fetches).
 vec3 sampleSuperResRgb(highp vec2 uv, highp float vMin, highp float vMax) {
     highp vec2 clampedUv = vec2(clamp(uv.x, 0.001, 0.999), clamp(uv.y, vMin, vMax));
     vec3 c = texture(uVideoRgbTex, clampedUv).rgb;
@@ -75,6 +77,8 @@ void main() {
     eyeLocalV = clamp(eyeLocalV, epsV, 1.0 - epsV);
 
     // 2. Active Letterbox Crop & Cinema Frame-Fill Mapping
+    highp float cropMinV = uActiveCropV.x + epsV;
+    highp float cropMaxV = max(cropMinV, uActiveCropV.y - epsV);
     highp float cropSpan = max(uActiveCropV.y - uActiveCropV.x, 0.1);
     highp vec2 baseUv = vec2(vUv.x, mix(uActiveCropV.x, uActiveCropV.y, eyeLocalV));
     if (uFrameFillMode == 1) {
@@ -85,19 +89,23 @@ void main() {
         baseUv.x = clamp((vUv.x - 0.5) / zoom + 0.5 + safePan, 0.002, 0.998);
     } else if (uFrameFillMode == 2 && (eyeLocalV < 0.06 || eyeLocalV > 0.94)) {
         // Symmetrical per-eye Ambient Bleeding Canvas border glow (zero binocular rivalry)
-        highp vec2 glowUv = vec2(vUv.x, clamp(baseUv.y, uActiveCropV.x + epsV, uActiveCropV.y - epsV));
+        highp vec2 glowUv = vec2(vUv.x, clamp(baseUv.y, cropMinV, cropMaxV));
         vec3 glow = texture(uVideoRgbTex, glowUv).rgb;
         fragColor = vec4(glow * 0.28, 1.0);
         return;
     }
 
     // 3. Guided Depth + 2-Layer Foreground/Background Peel + Disocclusion Background Extrapolation
-    float safeDisparityUv = clamp(uStereoDisparityMaxUv, 0.0, W8_MAX_DISPARITY_UV);
-    float depthCenter = sampleGuidedDepth(baseUv);
+    // Defensive W8 angular disparity clamp: <= 1.5 deg for active HFoV (default 96 deg -> 0.015625 UV)
+    float activeHfov = (uHfovDeg > 1.0) ? uHfovDeg : 96.0;
+    float maxUvForFov = min(W8_MAX_DISPARITY_UV_96FOV, W8_MAX_DISPARITY_DEG / activeHfov);
+    float safeDisparityUv = clamp(uStereoDisparityMaxUv, 0.0, maxUvForFov);
+
+    // Total bounded texture fetches: 10 (bilateral) + 1..2 (disocclusion probe) + 5 (RCAS) = 16..17/px
+    float depthCenter = sampleGuidedDepth(baseUv, cropMinV, cropMaxV);
     highp float shift = eyeSign * 0.5 * safeDisparityUv * (depthCenter - uConvergenceZ0);
     highp vec2 warpedUv = vec2(clamp(baseUv.x + shift, 0.001, 0.999), baseUv.y);
 
-    // Direct depth lookups for disocclusion probe keep total fetches bounded (12 depth+RGB fetches/px)
     float depthWarped = texture(uAsyncDepthTex, warpedUv).r;
     float depthGrad = abs(depthWarped - depthCenter);
     if (depthGrad > 0.14 && depthWarped > depthCenter) {
@@ -113,6 +121,6 @@ void main() {
     float fswMask = smoothstep(0.0, fswMargin + 0.004, baseUv.x) * smoothstep(0.0, fswMargin + 0.004, 1.0 - baseUv.x);
 
     // 5. Seam-Clamped Super-Resolution Output
-    vec3 srRgb = sampleSuperResRgb(warpedUv, uActiveCropV.x + epsV, uActiveCropV.y - epsV);
+    vec3 srRgb = sampleSuperResRgb(warpedUv, cropMinV, cropMaxV);
     fragColor = vec4(srRgb * fswMask, 1.0);
 }

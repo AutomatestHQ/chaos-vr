@@ -126,6 +126,7 @@ class MainActivity : Activity() {
     private var edgeSwipeStartY: Float = 0f
     private var edgeSwipeTriggered: Boolean = false
     private val diagFlushScheduled = java.util.concurrent.atomic.AtomicBoolean(false)
+    private var lastProcessStateSummary: String? = null
 
     private val clearColdCrashCounterRunnable = Runnable {
         if (!isFinishing && !isDestroyed) {
@@ -852,7 +853,9 @@ class MainActivity : Activity() {
         refreshLocalLibraries()
         syncCinemaParamsToRenderer()
         syncOverlays()
-        handleIncomingViewIntent(intent)
+        if (savedInstanceState == null && (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0) {
+            handleIncomingViewIntent(intent)
+        }
     }
 
     override fun onNewIntent(intent: Intent?) {
@@ -3288,6 +3291,24 @@ class MainActivity : Activity() {
 
     // --- Wave CMC (#101): Native Android "Open with" Direct-to-Cinema Fast-Path ---
 
+    private fun isSafeExternalFilePath(rawPath: String): Boolean {
+        if (rawPath.isBlank() || rawPath.contains("..")) return false
+        return try {
+            val canonical = File(rawPath).canonicalPath
+            val privatePrefixes = listOfNotNull(
+                "/data/data/",
+                "/data/user/",
+                "/data/user_de/",
+                "/proc/",
+                applicationInfo?.dataDir?.let { File(it).canonicalPath.trimEnd('/') + "/" },
+                filesDir.canonicalPath.trimEnd('/') + "/",
+            )
+            privatePrefixes.none { canonical.startsWith(it) || canonical == it.trimEnd('/') }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     private fun handleIncomingViewIntent(incoming: Intent?) {
         if (incoming == null || incoming.action != Intent.ACTION_VIEW) return
         if (session.restTimer.mode != RestMode.ACTIVE) return
@@ -3295,21 +3316,37 @@ class MainActivity : Activity() {
         val scheme = uri.scheme?.lowercase() ?: return
         if (scheme != "content" && scheme != "file") return
         val rawPath = uri.path.orEmpty()
-        if (scheme == "file" && (rawPath.startsWith("/data/data/") || rawPath.startsWith("/data/user/") || rawPath.contains(".."))) {
-            return
-        }
         val mime = incoming.type
         try {
             ioPool.execute {
+                if (scheme == "file" && !isSafeExternalFilePath(rawPath)) {
+                    return@execute
+                }
                 val displayName = resolveDisplayName(uri)
                 val candidatePath = if (displayName.contains('.')) displayName else rawPath
                 if (!CinemaMediaIntentAndFormatDetector.isSupportedOpenWithCandidate(candidatePath, mime)) {
                     return@execute
                 }
+                var probedW = 1920
+                var probedH = 1080
+                val mmr = android.media.MediaMetadataRetriever()
+                try {
+                    mmr.setDataSource(this@MainActivity, uri)
+                    mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull()?.let { if (it > 0) probedW = it }
+                    mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull()?.let { if (it > 0) probedH = it }
+                } catch (_: Throwable) {
+                    // Best-effort probe; fall back to 1080p dimensions.
+                } finally {
+                    try {
+                        mmr.release()
+                    } catch (_: Throwable) {
+                        // Ignore release errors.
+                    }
+                }
                 val plan = CinemaMediaIntentAndFormatDetector.buildDirectCinemaLaunchPlan(
                     displayName = displayName,
-                    width = 1920,
-                    height = 1080,
+                    width = probedW,
+                    height = probedH,
                     audioChannelCount = 6,
                 )
                 val mappedStereo = when (plan.detectedLayout) {
@@ -3324,12 +3361,17 @@ class MainActivity : Activity() {
                 }
                 runOnUiThread {
                     if (isFinishing || isDestroyed || session.restTimer.mode != RestMode.ACTIVE) return@runOnUiThread
+                    if (session.parentDrawerOpen) {
+                        session.closeParentDrawerAndLock()
+                    }
                     val started = openPickedMovieUri(uri, displayName, stereoOverride = mappedStereo)
                     if (!started) return@runOnUiThread
                     if (plan.skipLobbyDirectToCinema) {
                         session.enterVrMode()
                         session.closeDiegeticMenu()
                         renderer.vrStereoMode = true
+                        renderer.cinemaImmersiveFullscreen =
+                            (plan.frameFillMode == CinemaMediaIntentAndFormatDetector.FrameFillMode.SMART_SALIENCY_SAFE_FULL_FILL)
                         renderer.requestWorldSwitch(session.activeWorld)
                         syncCinemaParamsToRenderer()
                         syncDeckStateToRenderer()
@@ -3378,11 +3420,15 @@ class MainActivity : Activity() {
 
     private fun dispatchNetworkCapabilitiesUpdate(caps: NetworkCapabilities?) {
         val nextTransport = when {
-            caps == null -> CompanionPersistencePolicy.NetworkTransport.OFFLINE
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> CompanionPersistencePolicy.NetworkTransport.WIFI
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> CompanionPersistencePolicy.NetworkTransport.CELLULAR
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> CompanionPersistencePolicy.NetworkTransport.ETHERNET
-            else -> CompanionPersistencePolicy.NetworkTransport.WIFI
+            caps == null || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ->
+                CompanionPersistencePolicy.NetworkTransport.OFFLINE
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ->
+                CompanionPersistencePolicy.NetworkTransport.WIFI
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ->
+                CompanionPersistencePolicy.NetworkTransport.CELLULAR
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ->
+                CompanionPersistencePolicy.NetworkTransport.ETHERNET
+            else -> CompanionPersistencePolicy.NetworkTransport.OTHER
         }
         val nowMs = SystemClock.elapsedRealtime()
         val decision = networkSwitchTracker.recordTransition(nextTransport, companionClient != null, nowMs)
@@ -3390,16 +3436,18 @@ class MainActivity : Activity() {
             CompanionPersistencePolicy.NetworkReconnectAction.FAILOVER_CELLULAR_TUNNEL -> {
                 companionCatalogCoordinator.onNetworkSwitch(
                     isCellular = true,
-                    transportChanged = decision.transportChanged,
+                    transportChanged = decision.transportChanged || decision.recoveredFromOffline,
                     nowElapsedMs = nowMs,
                 )
             }
             CompanionPersistencePolicy.NetworkReconnectAction.RECONNECT_LAN_OR_TUNNEL -> {
-                companionCatalogCoordinator.onNetworkSwitch(
-                    isCellular = false,
-                    transportChanged = decision.transportChanged,
-                    nowElapsedMs = nowMs,
-                )
+                if (nextTransport != CompanionPersistencePolicy.NetworkTransport.OTHER) {
+                    companionCatalogCoordinator.onNetworkSwitch(
+                        isCellular = false,
+                        transportChanged = decision.transportChanged || decision.recoveredFromOffline,
+                        nowElapsedMs = nowMs,
+                    )
+                }
             }
             else -> Unit
         }
@@ -3446,7 +3494,7 @@ class MainActivity : Activity() {
             session.parentDrawerOpen,
             session.diegeticMenuOpen,
             session.remotePlayActive,
-            ::moviePlayer.isInitialized && (moviePlayer.isPlaying() || session.cinemaPlaying),
+            session.cinemaActiveMediaKey != null || (::moviePlayer.isInitialized && (moviePlayer.isPlaying() || session.cinemaPlaying)),
             session.isVrMode,
         )
         val darkTheme = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) != Configuration.UI_MODE_NIGHT_NO
@@ -3602,7 +3650,10 @@ class MainActivity : Activity() {
                             )
                         }
                         if (maxTs > watermark || seenKeys.size != (diagPrefs.getStringSet(DIAG_KEY_EXIT_SEEN_IDS, emptySet())?.size ?: 0)) {
-                            val bounded = seenKeys.toList().takeLast(32).toSet()
+                            val bounded = seenKeys
+                                .sortedBy { it.substringBefore(':').toLongOrNull() ?: 0L }
+                                .takeLast(32)
+                                .toSet()
                             diagPrefs.edit()
                                 .putLong(DIAG_KEY_EXIT_WATERMARK_MS, maxTs)
                                 .putStringSet(DIAG_KEY_EXIT_SEEN_IDS, bounded)
@@ -3659,14 +3710,17 @@ class MainActivity : Activity() {
     private fun updateProcessStateBreadcrumb() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
         try {
-            val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return
             val payload = ChaosVrDiagnosticRingLogger.encodeProcessStateSummary(
                 session.activePillar.name,
                 session.activeWorld,
                 session.cinemaStereoMode.name,
                 session.cinemaAudioTrackLabel,
             )
+            val key = String(payload, Charsets.UTF_8)
+            if (key == lastProcessStateSummary) return
+            val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return
             am.setProcessStateSummary(payload)
+            lastProcessStateSummary = key
         } catch (_: Throwable) {
             // Non-fatal on restricted environments.
         }

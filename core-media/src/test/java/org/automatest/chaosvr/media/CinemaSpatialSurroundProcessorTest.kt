@@ -54,7 +54,10 @@ class CinemaSpatialSurroundProcessorTest {
 
         val speechBed = dsp.upmixStereoToCinema71(0.6f, 0.6f)
         assertEquals(8, speechBed.size)
-        assertTrue("Correlated dialogue locks to center", speechBed[2] > 0.50f)
+        assertTrue("Correlated dialogue locks to center", speechBed[2] > 0.35f)
+        // Unit correlated mono stays below limiter knee (no +4.66 dB premature clipping)
+        val monoUnit = dsp.processInterleavedFrame(floatArrayOf(0.75f, 0.75f))
+        assertTrue("Correlated speech stays cleanly under knee", abs(monoUnit.left) < 0.80f)
 
         // Feed wide stereo for >26ms so asymmetric Haas surround delay lines fill cleanly
         var lastWide = FloatArray(8)
@@ -65,8 +68,8 @@ class CinemaSpatialSurroundProcessorTest {
         assertTrue("Haas side surround R populated", abs(lastWide[5]) > 0.05f)
         assertTrue("Haas rear surround L populated", abs(lastWide[6]) > 0.05f)
         assertTrue("Haas rear surround R populated", abs(lastWide[7]) > 0.05f)
-        // Asymmetric taps must NOT cancel identically to zero on mono fold-down
-        assertTrue("Mono fold-down of surrounds remains non-zero", abs(lastWide[4] + lastWide[5]) > 0.01f)
+        // Opposite polarity on right surround provides true low-frequency stereo decorrelation
+        assertTrue("SR opposite polarity from SL for steady wide stereo", lastWide[4] * lastWide[5] < 0.0f)
     }
 
     @Test(expected = IllegalArgumentException::class)

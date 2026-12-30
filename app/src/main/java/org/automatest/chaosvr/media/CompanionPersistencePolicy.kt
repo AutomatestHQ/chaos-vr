@@ -9,8 +9,8 @@ package org.automatest.chaosvr.media
  *   APK update (`ACTION_MY_PACKAGE_REPLACED`), and device reboot (`ACTION_BOOT_COMPLETED`).
  * - Respects explicit `manualUnpaired == true` (never resurrects sealed owner asset).
  * - Preserves COPPA zero-egress: never performs any network I/O when unpaired or without relay URL.
- * - Atomically tracks and debounces Wi-Fi <-> 5G cellular `NetworkCallback` transitions (including
- *   transient `onLost` -> `onAvailable` flaps) while triggering immediate `CVRB1` failover.
+ * - Atomically tracks Wi-Fi <-> 5G cellular `NetworkCallback` transitions, ignoring routine
+ *   same-transport RSSI/link-bandwidth capability updates and unknown/VPN transports.
  */
 object CompanionPersistencePolicy {
     const val PREF_KEY_LAST_BOOT_VERIFIED_MS = "last_boot_verified_ms"
@@ -23,6 +23,7 @@ object CompanionPersistencePolicy {
         WIFI,
         CELLULAR,
         ETHERNET,
+        OTHER,
         OFFLINE,
     }
 
@@ -38,6 +39,7 @@ object CompanionPersistencePolicy {
         IGNORE_OFFLINE,
         IGNORE_DEBOUNCED,
         IGNORE_UNPAIRED,
+        IGNORE_SAME_TRANSPORT,
         RECONNECT_LAN_OR_TUNNEL,
         FAILOVER_CELLULAR_TUNNEL,
     }
@@ -46,6 +48,7 @@ object CompanionPersistencePolicy {
         val previousTransport: NetworkTransport,
         val nextTransport: NetworkTransport,
         val transportChanged: Boolean,
+        val recoveredFromOffline: Boolean,
         val action: NetworkReconnectAction,
     )
 
@@ -71,6 +74,14 @@ object CompanionPersistencePolicy {
     fun isSupportedLifecycleBroadcast(action: String?): Boolean =
         action == "android.intent.action.BOOT_COMPLETED" ||
             action == "android.intent.action.MY_PACKAGE_REPLACED"
+
+    fun isSameCompanionServer(a: CompanionPairingConfig?, b: CompanionPairingConfig?): Boolean {
+        if (a == null || b == null) return false
+        return a.host.equals(b.host, ignoreCase = true) &&
+            a.port == b.port &&
+            a.spkiPinHex.equals(b.spkiPinHex, ignoreCase = true) &&
+            a.token == b.token
+    }
 
     /**
      * Evaluates durability across reboot (`BOOT_COMPLETED`) and APK upgrade (`MY_PACKAGE_REPLACED`),
@@ -146,7 +157,8 @@ object CompanionPersistencePolicy {
 
     /**
      * Thread-safe atomic monotonic debouncer & transport classifier for Android `NetworkCallback`.
-     * Prevents TOCTOU races and prevents `OFFLINE` flaps from bypassing the debounce window.
+     * Ignores routine same-transport `onCapabilitiesChanged` RSSI updates (preventing beacon/LAN storms)
+     * and triggers only on genuine transport switches or `OFFLINE -> online` recovery.
      */
     class NetworkSwitchTracker(
         private val debounceMs: Long = NETWORK_SWITCH_DEBOUNCE_MS,
@@ -168,19 +180,24 @@ object CompanionPersistencePolicy {
             val prevOnline = lastNonOfflineTransport
             lastTransport = next
             if (next == NetworkTransport.OFFLINE) {
-                return TransitionDecision(prev, next, prev != next, NetworkReconnectAction.IGNORE_OFFLINE)
+                return TransitionDecision(prev, next, prev != next, false, NetworkReconnectAction.IGNORE_OFFLINE)
             }
+            val recoveredFromOffline = (prev == NetworkTransport.OFFLINE)
             val effectiveChanged = prevOnline != next
             lastNonOfflineTransport = next
             if (!hasPairedCompanion) {
-                return TransitionDecision(prev, next, effectiveChanged, NetworkReconnectAction.IGNORE_UNPAIRED)
+                return TransitionDecision(prev, next, effectiveChanged, recoveredFromOffline, NetworkReconnectAction.IGNORE_UNPAIRED)
+            }
+            // Routine RSSI / link-bandwidth update on the same already-online transport must NEVER re-trigger fetches.
+            if (!effectiveChanged && !recoveredFromOffline) {
+                return TransitionDecision(prev, next, false, false, NetworkReconnectAction.IGNORE_SAME_TRANSPORT)
             }
             val elapsed = nowElapsedMs - lastTriggerElapsedMs
-            if (!effectiveChanged && elapsed < debounceMs) {
-                return TransitionDecision(prev, next, false, NetworkReconnectAction.IGNORE_DEBOUNCED)
+            if (recoveredFromOffline && !effectiveChanged && elapsed < debounceMs) {
+                return TransitionDecision(prev, next, false, true, NetworkReconnectAction.IGNORE_DEBOUNCED)
             }
             if (effectiveChanged && prevOnline != NetworkTransport.OFFLINE && elapsed < (debounceMs / 2L)) {
-                return TransitionDecision(prev, next, true, NetworkReconnectAction.IGNORE_DEBOUNCED)
+                return TransitionDecision(prev, next, true, recoveredFromOffline, NetworkReconnectAction.IGNORE_DEBOUNCED)
             }
             lastTriggerElapsedMs = nowElapsedMs
             val action = if (next == NetworkTransport.CELLULAR) {
@@ -188,7 +205,7 @@ object CompanionPersistencePolicy {
             } else {
                 NetworkReconnectAction.RECONNECT_LAN_OR_TUNNEL
             }
-            return TransitionDecision(prev, next, effectiveChanged, action)
+            return TransitionDecision(prev, next, effectiveChanged, recoveredFromOffline, action)
         }
 
         fun onTransportChanged(

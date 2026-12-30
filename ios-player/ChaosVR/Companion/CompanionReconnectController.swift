@@ -83,6 +83,7 @@ public final class CompanionReconnectController: ObservableObject {
     }
 
     public func handleTransportTransition(_ next: CompanionNetworkTransport, now: Date = Date()) {
+        let wasOffline = (activeTransport == .offline)
         activeTransport = next
         guard let cfg = activeConfig else {
             preferTunnel = false
@@ -96,7 +97,7 @@ public final class CompanionReconnectController: ObservableObject {
         let changed = (next != lastNonOfflineTransport)
         lastNonOfflineTransport = next
         preferTunnel = (next == .cellular && cfg.tunnelUrl != nil)
-        if changed {
+        if changed || wasOffline {
             triggerReconnectIfAllowed(config: cfg, transport: next, now: now)
         }
     }

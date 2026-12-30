@@ -27,9 +27,12 @@ class VrDiagnosticBundleIngestorTest(unittest.TestCase):
     def test_detects_pii_leaks_and_rejects_oversize_or_non_dict(self) -> None:
         for leaky in (
             json.dumps({"sev": "ERROR", "msg": "pin=deadbeef&token=secret"}),
+            json.dumps({"sev": "ERROR", "msg": "url?password=hunter2"}),
+            json.dumps({"sev": "ERROR", "msg": "Authorization: CustomTok123"}),
             json.dumps({"sev": "ERROR", "msg": "user@example.org failed"}),
             json.dumps({"sev": "ERROR", "msg": "host 192.168.1.9:8765"}),
             json.dumps({"sev": "ERROR", "msg": "ipv6 ::ffff:192.0.2.1"}),
+            json.dumps({"sev": "ERROR", "msg": "ipv6 2001:db8::1:2:3"}),
             json.dumps({"sev": "ERROR", "msg": "/data/user/0/org.automatest.chaosvr/x"}),
         ):
             res = summarize_vr_diagnostic_jsonl(leaky)
