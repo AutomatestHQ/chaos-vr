@@ -134,4 +134,6 @@ Dependency DAG: `W1 <- W0`, `W2 <- W0 + W1`, `W3 <- W1 + W2`, `W4 <- W1`, `W5 <-
 
 ## Documentation & Ecosystem
 
+**For AI Agents:** [llms.txt](llms.txt) · [AGENTS.md](AGENTS.md) · [Automatest Docs Portal](https://docs.automatest.org/llms.txt)
+
 [Releases](https://github.com/AutomatestHQ/chaos-vr/releases) · [License](LICENSE) · [NOTICE.md](NOTICE.md) · [ChaosControl](https://github.com/AutomatestHQ/chaos-control) · [AutomatestHQ](https://github.com/AutomatestHQ) · [automatest.org](https://www.automatest.org/)
