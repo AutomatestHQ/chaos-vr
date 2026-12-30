@@ -12,6 +12,13 @@ Open-source **MIT** Android Cardboard & **iOS 17+ (`xtool` SwiftPM `.ipa`)** VR 
 
 > **Status:** Active CalVer releases (`1.<YYYYMMDD>.<INDEX>`) shipping zero-secret Android `.apk`, native **`xtool` iOS `.ipa`** (`ios-player/`, `DTPlatformName=iphoneos`, strict COPPA zero mic/camera/tracking), and deterministic **ROG Companion Baker** archives. Zero binary blobs, zero ML weights, zero Mojang/Minecraft IP, zero Apple `Xcode.xip`, and zero DRM bypass logic in this repository.
 
+## Live Demo (Android & iOS)
+
+| Android (OnePlus 13) | iOS (iPhone Simulator · xtool) |
+| :---: | :---: |
+| ![Chaos VR Android live demo on OnePlus 13](docs/media/android-demo.gif) | ![Chaos VR iOS live demo on iPhone Simulator](docs/media/ios-demo.gif) |
+| Live 120 Hz GLES 3.2 offline CAS worlds (`Voxel Bastion`, `Starlight Dome`, `Coral Lagoon`, `Emerald Canopy`) & CardoO VR Max stereoscopic pre-warp ([static preview](docs/media/android-preview.png)) | Native SwiftUI Caliber v2.1 + Voxel Emerald dashboard, ADR-007 & COPPA Safety Guard (`82 dBA`, `0 Mic/Cam`), acoustic presets & 20s Eye-Rest Sanctuary ([static preview](docs/media/ios-preview.png)) |
+
 ## Quick Start — Interactive Setup & Signing (Linux / macOS / Windows+WSL2)
 
 Run one command to interactively install the **ROG Companion Baker**, install or sign the **Chaos VR** Android APK (`adb install -r`), or sideload the SHA-256-verified iOS `.ipa` via **`xtool`** (`xtool auth && xtool install <ipa>` — **zero Apple `Xcode.xip` required**!):
