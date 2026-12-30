@@ -281,6 +281,36 @@ private extension Color {
     }
 }
 
+private struct CaliberStateChromeModifier: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var accessibilityReduceMotion
+    let kind: CaliberComponentKind
+    let state: CaliberComponentState
+    let darkTheme: Bool
+    let cornerRadius: CGFloat
+    let overrideFillHex: String?
+    let overrideTextHex: String?
+
+    @MainActor
+    func body(content: Content) -> some View {
+        let reduceMotion = accessibilityReduceMotion || CaliberVrMotion.reduceMotionEnabled
+        let style = kind.stateStyle(for: state, darkTheme: darkTheme, reduceMotion: reduceMotion)
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let strokeWidth = style.focusRingPt > 0 ? style.focusRingPt : 1.0
+        let fillHex = overrideFillHex ?? style.containerHex
+        let textHex = overrideTextHex ?? style.contentHex
+        let animation: Animation? = style.motionMs > 0
+            ? .easeInOut(duration: Double(style.motionMs) / 1000.0)
+            : nil
+        return content
+            .foregroundStyle(Color(caliberHex: textHex))
+            .background(shape.fill(Color(caliberHex: fillHex)))
+            .overlay(shape.stroke(Color(caliberHex: style.borderHex), lineWidth: strokeWidth))
+            .opacity(style.opacity)
+            .disabled(state == .disabled || state == .loading)
+            .animation(animation, value: state)
+    }
+}
+
 public extension View {
     /// Applies shared-element geometry morphing with 48pt minimum hit target guard.
     func caliberMatchedWorldCard(id: String, in namespace: Namespace.ID) -> some View {
@@ -298,21 +328,16 @@ public extension View {
         overrideFillHex: String? = nil,
         overrideTextHex: String? = nil
     ) -> some View {
-        let style = kind.stateStyle(for: state, darkTheme: darkTheme)
-        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        let strokeWidth = style.focusRingPt > 0 ? style.focusRingPt : 1.0
-        let fillHex = overrideFillHex ?? style.containerHex
-        let textHex = overrideTextHex ?? style.contentHex
-        let animation: Animation? = style.motionMs > 0
-            ? .easeInOut(duration: Double(style.motionMs) / 1000.0)
-            : nil
-        return self
-            .foregroundStyle(Color(caliberHex: textHex))
-            .background(shape.fill(Color(caliberHex: fillHex)))
-            .overlay(shape.stroke(Color(caliberHex: style.borderHex), lineWidth: strokeWidth))
-            .opacity(style.opacity)
-            .disabled(state == .disabled || state == .loading)
-            .animation(animation, value: state)
+        modifier(
+            CaliberStateChromeModifier(
+                kind: kind,
+                state: state,
+                darkTheme: darkTheme,
+                cornerRadius: cornerRadius,
+                overrideFillHex: overrideFillHex,
+                overrideTextHex: overrideTextHex
+            )
+        )
     }
 }
 
@@ -333,6 +358,7 @@ public struct CaliberActionButton: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var accessibilityReduceMotion
     @State private var isPulsing: Bool = false
+    @State private var pulseTask: Task<Void, Never>?
     public let title: String
     public let state: CaliberComponentState
     public let isPrimaryCta: Bool
@@ -353,13 +379,17 @@ public struct CaliberActionButton: View {
         let pulseAnim = CaliberVrMotion.confirmPulseAnimation(reduceMotion: reduceMotion)
         let usePrimaryFill = isPrimaryCta && state != .error && state != .disabled
         Button(action: {
+            pulseTask?.cancel()
             if !reduceMotion {
                 isPulsing = true
                 let resetDelayNs = UInt64(CaliberVrMotion.confirmPulseDurationMs(reduceMotion: false)) * 500_000
-                Task { @MainActor in
+                pulseTask = Task { @MainActor in
                     try? await Task.sleep(nanoseconds: resetDelayNs)
+                    guard !Task.isCancelled else { return }
                     isPulsing = false
                 }
+            } else {
+                isPulsing = false
             }
             action()
         }) {
@@ -380,6 +410,11 @@ public struct CaliberActionButton: View {
         )
         .scaleEffect(CaliberVrMotion.confirmPulseScale(pressed: isPulsing, reduceMotion: reduceMotion))
         .animation(pulseAnim, value: isPulsing)
+        .onDisappear {
+            pulseTask?.cancel()
+            pulseTask = nil
+            isPulsing = false
+        }
     }
 }
 
@@ -387,6 +422,7 @@ public struct CaliberActionButton: View {
 public struct CaliberCloseButton: View {
     @Environment(\.accessibilityReduceMotion) private var accessibilityReduceMotion
     @State private var isPulsing: Bool = false
+    @State private var pulseTask: Task<Void, Never>?
     public let accessibilityLabelText: String
     public let action: () -> Void
 
@@ -399,13 +435,17 @@ public struct CaliberCloseButton: View {
         let reduceMotion = accessibilityReduceMotion || CaliberVrMotion.reduceMotionEnabled
         let shape = RoundedRectangle(cornerRadius: 24, style: .continuous)
         Button(action: {
+            pulseTask?.cancel()
             if !reduceMotion {
                 isPulsing = true
                 let resetDelayNs = UInt64(CaliberVrMotion.confirmPulseDurationMs(reduceMotion: false)) * 500_000
-                Task { @MainActor in
+                pulseTask = Task { @MainActor in
                     try? await Task.sleep(nanoseconds: resetDelayNs)
+                    guard !Task.isCancelled else { return }
                     isPulsing = false
                 }
+            } else {
+                isPulsing = false
             }
             action()
         }) {
@@ -421,6 +461,11 @@ public struct CaliberCloseButton: View {
         .scaleEffect(CaliberVrMotion.confirmPulseScale(pressed: isPulsing, reduceMotion: reduceMotion))
         .animation(CaliberVrMotion.confirmPulseAnimation(reduceMotion: reduceMotion), value: isPulsing)
         .accessibilityLabel(accessibilityLabelText)
+        .onDisappear {
+            pulseTask?.cancel()
+            pulseTask = nil
+            isPulsing = false
+        }
     }
 }
 

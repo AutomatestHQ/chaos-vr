@@ -215,6 +215,28 @@ class CiGatesTest(unittest.TestCase):
             svg_findings = check_brand_palette.audit_repo(root)
             self.assertTrue(any("Zero-CLS" in f for f in svg_findings), svg_findings)
 
+            # Verify 8-digit ARGB / 0xFF hex bypasses, truncated path H, and manifest path traversal fail cleanly
+            self._seed_valid_brand_tree(root)
+            (root / "ArgbLeak.kt").write_text("const val X = 0xFF005596\nconst val Y = \"#FF06080D\"\n", encoding="utf-8")
+            (root / "docs/brand/brand-manifest.json").write_text(
+                json.dumps({
+                    "canonicalName": "Chaos VR",
+                    "adaptiveIconMetrics": {"safeZoneLimitDp": 31.0, "maxVertexRadiusDp": 29.03, "railToRingMoatDp": 3.9375},
+                    "files": {"../escape.txt": {"sha256": "0" * 64}},
+                }),
+                encoding="utf-8",
+            )
+            (root / "app/src/main/res/drawable/ic_launcher_monochrome.xml").write_text(
+                '<vector xmlns:android="http://schemas.android.com/apk/res/android" '
+                'android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">'
+                '<path android:fillColor="#0F172A" android:pathData="M44 44 H"/></vector>\n',
+                encoding="utf-8",
+            )
+            hardened = check_brand_palette.audit_repo(root)
+            self.assertTrue(any("ArgbLeak.kt" in f and "#005596" in f for f in hardened), hardened)
+            self.assertTrue(any("path traversal" in f for f in hardened), hardened)
+            self.assertTrue(any("H:truncated" in f for f in hardened), hardened)
+
     def test_brand_rejects_multicolor_opaque_overpaint_in_monochrome(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

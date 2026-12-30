@@ -54,7 +54,12 @@ jobs:
       - name: Preinstall Android SDK 35, NDK 27.2 & CMake 3.22.1 before CodeQL tracer
         if: matrix.language == 'java-kotlin'
         run: |
-          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT}}"
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [[ -z "${SDK_ROOT}" ]]; then
+            echo "ERROR: ANDROID_HOME / ANDROID_SDK_ROOT is not set" >&2
+            exit 1
+          fi
           yes | "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
           "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" \
             "platforms;android-35" \
@@ -77,12 +82,17 @@ jobs:
 
       - name: Compile Android Kotlin & Java modules under CodeQL tracer
         if: matrix.language == 'java-kotlin'
-        run: ./gradlew --no-daemon compileDebugKotlin compileDebugJavaWithJavac
+        run: >-
+          ./gradlew --no-daemon
+          -Pkotlin.compiler.execution.strategy=in-process
+          -Dkotlin.compiler.execution.strategy=in-process
+          compileDebugKotlin compileDebugJavaWithJavac
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
         with:
           category: "/language:${{ matrix.language }}"
+          upload: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
 
   codeql-swift:
     name: CodeQL SAST (swift)
@@ -114,6 +124,7 @@ jobs:
         uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
         with:
           category: "/language:swift"
+          upload: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
 
   supply-chain-and-spdx-gates:
     name: Supply-Chain, SPDX, LGPL FFmpeg & Zero-Blob Gates

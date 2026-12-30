@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 package org.automatest.chaosvr.ui.caliber
 
+import org.automatest.chaosvr.ui.OverlayLayoutPolicy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -263,12 +264,17 @@ class CaliberV21ParityAndManifestTest {
         val card = File("src/main/java/org/automatest/chaosvr/ui/WorldCardView.kt").readText()
         val parent = File("src/main/java/org/automatest/chaosvr/ui/ParentDrawerView.kt").readText()
 
+        assertTrue(OverlayLayoutPolicy.MIN_DISMISS_TOUCH_DP >= 48)
+        assertTrue(OverlayLayoutPolicy.PARENT_CLOSE_TOUCH_DP >= 48)
         assertTrue(hub.contains("CaliberVrMotion.ConfirmPulse.plan"))
         assertTrue(hub.contains("CaliberVrMotion.OpticalIconSwap.plan"))
         assertTrue(hub.contains("ValueAnimator.areAnimatorsEnabled()"))
+        assertTrue(hub.contains("override fun onDetachedFromWindow()"))
         assertTrue(card.contains("CaliberVrMotion.ConfirmPulse.plan"))
         assertTrue(card.contains("ValueAnimator.areAnimatorsEnabled()"))
+        assertTrue(card.contains("override fun onDetachedFromWindow()"))
         assertTrue(parent.contains("CaliberVrMotion.ConfirmPulse.plan"))
         assertTrue(parent.contains("ValueAnimator.areAnimatorsEnabled()"))
+        assertTrue(parent.contains("override fun onDetachedFromWindow()"))
     }
 }

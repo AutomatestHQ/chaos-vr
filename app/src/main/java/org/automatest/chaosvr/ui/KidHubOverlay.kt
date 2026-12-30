@@ -1542,6 +1542,8 @@ class KidHubOverlay(
     }
 
     private fun styleTab(view: TextView, active: Boolean) {
+        val prevActive = view.tag as? Boolean
+        view.tag = active
         view.setTextColor(Color.parseColor(if (active) "#FFFFFF" else "#CBD5E1"))
         view.background = roundCard(
             Color.parseColor(if (active) "#1E293B" else "#162033"),
@@ -1549,12 +1551,14 @@ class KidHubOverlay(
             20f,
             if (active) 2f else 1f,
         )
-        if (active) {
+        if (active && prevActive == false) {
             playOpticalIconSwap(view)
         }
     }
 
     private fun styleToggle(view: TextView, prefix: String, on: Boolean) {
+        val prevOn = view.tag as? Boolean
+        view.tag = on
         view.text = context.getString(
             R.string.hub_toggle_state_fmt,
             prefix,
@@ -1567,7 +1571,9 @@ class KidHubOverlay(
             20f,
             1f,
         )
-        playOpticalIconSwap(view)
+        if (prevOn != null && prevOn != on) {
+            playOpticalIconSwap(view)
+        }
     }
 
     private fun makeCloseBtn(a11yId: String, strokeHex: String, onClick: () -> Unit): TextView =
@@ -1622,6 +1628,13 @@ class KidHubOverlay(
                 onClick()
             }
         }
+    }
+
+    override fun onDetachedFromWindow() {
+        for (v in listOf(playVrBtn, lookTab, expTab, enjoyTab, consoleTab, sgsrBtn, interpBtn, reclineBtn, viewModeBtn)) {
+            v.animate().cancel()
+        }
+        super.onDetachedFromWindow()
     }
 
     private fun isReducedMotion(): Boolean = !ValueAnimator.areAnimatorsEnabled()

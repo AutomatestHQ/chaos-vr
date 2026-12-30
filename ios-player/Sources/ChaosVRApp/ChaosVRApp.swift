@@ -67,6 +67,7 @@ public struct ChaosVRRootView: View {
     @State private var restRemainingSeconds: Int = ChaosVrSafetyInvariants.restBreakDurationSeconds
     @State private var selectedAudioPreset: Int = 1
     @State private var isSwappingAudioIcon: Bool = false
+    @State private var swapIconTask: Task<Void, Never>?
 
     private let audioPresets = ["Stereo", "HRTF 5.1", "Cinema"]
     private let audioPresetGlyphs = ["speaker.wave.2", "headphones", "film"]
@@ -99,6 +100,8 @@ public struct ChaosVRRootView: View {
                 .navigationBarTitleDisplayMode(.inline)
                 #endif
             }
+            .disabled(showingRestSanctuary)
+            .accessibilityHidden(showingRestSanctuary)
             .dynamicTypeSize(.xSmall ... .accessibility3)
             .alert(
                 "Confirm Companion Pairing",
@@ -302,13 +305,23 @@ public struct ChaosVRRootView: View {
                     state: .default
                 )
                 .onChange(of: selectedAudioPreset) { _, _ in
-                    guard !reduceMotion else { return }
+                    swapIconTask?.cancel()
+                    guard !reduceMotion else {
+                        isSwappingAudioIcon = false
+                        return
+                    }
                     isSwappingAudioIcon = true
                     let swapNs = UInt64(CaliberVrMotion.opticalIconSwapDurationMs(reduceMotion: false)) * 500_000
-                    Task { @MainActor in
+                    swapIconTask = Task { @MainActor in
                         try? await Task.sleep(nanoseconds: swapNs)
+                        guard !Task.isCancelled else { return }
                         isSwappingAudioIcon = false
                     }
+                }
+                .onDisappear {
+                    swapIconTask?.cancel()
+                    swapIconTask = nil
+                    isSwappingAudioIcon = false
                 }
                 Text("Strict zero-telemetry playback. Keychain pairing survives kill, update, and reboot.")
                     .font(.caption)

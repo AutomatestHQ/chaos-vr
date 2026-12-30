@@ -202,7 +202,7 @@ class CaliberVrMotionAndComponentsTest {
             assertTrue(spec.maxPrimaryCtas in 0..1)
             assertEquals("#4ADE32", spec.accentHex)
             assertEquals("#1E293B", spec.surfaceL2Hex)
-            assertEquals(spec.kind, spec.states.values.first().let { spec.kind })
+            assertEquals(CaliberComponentState.entries.toSet(), spec.states.keys)
             val err = spec.states.getValue(CaliberComponentState.ERROR)
             assertEquals("#C4162A", err.containerHex)
             assertEquals("#64748B", err.borderHex)

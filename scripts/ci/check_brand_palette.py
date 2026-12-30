@@ -43,7 +43,7 @@ SCAN_EXTS = frozenset({
     ".h", ".hpp", ".cpp", ".c", ".kts", ".py", ".sh", ".json", ".properties",
 })
 SKIP_DIRS = frozenset({
-    ".git", ".gradle", "build", "build-host", "dist", ".cxx", "__pycache__",
+    ".git", ".gradle", "build", "build-host", "build-codeql-cpp", "dist", ".cxx", "__pycache__",
     "target", "allure-report", "allure-results", "execution-summary", "performanceReport",
 })
 BAN_DOC_FILES = frozenset({
@@ -58,12 +58,25 @@ BAN_DOC_FILES = frozenset({
     "app/src/test/java/org/automatest/chaosvr/ui/caliber/CaliberV21ParityAndManifestTest.kt",
 })
 
-HEX_RE = re.compile(r"#[0-9A-Fa-f]{6}\b")
+HEX_RE = re.compile(r"(?:#(?:[0-9A-Fa-f]{2})?|\b0[xX](?:[0-9A-Fa-f]{2})?)([0-9A-Fa-f]{6})\b")
 PATH_TOKEN_RE = re.compile(r"[A-Za-z]|[-+]?(?:\d*\.\d+|\d+)(?:[eE][-+]?\d+)?")
 ALLOWED_CMDS = frozenset("MLHVZ")
 FORBIDDEN_SVG_TAGS = frozenset({"text", "script", "foreignObject", "image", "style"})
 FORBIDDEN_URI_RE = re.compile(r"(?:https?://|url\s*\(|javascript:)", re.IGNORECASE)
 SVG_NS_RE = re.compile(r'xmlns="http://www\.w3\.org/2000/svg"')
+
+
+def _extract_rgb_hexes(text: str) -> set[str]:
+    return {f"#{m.group(1).upper()}" for m in HEX_RE.finditer(text)}
+
+
+def _should_skip(rel_parts: tuple[str, ...]) -> bool:
+    for idx, part in enumerate(rel_parts[:-1]):
+        if part == "build" and idx > 0 and rel_parts[0] == "scripts":
+            continue
+        if part in SKIP_DIRS:
+            return True
+    return False
 
 
 def _is_ban_doc(rel: str) -> bool:
@@ -91,9 +104,13 @@ def _parse_subpath_polygons(d_attr: str) -> tuple[list[list[tuple[float, float]]
                     cur_poly = []
             elif cmd not in ALLOWED_CMDS:
                 bad_cmds.add(cmd)
+            elif cmd in ("M", "L") and (i + 1 >= len(tokens) or tokens[i].isalpha() or tokens[i + 1].isalpha()):
+                bad_cmds.add(f"{cmd}:truncated")
+            elif cmd in ("H", "V") and (i >= len(tokens) or tokens[i].isalpha()):
+                bad_cmds.add(f"{cmd}:truncated")
             continue
         if cmd in ("M", "L"):
-            if i + 1 >= len(tokens):
+            if i + 1 >= len(tokens) or tokens[i].isalpha() or tokens[i + 1].isalpha():
                 bad_cmds.add(f"{cmd}:truncated")
                 break
             x, y = float(tokens[i]), float(tokens[i + 1])
@@ -107,11 +124,17 @@ def _parse_subpath_polygons(d_attr: str) -> tuple[list[list[tuple[float, float]]
                 cmd = "L"
             cur_poly.append((cx, cy))
         elif cmd == "H":
+            if i >= len(tokens) or tokens[i].isalpha():
+                bad_cmds.add("H:truncated")
+                break
             x = float(tokens[i])
             i += 1
             cx = x
             cur_poly.append((cx, cy))
         elif cmd == "V":
+            if i >= len(tokens) or tokens[i].isalpha():
+                bad_cmds.add("V:truncated")
+                break
             y = float(tokens[i])
             i += 1
             cy = y
@@ -156,7 +179,8 @@ def _segment_y_extrema_in_x_band(
 def _compute_rail_to_ring_moat_dp(
     tree: ET.Element,
     parent_map: dict[ET.Element, ET.Element],
-    scale_to_dp: float,
+    scale_x: float,
+    scale_y: float,
 ) -> tuple[float | None, str | None]:
     """Compute minimum vertical rail-to-ring moat (dp) between top/bottom rails and emerald ring."""
     top_rails: list[list[tuple[float, float]]] = []
@@ -172,8 +196,8 @@ def _compute_rail_to_ring_moat_dp(
         transformed = [
             [
                 (
-                    _apply_group_chain(elem, parent_map, px, py)[0] * scale_to_dp,
-                    _apply_group_chain(elem, parent_map, px, py)[1] * scale_to_dp,
+                    _apply_group_chain(elem, parent_map, px, py)[0] * scale_x,
+                    _apply_group_chain(elem, parent_map, px, py)[1] * scale_y,
                 )
                 for px, py in poly
             ]
@@ -202,6 +226,8 @@ def _compute_rail_to_ring_moat_dp(
     bot_xs = [p[0] for p in ring if abs(p[1] - ring_bot_y) <= 1e-4]
     top_x_min, top_x_max = min(top_xs), max(top_xs)
     bot_x_min, bot_x_max = min(bot_xs), max(bot_xs)
+    if top_x_max - top_x_min <= 1e-4 or bot_x_max - bot_x_min <= 1e-4:
+        return None, "degenerate ring flat edge width for rail-to-ring moat calculation"
 
     top_rail_max_ys: list[float] = []
     for rail in top_rails:
@@ -223,47 +249,8 @@ def _compute_rail_to_ring_moat_dp(
 
 
 def _parse_path_vertices(d_attr: str) -> tuple[list[tuple[float, float]], set[str]]:
-    tokens = PATH_TOKEN_RE.findall(d_attr)
-    bad_cmds: set[str] = set()
-    pts: list[tuple[float, float]] = []
-    i = 0
-    cmd = ""
-    cx, cy = 0.0, 0.0
-    sx, sy = 0.0, 0.0
-    while i < len(tokens):
-        tok = tokens[i]
-        if tok.isalpha():
-            cmd = tok
-            i += 1
-            if cmd == "Z":
-                cx, cy = sx, sy
-            elif cmd not in ALLOWED_CMDS:
-                bad_cmds.add(cmd)
-            continue
-        if cmd in ("M", "L"):
-            if i + 1 >= len(tokens):
-                bad_cmds.add(f"{cmd}:truncated")
-                break
-            x, y = float(tokens[i]), float(tokens[i + 1])
-            i += 2
-            cx, cy = x, y
-            if cmd == "M":
-                sx, sy = x, y
-                cmd = "L"
-            pts.append((cx, cy))
-        elif cmd == "H":
-            x = float(tokens[i])
-            i += 1
-            cx = x
-            pts.append((cx, cy))
-        elif cmd == "V":
-            y = float(tokens[i])
-            i += 1
-            cy = y
-            pts.append((cx, cy))
-        else:
-            bad_cmds.add(cmd or "?")
-            i += 1
+    subpaths, bad_cmds = _parse_subpath_polygons(d_attr)
+    pts = [pt for poly in subpaths for pt in poly]
     return pts, bad_cmds
 
 
@@ -300,21 +287,26 @@ def audit_repo(root: Path) -> list[str]:
     findings: list[str] = []
 
     # 1. Scan active files for forbidden hexes and WCAG 2.2 SC 1.4.11 framing on #C4162A
+    root_resolved = root.resolve()
     for path in sorted(root.rglob("*")):
         if not path.is_file():
             continue
-        if any(part in SKIP_DIRS for part in path.relative_to(root).parts):
+        rel_parts = path.relative_to(root).parts
+        if _should_skip(rel_parts):
             continue
         if path.suffix.lower() not in SCAN_EXTS:
             continue
         rel = path.relative_to(root).as_posix()
+        if path.is_symlink():
+            findings.append(f"{rel}: symlink rejected in brand palette scan")
+            continue
         if _is_ban_doc(rel):
             continue
         try:
             text = path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue
-        colors = {m.group(0).upper() for m in HEX_RE.finditer(text)}
+        colors = _extract_rgb_hexes(text)
         bad = sorted(colors & FORBIDDEN_HEXES)
         if bad:
             findings.append(f"{rel}: forbidden palette hex(es) found: {', '.join(bad)}")
@@ -373,8 +365,12 @@ def audit_repo(root: Path) -> list[str]:
         parent_map = {child: parent for parent in tree.iter() for child in parent}
         vw = float(tree.attrib.get(f"{ANDROID_NS}viewportWidth", "108"))
         vh = float(tree.attrib.get(f"{ANDROID_NS}viewportHeight", "108"))
+        if vw <= 0.0 or vh <= 0.0:
+            findings.append(f"{icon_name}: viewportWidth/viewportHeight must be > 0 (got {vw}x{vh})")
+            continue
         cx0, cy0 = vw / 2.0, vh / 2.0
-        scale_to_dp = 108.0 / vw
+        scale_x = 108.0 / vw
+        scale_y = 108.0 / vh
         max_r = 0.0
         for elem in tree.iter():
             if elem.tag.rsplit("}", 1)[-1] != "path":
@@ -385,7 +381,7 @@ def audit_repo(root: Path) -> list[str]:
                 findings.append(f"{icon_name}: non-MLHVZ path command(s): {sorted(bad_cmds)}")
             for px, py in pts:
                 tx, ty = _apply_group_chain(elem, parent_map, px, py)
-                r_dp = math.hypot((tx - cx0) * scale_to_dp, (ty - cy0) * scale_to_dp)
+                r_dp = math.hypot((tx - cx0) * scale_x, (ty - cy0) * scale_y)
                 if r_dp > max_r:
                     max_r = r_dp
         if max_r == 0.0:
@@ -395,7 +391,7 @@ def audit_repo(root: Path) -> list[str]:
                 f"{icon_name}: vertex radius {max_r:.2f}dp exceeds caliber-v1 cap {MAX_ADAPTIVE_VERTEX_RADIUS_DP:.2f}dp"
             )
         if require_emerald:
-            moat_dp, moat_err = _compute_rail_to_ring_moat_dp(tree, parent_map, scale_to_dp)
+            moat_dp, moat_err = _compute_rail_to_ring_moat_dp(tree, parent_map, scale_x, scale_y)
             if moat_err is not None:
                 findings.append(f"{icon_name}: {moat_err}")
             elif moat_dp is not None and moat_dp < MIN_RAIL_TO_RING_MOAT_DP - 1e-6:
@@ -452,11 +448,26 @@ def audit_repo(root: Path) -> list[str]:
                     f"docs/brand/brand-manifest.json: railToRingMoatDp below {MIN_RAIL_TO_RING_MOAT_DP:.4f}dp"
                 )
             for rel_file, meta in (manifest.get("files") or {}).items():
-                target = root / rel_file
-                if not target.is_file():
+                rel_p = Path(rel_file)
+                if rel_p.is_absolute() or ".." in rel_p.parts:
+                    findings.append(f"docs/brand/brand-manifest.json: path traversal rejected for {rel_file}")
+                    continue
+                target = root / rel_p
+                if target.is_symlink():
+                    findings.append(f"docs/brand/brand-manifest.json: symlink asset rejected for {rel_file}")
+                    continue
+                try:
+                    resolved = target.resolve(strict=True)
+                except OSError:
                     findings.append(f"docs/brand/brand-manifest.json: missing listed asset {rel_file}")
                     continue
-                actual_sha = hashlib.sha256(target.read_bytes()).hexdigest()
+                if not resolved.is_relative_to(root_resolved):
+                    findings.append(f"docs/brand/brand-manifest.json: escaped root rejected for {rel_file}")
+                    continue
+                if not resolved.is_file():
+                    findings.append(f"docs/brand/brand-manifest.json: missing listed asset {rel_file}")
+                    continue
+                actual_sha = hashlib.sha256(resolved.read_bytes()).hexdigest()
                 if meta.get("sha256") != actual_sha:
                     findings.append(f"docs/brand/brand-manifest.json: sha256 mismatch for {rel_file}")
 

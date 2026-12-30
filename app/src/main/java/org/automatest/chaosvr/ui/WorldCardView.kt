@@ -39,6 +39,8 @@ class WorldCardView(
         color = Color.rgb(226, 232, 240)
         textSize = 11f * density
     }
+    private var cachedGradientHeight: Int = -1
+    private var cachedBgGradient: LinearGradient? = null
     private val cardRect = RectF()
     private val iconPath = Path()
 
@@ -60,6 +62,11 @@ class WorldCardView(
             playConfirmPulse()
             onSelected(theme)
         }
+    }
+
+    override fun onDetachedFromWindow() {
+        animate().cancel()
+        super.onDetachedFromWindow()
     }
 
     private fun playConfirmPulse() {
@@ -111,7 +118,11 @@ class WorldCardView(
             (theme.cardAccent.b * 255).toInt().coerceIn(0, 255),
         )
 
-        bgPaint.shader = LinearGradient(0f, cardRect.top, 0f, cardRect.bottom, topCol, botCol, Shader.TileMode.CLAMP)
+        if (cachedBgGradient == null || cachedGradientHeight != height) {
+            cachedGradientHeight = height
+            cachedBgGradient = LinearGradient(0f, cardRect.top, 0f, cardRect.bottom, topCol, botCol, Shader.TileMode.CLAMP)
+        }
+        bgPaint.shader = cachedBgGradient
         canvas.drawRoundRect(cardRect, cornerPx, cornerPx, bgPaint)
 
         // Playful horizon band

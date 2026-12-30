@@ -9,7 +9,7 @@ import kotlin.math.min
  */
 object OverlayLayoutPolicy {
     const val CINEMA_SCROLL_MAX_VIEWPORT_FRACTION = 0.28f
-    const val MIN_DISMISS_TOUCH_DP = 40
+    const val MIN_DISMISS_TOUCH_DP = 48
     const val PARENT_CLOSE_TOUCH_DP = 48
 
     fun computeCinemaScrollMaxHeightPx(

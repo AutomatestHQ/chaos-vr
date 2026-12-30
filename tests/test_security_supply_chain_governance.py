@@ -35,6 +35,7 @@ class SecuritySupplyChainGovernanceTest(unittest.TestCase):
             "    strategy:\n      matrix:\n        language: [actions, python, cpp, java-kotlin, swift]\n"
             "    steps:\n"
             "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n"
+            "        with:\n          persist-credentials: false\n"
             "      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c\n"
             "      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c\n",
             encoding="utf-8",
@@ -52,12 +53,61 @@ class SecuritySupplyChainGovernanceTest(unittest.TestCase):
             self.assertEqual(check_supply_chain_governance.audit_repo(root), [])
 
             (root / ".github/workflows/bad.yml").write_text(
-                "name: Bad\njobs:\n  j:\n    steps:\n      - uses: actions/checkout@v4\n",
+                "name: Bad\npermissions: write-all\njobs:\n  j:\n    steps:\n"
+                "      - { uses: actions/checkout@v4 }\n"
+                "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n",
                 encoding="utf-8",
             )
             findings = check_supply_chain_governance.audit_repo(root)
             self.assertTrue(any("40-hex commit SHA" in f for f in findings), findings)
-            self.assertTrue(any("permissions" in f for f in findings), findings)
+            self.assertTrue(any("write-all" in f for f in findings), findings)
+            self.assertTrue(any("persist-credentials: false" in f for f in findings), findings)
+
+    def test_rejects_commented_codeql_config_and_spdx_or_nested_target_bypass(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._seed_valid_github(root)
+
+            # Reversed key order in dependabot.yml (directory before package-ecosystem) still parses cleanly
+            dep = root / ".github/dependabot.yml"
+            dep.write_text(
+                "version: 2\nupdates:\n"
+                "  - directory: /\n    package-ecosystem: gradle\n    schedule:\n      interval: weekly\n"
+                "  - directory: /\n    package-ecosystem: github-actions\n    schedule:\n      interval: weekly\n"
+                "  - directory: /ios-player\n    package-ecosystem: swift\n    schedule:\n      interval: weekly\n"
+                "  - directory: /e2e-shaft\n    package-ecosystem: maven\n    schedule:\n      interval: weekly\n"
+                "  - directory: /tools/rog-baker\n    package-ecosystem: pip\n    schedule:\n      interval: weekly\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(check_supply_chain_governance.audit_dependabot(root), [])
+
+            # Commented-out CodeQL language & security-events must NOT satisfy gate
+            (root / ".github/workflows/security.yml").write_text(
+                "name: Security\npermissions:\n  contents: read\njobs:\n  codeql:\n"
+                "    # permissions:\n    #   security-events: write\n"
+                "    strategy:\n      matrix:\n        language: [actions, python, java-kotlin, swift]\n"
+                "        # - cpp\n"
+                "    steps:\n"
+                "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n"
+                "        with:\n          persist-credentials: false\n"
+                "      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c\n"
+                "      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c\n",
+                encoding="utf-8",
+            )
+            wf_findings = check_supply_chain_governance.audit_workflows(root)
+            self.assertTrue(any("security-events: write" in f for f in wf_findings), wf_findings)
+            self.assertTrue(any("'cpp'" in f for f in wf_findings), wf_findings)
+
+            # Compound SPDX license bypass & nested src/.../target/ directory must NOT bypass SPDX gate
+            nested = root / "app/src/main/java/org/automatest/target/Evil.kt"
+            nested.parent.mkdir(parents=True)
+            nested.write_text(
+                "// SPDX-License-Identifier: MIT OR GPL-3.0-only\nval flag = \"--enable-gpl\"\n",
+                encoding="utf-8",
+            )
+            spdx_findings = check_cleanroom_spdx.audit_repo(root)
+            self.assertTrue(any("Evil.kt: missing SPDX-License-Identifier: MIT" in f for f in spdx_findings), spdx_findings)
+            self.assertTrue(any("Evil.kt: forbidden pattern (GPL/nonfree" in f for f in spdx_findings), spdx_findings)
 
     def test_rejects_missing_dependabot_ecosystem_and_missing_codeql_language(self) -> None:
         with tempfile.TemporaryDirectory() as td:

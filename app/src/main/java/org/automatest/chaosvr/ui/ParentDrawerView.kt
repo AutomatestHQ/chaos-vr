@@ -329,7 +329,8 @@ class ParentDrawerView(
         gravity = Gravity.CENTER
         setTextColor(Color.parseColor("#FFFFFF"))
         setPadding((16f * density).toInt(), (9f * density).toInt(), (16f * density).toInt(), (9f * density).toInt())
-        minWidth = (44f * density).toInt()
+        minWidth = (48f * density).toInt()
+        minHeight = (48f * density).toInt()
         background = GradientDrawable().apply {
             setColor(Color.parseColor(fillHex))
             cornerRadius = 16f * density
@@ -339,6 +340,14 @@ class ParentDrawerView(
             playConfirmPulse(this)
             onClick()
         }
+    }
+
+    override fun onDetachedFromWindow() {
+        exitVrBtn.animate().cancel()
+        gazeRecenterBtn.animate().cancel()
+        remotePlayWhitelistBtn.animate().cancel()
+        capButtons.values.forEach { it.animate().cancel() }
+        super.onDetachedFromWindow()
     }
 
     private fun playConfirmPulse(view: View) {
