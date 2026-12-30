@@ -1,0 +1,252 @@
+# SPDX-License-Identifier: MIT
+name: Chaos VR Zero-Secret iOS .ipa & Baker Release
+
+on:
+  schedule:
+    - cron: "15 1 * * *"
+  workflow_dispatch:
+    inputs:
+      prerelease:
+        description: "Mark release as prerelease"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-ios-ipa-chaos-vr
+  cancel-in-progress: false
+
+jobs:
+  prepare-linux-assets:
+    name: Derive CalVer, Verify Gates & Package ROG Companion Baker
+    if: github.event_name == 'schedule' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+      target_sha: ${{ steps.ver.outputs.target_sha }}
+      cf_bundle_version: ${{ steps.ver.outputs.cf_bundle_version }}
+    steps:
+      - name: Checkout repository (full history)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Run Chaos VR Linux Governance Gates & Package Deterministic Baker Zip
+        id: ver
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/check_brand_palette.py
+          python3 scripts/ci/check_cleanroom_spdx.py
+          python3 scripts/ci/check_lgpl_ffmpeg_audit.py
+          python3 scripts/ci/check_coppa_zero_egress.py
+          python3 scripts/ci/check_ios_xtool_package.py
+          python3 scripts/ci/verify_cas_manifest.py
+
+          STAGE_DIR="$RUNNER_TEMP/vr-release"
+          rm -rf "$STAGE_DIR"
+          mkdir -p "$STAGE_DIR"
+          META_JSON="$(python3 - "$STAGE_DIR" <<'PY'
+          import json, sys
+          from pathlib import Path
+
+          stage = Path(sys.argv[1])
+          sys.path.insert(0, "tools/rog-baker")
+          sys.path.insert(0, "scripts/release")
+          from chaos_vr_baker import version_resolver
+          import build_v1_release
+
+          meta = version_resolver.derive_from_git(Path.cwd(), major=1)
+          ver = str(meta["version"])
+          (stage / "RELEASE_META.json").write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+          build_v1_release.build_deterministic_baker_zip(
+              Path("tools/rog-baker"),
+              stage / f"chaos-vr-rog-baker-v{ver}.zip",
+              version=ver,
+              release_meta=meta,
+          )
+          print(json.dumps(meta))
+          PY
+          )"
+          VERSION="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["version"])' "$META_JSON")"
+          TARGET_SHA="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["commit_sha"])' "$META_JSON")"
+          CF_VER="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["android_version_code"])' "$META_JSON")"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "target_sha=${TARGET_SHA}" >> "$GITHUB_OUTPUT"
+          echo "cf_bundle_version=${CF_VER}" >> "$GITHUB_OUTPUT"
+          echo "stage_dir=${STAGE_DIR}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Linux Baker & RELEASE_META artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: vr-release-linux-assets
+          path: |
+            ${{ steps.ver.outputs.stage_dir }}/*.zip
+            ${{ steps.ver.outputs.stage_dir }}/RELEASE_META.json
+          retention-days: 3
+
+  build-ios-ipa:
+    name: Build Zero-Secret Unsigned iOS .ipa via xtool (macos-15)
+    needs: prepare-linux-assets
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: Checkout exact release commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare-linux-assets.outputs.target_sha }}
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install SHA-256-pinned xtool v1.27.0 (zero Apple secrets)
+        run: |
+          set -euo pipefail
+          XTOOL_VER="1.27.0"
+          XTOOL_SHA256="cdb817bb7cb68dc625c077373ade66ba9e8b19bf42c511d82494a67de12091b3"
+          XTOOL_DIR="$RUNNER_TEMP/xtool-bin"
+          mkdir -p "$XTOOL_DIR"
+          curl -fsSL -o "$XTOOL_DIR/xtool.app.zip" \
+            "https://github.com/xtool-org/xtool/releases/download/${XTOOL_VER}/xtool.app.zip"
+          echo "${XTOOL_SHA256}  $XTOOL_DIR/xtool.app.zip" | shasum -a 256 -c -
+          ditto -xk "$XTOOL_DIR/xtool.app.zip" "$XTOOL_DIR"
+          chmod +x "$XTOOL_DIR/xtool.app/Contents/Resources/bin/xtool"
+          echo "$XTOOL_DIR/xtool.app/Contents/Resources/bin" >> "$GITHUB_PATH"
+
+      - name: Stamp CalVer, run swift test, build & verify unsigned .ipa
+        id: ipa
+        env:
+          CALVER: ${{ needs.prepare-linux-assets.outputs.version }}
+          CF_VER: ${{ needs.prepare-linux-assets.outputs.cf_bundle_version }}
+        run: |
+          set -euo pipefail
+          python3 scripts/release/stamp_ios_plist.py \
+            --plist ios-player/Support/Info.xtool.plist \
+            --version "$CALVER"
+          (
+            cd ios-player
+            swift test
+            xtool dev build -c release --ipa
+          )
+          OUT_DIR="$RUNNER_TEMP/ios-release"
+          mkdir -p "$OUT_DIR"
+          IPA_OUT="$OUT_DIR/chaos-vr-v${CALVER}-ios-unsigned.ipa"
+          cp "ios-player/xtool/ChaosVRApp.ipa" "$IPA_OUT"
+          echo "ipa_path=${IPA_OUT}" >> "$GITHUB_OUTPUT"
+          unzip -l "$IPA_OUT"
+          python3 - "$IPA_OUT" "$CALVER" "$CF_VER" <<'PY'
+          import plistlib, re, sys, zipfile
+
+          BANNED_COPPA = {
+              "NSMicrophoneUsageDescription",
+              "NSCameraUsageDescription",
+              "NSUserTrackingUsageDescription",
+              "NSLocationWhenInUseUsageDescription",
+              "NSLocationAlwaysUsageDescription",
+              "NSLocationAlwaysAndWhenInUseUsageDescription",
+              "NSContactsUsageDescription",
+              "NSPhotoLibraryUsageDescription",
+              "NSPhotoLibraryAddUsageDescription",
+              "NSBluetoothAlwaysUsageDescription",
+              "NSCalendarsUsageDescription",
+          }
+          ipa_path, expected_ver, expected_cf_ver = sys.argv[1], sys.argv[2], sys.argv[3]
+          with zipfile.ZipFile(ipa_path, "r") as zf:
+              names = set(zf.namelist())
+              assert "Payload/ChaosVRApp.app/Info.plist" in names
+              assert "Payload/ChaosVRApp.app/ChaosVRApp" in names
+              binary_magic = zf.read("Payload/ChaosVRApp.app/ChaosVRApp")[:4]
+              assert binary_magic in (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe"), f"Unexpected Mach-O magic: {binary_magic!r}"
+              info = plistlib.loads(zf.read("Payload/ChaosVRApp.app/Info.plist"))
+              assert info.get("DTPlatformName") == "iphoneos", info.get("DTPlatformName")
+              assert info.get("CFBundleIdentifier") == "org.automatest.chaosvr"
+              assert info.get("CFBundleDisplayName") == "Chaos VR"
+              assert info.get("CFBundleExecutable") == "ChaosVRApp"
+              assert info.get("CADisableMinimumFrameDurationOnPhone") is True
+              assert info.get("CFBundleShortVersionString") == expected_ver
+              assert str(info.get("CFBundleVersion")) == expected_cf_ver
+              ats = info.get("NSAppTransportSecurity") or {}
+              assert ats.get("NSAllowsArbitraryLoads") is False
+              assert ats.get("NSAllowsArbitraryLoadsInWebContent") is not True
+              assert ats.get("NSAllowsArbitraryLoadsForMedia") is not True
+              for dom, cfg in (ats.get("NSExceptionDomains") or {}).items():
+                  assert not (isinstance(cfg, dict) and (cfg.get("NSExceptionAllowsInsecureHTTPLoads") or cfg.get("NSTemporaryExceptionAllowsInsecureHTTPLoads"))), (dom, cfg)
+              assert not (BANNED_COPPA & set(info.keys()))
+              assert not re.search(r"\$\([^)]+\)", str(info))
+          PY
+
+      - name: Upload verified unsigned .ipa artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: vr-release-ios-ipa
+          path: ${{ steps.ipa.outputs.ipa_path }}
+          retention-days: 3
+
+  publish-release:
+    name: Compute SHA256SUMS.txt & Publish Release (Idempotent)
+    needs: [prepare-linux-assets, build-ios-ipa]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download Linux Baker & metadata assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: vr-release-linux-assets
+          path: ${{ runner.temp }}/publish-stage
+
+      - name: Download iOS unsigned .ipa asset
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: vr-release-ios-ipa
+          path: ${{ runner.temp }}/publish-stage
+
+      - name: Compute sorted SHA256SUMS.txt and publish GitHub Release (skip if tag already exists)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare-linux-assets.outputs.tag }}
+          TARGET_SHA: ${{ needs.prepare-linux-assets.outputs.target_sha }}
+          STAGE_DIR: ${{ runner.temp }}/publish-stage
+          IS_PRERELEASE: ${{ inputs.prerelease == true }}
+        run: |
+          set -euo pipefail
+          (
+            cd "$STAGE_DIR"
+            export LC_ALL=C
+            mapfile -t ASSETS < <(printf '%s\n' *.zip *.ipa RELEASE_META.json | sort)
+            sha256sum "${ASSETS[@]}" > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+          if VIEW_ERR="$(gh release view "$TAG" 2>&1 >/dev/null)"; then
+            echo "Release $TAG already exists; skipping duplicate publish."
+            exit 0
+          elif ! printf '%s\n' "$VIEW_ERR" | grep -qi "release not found"; then
+            echo "Unexpected error checking existing release $TAG: $VIEW_ERR" >&2
+            exit 1
+          fi
+          EXTRA=()
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            EXTRA+=("--prerelease")
+          fi
+          gh release create "$TAG" "$STAGE_DIR"/* \
+            --target "$TARGET_SHA" \
+            --title "Chaos VR ${TAG}" \
+            --generate-notes \
+            "${EXTRA[@]}"

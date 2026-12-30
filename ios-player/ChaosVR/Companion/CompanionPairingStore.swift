@@ -47,7 +47,20 @@ public struct CompanionPairingConfig: Equatable, Codable, Sendable {
             items.append(URLQueryItem(name: "relay", value: relay))
         }
         comps.queryItems = items
+        if let encodedQuery = comps.percentEncodedQuery {
+            comps.percentEncodedQuery = encodedQuery.replacingOccurrences(of: "+", with: "%2B")
+        }
         return comps.string ?? ""
+    }
+
+    private static func containsControlChars(_ raw: String) -> Bool {
+        for scalar in raw.unicodeScalars {
+            let v = scalar.value
+            if v < 32 || (v >= 0x7F && v <= 0x9F) || v == 0x2028 || v == 0x2029 {
+                return true
+            }
+        }
+        return false
     }
 
     public static func validateHttpsOrigin(_ raw: String?) -> String? {
@@ -78,7 +91,8 @@ public struct CompanionPairingConfig: Equatable, Codable, Sendable {
         } else {
             portSuffix = ""
         }
-        return "https://\(host.lowercased())\(portSuffix)"
+        let hostOut = host.contains(":") && !host.hasPrefix("[") ? "[\(host.lowercased())]" : host.lowercased()
+        return "https://\(hostOut)\(portSuffix)"
     }
 
     public static func parsePairingUri(_ raw: String) -> CompanionPairingConfig? {
@@ -90,27 +104,35 @@ public struct CompanionPairingConfig: Equatable, Codable, Sendable {
         else { return nil }
         var map: [String: String] = [:]
         for item in items {
-            let decodedName = item.name.replacingOccurrences(of: "+", with: "%20").removingPercentEncoding ?? item.name
+            guard let decodedName = item.name.replacingOccurrences(of: "+", with: "%20").removingPercentEncoding,
+                  !Self.containsControlChars(decodedName)
+            else { return nil }
             // Reject duplicate-key parameter pollution
             if map[decodedName] != nil { return nil }
             if let rawVal = item.value {
                 // Replace only unencoded literal '+' before percent-decoding so '%2B' preserves '+'
                 let formReady = rawVal.replacingOccurrences(of: "+", with: "%20")
                 guard let decodedVal = formReady.removingPercentEncoding else { return nil }
+                if Self.containsControlChars(decodedVal) { return nil }
                 map[decodedName] = decodedVal
             }
         }
-        guard let host = map["host"]?.trimmingCharacters(in: .whitespacesAndNewlines), !host.isEmpty,
-              let portStr = map["port"], let port = Int(portStr), (1...65535).contains(port),
+        let forbiddenHostChars = CharacterSet(charactersIn: "/\\?#@")
+        guard let rawHost = map["host"],
+              let host = Optional(rawHost.trimmingCharacters(in: .whitespacesAndNewlines)), !host.isEmpty,
+              !host.contains(where: { $0.isWhitespace }),
+              host.rangeOfCharacter(from: forbiddenHostChars) == nil,
+              let portStr = map["port"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let port = Int(portStr), (1...65535).contains(port),
               let pin = map["pin"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
               pin.count == 64, pin.allSatisfy({ ("0"..."9").contains($0) || ("a"..."f").contains($0) }),
               let token = map["token"]?.trimmingCharacters(in: .whitespacesAndNewlines), token.count >= 16
         else { return nil }
 
-        let rawTunnel = map["tunnel"]?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let t = rawTunnel, !t.isEmpty, validateHttpsOrigin(t) == nil { return nil }
-        let rawRelay = map["relay"]?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let r = rawRelay, !r.isEmpty, validateHttpsOrigin(r) == nil { return nil }
+        let rawTunnel = map["tunnel"]
+        if let t = rawTunnel, !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, validateHttpsOrigin(t) == nil { return nil }
+        let rawRelay = map["relay"]
+        if let r = rawRelay, !r.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, validateHttpsOrigin(r) == nil { return nil }
 
         return CompanionPairingConfig(
             host: host,

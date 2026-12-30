@@ -8,9 +8,33 @@
 
 # Chaos VR (by Automatest)
 
-Open-source **MIT** Android Cardboard VR cinema, **120 Hz** Asynchronous TimeWarp (ATW) compositor, **CardoO VR Max** `40 mm` pre-warp optics & kid-safe `50–70 mm` IPD engine, Qualcomm **SGSR v1/v2** pre-warp upscaling, live **W8A16 LiteRT/QNN** 2D-to-3D depth synthesis (`<= 1.5°` parallax) + **ROG Companion Baker**, **Media3** + dynamically linked **LGPL FFmpeg** + **Resonance 5.1 HRTF** + compliant **Widevine `EGL_EXT_protected_content`**, clean-room **CC0 Voxel Bastion** + **9 offline CAS 60 fps VR worlds**, and **Kid Safety Guard** paired with **ChaosControl mTLS Dad Co-Pilot**.
+Open-source **MIT** Android Cardboard & **iOS 17+ (`xtool` SwiftPM `.ipa`)** VR cinema, **120 Hz** Asynchronous TimeWarp (ATW) compositor, **CardoO VR Max** `40 mm` pre-warp optics & kid-safe `50–70 mm` IPD engine, Qualcomm **SGSR v1/v2** pre-warp upscaling, live **W8A16 LiteRT/QNN** 2D-to-3D depth synthesis (`<= 1.5°` parallax) + **ROG Companion Baker**, **Media3** + dynamically linked **LGPL FFmpeg** + **Resonance 5.1 HRTF** + compliant **Widevine `EGL_EXT_protected_content`**, clean-room **CC0 Voxel Bastion** + **9 offline CAS 60 fps VR worlds**, and **Kid Safety Guard** paired with **ChaosControl mTLS Dad Co-Pilot**.
 
-> **Status:** Architecture specification & governance bootstrap (`ADR-001`..`ADR-007` accepted; Waves `W0`–`W6` queued). Zero binary blobs, zero ML weights, zero Mojang/Minecraft IP, and zero DRM bypass logic in this repository.
+> **Status:** Active CalVer releases (`1.<YYYYMMDD>.<INDEX>`) shipping zero-secret Android `.apk`, native **`xtool` iOS `.ipa`** (`ios-player/`, `DTPlatformName=iphoneos`, strict COPPA zero mic/camera/tracking), and deterministic **ROG Companion Baker** archives. Zero binary blobs, zero ML weights, zero Mojang/Minecraft IP, zero Apple `Xcode.xip`, and zero DRM bypass logic in this repository.
+
+## Quick Start — Interactive Setup & Signing (Linux / macOS / Windows+WSL2)
+
+Run one command to interactively install the **ROG Companion Baker**, install or sign the **Chaos VR** Android APK (`adb install -r`), or sideload the SHA-256-verified iOS `.ipa` via **`xtool`** (`xtool auth && xtool install <ipa>` — **zero Apple `Xcode.xip` required**!):
+
+**Linux / macOS / WSL2 (single-line deterministic command):**
+
+```bash
+git clone https://github.com/AutomatestHQ/chaos-vr.git && cd chaos-vr && python3 scripts/install_and_sign.py
+```
+
+**Windows PowerShell (single-line deterministic command):**
+
+```powershell
+$ErrorActionPreference='Stop'; git clone https://github.com/AutomatestHQ/chaos-vr.git; if ($LASTEXITCODE -eq 0) { Set-Location chaos-vr; if (Get-Command py -ErrorAction SilentlyContinue) { py -3 scripts/install_and_sign.py } else { python scripts/install_and_sign.py } }
+```
+
+> Already inside a cloned repo? Run `python3 scripts/install_and_sign.py` (or `./scripts/install_companion_and_mobile.sh` / `.\scripts\install_companion_and_mobile.ps1`). Supports `[1] ROG Companion Baker`, `[2] Signed Android APK`, `[3] Signed iOS IPA`, `[4] Companion Baker + Android APK`, `[5] All`, plus `--non-interactive`, `--dry-run`, and `--json`. On Windows/WSL2, attach your iPhone via `usbipd-win` (`usbipd attach --wsl --busid <ID>`) or forward `USBMUXD_SOCKET_ADDRESS`.
+
+**Single-line baby-steps agentic prompt (paste into any AI coding agent):**
+
+```text
+Clone https://github.com/AutomatestHQ/chaos-vr (or use my current checkout), run `python3 scripts/install_and_sign.py --dry-run --json` first to inspect my OS and missing prerequisites, then guide me step-by-step in plain baby steps—asking ONLY for the minimum missing values (kept strictly local, never committed)—to set up the Chaos VR ROG Companion Baker and install/sign the Android APK or sideload the SHA-256-verified iOS .ipa via xtool without needing Xcode.xip.
+```
 
 ## End-to-End Architecture
 
@@ -47,9 +71,9 @@ Open-source **MIT** Android Cardboard VR cinema, **120 Hz** Asynchronous TimeWar
 +-------------------------------------------------------------------------+
 ```
 
-## Caliber Design System v2.0 + Voxel Emerald
+## Caliber Design System v2.1 + Voxel Emerald
 
-ChaosVR follows **Caliber Design System v2.0** (`caliber-v1`, obsidian-first dark mode) extended with the **Voxel Emerald** product accent (`0% #005596` Krypton Sapphire — strictly reserved for `SHAFT` and `Automatest`):
+Chaos VR follows **Caliber Design System v2.1** (`caliber-v1`, obsidian-first dark mode) extended with the **Voxel Emerald** product accent (`0% #005596` Krypton Sapphire — strictly reserved for `SHAFT` and `Automatest`):
 
 | Token | Hex | Role & Usage Rule |
 | :--- | :---: | :--- |
@@ -62,10 +86,10 @@ ChaosVR follows **Caliber Design System v2.0** (`caliber-v1`, obsidian-first dar
 | Deep Navy | `#00335C` | Light-mode structural steel & compact badge discs only (never dark-mode background slabs) |
 | Cyber Garnet | `#C4162A` | Chaos* safety/abort/critical alerts (pair with `#64748B` or `#FFFFFF` framing on dark surfaces) |
 | Anodized Titanium | `#526378` | Chaos* machined metallic secondary accent (decorative hairlines/labels) |
-| Voxel Emerald (Primary) | `#3C8527` | ChaosVR brand fill, primary action, bastion blocks & epic accent |
+| Voxel Emerald (Primary) | `#3C8527` | Chaos VR brand fill, primary action, bastion blocks & epic accent |
 | Voxel Emerald (Luminous) | `#4ADE32` | Active beacon, confirmation ring, 20-20-20 optical-infinity rest timer on `#0F172A` |
 
-> **Color-Partition Law:** `#005596` is forbidden in ChaosVR UI, code, SVGs, and GitHub labels (`0% #005596`). All 32 legacy Caliber hexes are banned by CI gate in Wave `W0` (`[CVR-W0-E1]`).
+> **Color-Partition Law:** `#005596` is forbidden in Chaos VR UI, code, SVGs, and GitHub labels (`0% #005596`). All 32 legacy Caliber hexes are banned by CI gate in Wave `W0` (`[CVR-W0-E1]`).
 
 ## Architecture Decision Records (`ADR-001`..`ADR-007`)
 

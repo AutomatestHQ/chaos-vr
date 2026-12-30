@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: MIT
+import Foundation
+import XCTest
+@testable import ChaosVRCore
+
+final class ChaosVRCoreTests: XCTestCase {
+    func testSafetyAndCoppaInvariants() {
+        XCTAssertTrue(ChaosVrSafetyInvariants.coppaZeroMicrophone)
+        XCTAssertTrue(ChaosVrSafetyInvariants.coppaZeroCamera)
+        XCTAssertTrue(ChaosVrSafetyInvariants.coppaZeroTelemetry)
+        XCTAssertEqual(ChaosVrSafetyInvariants.maxStereoDisparityDeg, 1.5, accuracy: 0.0001)
+        XCTAssertEqual(ChaosVrSafetyInvariants.maxWcagFlashHz, 3.0, accuracy: 0.0001)
+        XCTAssertEqual(ChaosVrSafetyInvariants.maxAcousticDba, 82.0, accuracy: 0.0001)
+        XCTAssertEqual(ChaosVrSafetyInvariants.restBreakDurationSeconds, 20)
+        XCTAssertFalse(ChaosVrSafetyInvariants.restSanctuarySkippable)
+    }
+
+    func testPairingUriRoundTripAndHardening() {
+        let pin = String(repeating: "a", count: 64)
+        let raw = "chaosvr://pair?host=192.168.1.50&port=8765&pin=\(pin)&token=tok%2Balpha+beta012345&tunnel=https%3A%2F%2Fvr.example.com&relay=https%3A%2F%2Frelay.example.com%3A8443"
+        let parsed = CompanionPairingConfig.parsePairingUri(raw)
+        XCTAssertNotNil(parsed)
+        XCTAssertEqual(parsed?.host, "192.168.1.50")
+        XCTAssertEqual(parsed?.port, 8765)
+        XCTAssertEqual(parsed?.spkiPinHex, pin)
+        XCTAssertEqual(parsed?.token, "tok+alpha beta012345")
+        XCTAssertEqual(parsed?.tunnelUrl, "https://vr.example.com")
+        XCTAssertEqual(parsed?.relayUrl, "https://relay.example.com:8443")
+
+        // Round-trip re-parse must preserve all fields including literal '+' encoded as %2B
+        let serialized = parsed?.toPairingUri() ?? ""
+        XCTAssertTrue(serialized.contains("tok%2Balpha"))
+        let reparsed = CompanionPairingConfig.parsePairingUri(serialized)
+        XCTAssertEqual(reparsed, parsed)
+
+        // Reject duplicate query parameters, insecure origins, invalid pin, short token, and control chars
+        XCTAssertNil(CompanionPairingConfig.parsePairingUri(raw + "&host=evil.local"))
+        XCTAssertNil(CompanionPairingConfig.parsePairingUri("chaosvr://pair?host=1.2.3.4&port=8765&pin=short&token=0123456789abcdef"))
+        XCTAssertNil(CompanionPairingConfig.parsePairingUri("chaosvr://pair?host=1.2.3.4&port=8765&pin=\(pin)&token=short"))
+        XCTAssertNil(CompanionPairingConfig.parsePairingUri("chaosvr://pair?host=1.2.3.4%0D%0A&port=8765&pin=\(pin)&token=0123456789abcdef"))
+        XCTAssertNil(CompanionPairingConfig.parsePairingUri("chaosvr://pair?host=1.2.3.4&port=8765&pin=\(pin)&token=0123456789abcd%0Aef"))
+        XCTAssertNil(CompanionPairingConfig.parsePairingUri("chaosvr://pair?host=1.2.3.4&port=8765&pin=\(pin)&token=0123456789abcdef&tunnel=http://insecure.example"))
+        XCTAssertNil(CompanionPairingConfig.validateHttpsOrigin("https://user:pass@evil.example"))
+        XCTAssertNil(CompanionPairingConfig.validateHttpsOrigin("https://evil.example/path"))
+        XCTAssertNil(CompanionPairingConfig.validateHttpsOrigin("https://evil.example\r\nX-Hdr:1"))
+    }
+
+    func testCinemaPreferencesMirrorClamping() {
+        let low = CinemaPreferencesMirror(surroundPreset: -5)
+        let high = CinemaPreferencesMirror(surroundPreset: 99)
+        XCTAssertEqual(low.surroundPreset, 0)
+        XCTAssertEqual(high.surroundPreset, 2)
+    }
+
+    @MainActor
+    func testCaliberVrTokensMotionAndAll12Components() {
+        XCTAssertEqual(CaliberVrTokens.designSystemVersion, "2.1")
+        XCTAssertEqual(CaliberVrTokens.dataGeometry, "caliber-v1")
+        XCTAssertFalse(CaliberVrTokens.productionTunerEnabled)
+        XCTAssertTrue(CaliberVrTokens.caDisableMinimumFrameDurationOnPhone)
+        XCTAssertEqual(CaliberVrTokens.iosMinHitTargetPt, 48.0)
+        XCTAssertEqual(CaliberVrTokens.accentHex(darkTheme: true), "#4ADE32")
+        XCTAssertEqual(CaliberVrTokens.accentHex(darkTheme: false), "#3C8527")
+        XCTAssertEqual(CaliberVrMotion.allLaws.count, 10)
+        XCTAssertEqual(CaliberComponentKind.allCases.count, 12)
+        XCTAssertEqual(CaliberComponentState.allCases.count, 8)
+
+        XCTAssertEqual(CaliberVrMotion.enforceHitTargetPt(24.0), 48.0)
+        XCTAssertEqual(CaliberVrMotion.enforceHitTargetPt(56.0), 56.0)
+        XCTAssertEqual(CaliberVrMotion.enforceHitTargetPt(.nan), 48.0)
+        XCTAssertTrue(CaliberVrMotion.allowsPrimaryCtaCount(1))
+        XCTAssertFalse(CaliberVrMotion.allowsPrimaryCtaCount(2))
+        XCTAssertTrue(CaliberVrMotion.withinDohertyBudget(feedbackMs: 80, settleMs: 320))
+        XCTAssertFalse(CaliberVrMotion.withinDohertyBudget(feedbackMs: 120, settleMs: 320))
+        XCTAssertEqual(CaliberVrMotion.frequencyZeroDurationMs(requestedMs: 200, highFrequency: true, reduceMotion: false), 0)
+        XCTAssertEqual(CaliberVrMotion.frequencyZeroDurationMs(requestedMs: 200, highFrequency: false, reduceMotion: true), 0)
+        XCTAssertEqual(CaliberVrMotion.rubberBandOffset(distance: .nan, range: 200), 0)
+        XCTAssertGreaterThan(CaliberVrMotion.rubberBandOffset(distance: 100, range: 200), 0)
+
+        for kind in CaliberComponentKind.allCases {
+            for state in CaliberComponentState.allCases {
+                let style = kind.stateStyle(for: state, darkTheme: true, reduceMotion: false)
+                XCTAssertNotEqual(style.containerHex.uppercased(), "#" + "005596")
+                XCTAssertNotEqual(style.borderHex.uppercased(), "#" + "005596")
+                XCTAssertNotEqual(style.contentHex.uppercased(), "#" + "005596")
+            }
+        }
+    }
+
+    @MainActor
+    func testReconnectControllerTransportAndOfflineTransitions() {
+        let suiteName = "org.automatest.chaosvr.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = CompanionPairingStore(defaults: defaults, service: suiteName)
+        let ctrl = CompanionReconnectController(store: store)
+
+        XCTAssertNil(ctrl.activeConfig)
+        XCTAssertEqual(ctrl.activeTransport, .offline)
+        ctrl.handleTransportTransition(.wifi)
+        XCTAssertEqual(ctrl.activeTransport, .wifi)
+        XCTAssertFalse(ctrl.preferTunnel)
+        ctrl.handleTransportTransition(.offline)
+        XCTAssertEqual(ctrl.activeTransport, .offline)
+        ctrl.unpair()
+        XCTAssertTrue(store.isManuallyUnpaired)
+    }
+}
