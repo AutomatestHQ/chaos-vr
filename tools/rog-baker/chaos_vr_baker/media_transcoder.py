@@ -415,6 +415,24 @@ def clear_probe_cache() -> None:
         _probe_cache.clear()
 
 
+def _probe_hw_encoder_usable(ffmpeg: str, encoder: str) -> bool:
+    """Verify hardware encoders (e.g. h264_nvenc) actually initialize on this host (not just compiled in)."""
+    try:
+        proc = subprocess.run(
+            [
+                ffmpeg, "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "color=c=black:s=64x64:r=1:d=0.05",
+                "-frames:v", "1", "-c:v", encoder, "-f", "null", "-",
+            ],
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def _available_lgpl_encoders() -> frozenset[str]:
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
@@ -436,7 +454,10 @@ def _available_lgpl_encoders() -> frozenset[str]:
             for line in (proc.stdout or "").splitlines():
                 parts = line.split()
                 if len(parts) >= 2 and parts[1] in ALLOWED_LGPL_ENCODERS:
-                    found.add(parts[1])
+                    enc = parts[1]
+                    if enc.endswith("_nvenc") and not _probe_hw_encoder_usable(ffmpeg, enc):
+                        continue
+                    found.add(enc)
     except (OSError, subprocess.TimeoutExpired):
         pass
     result = frozenset(found)

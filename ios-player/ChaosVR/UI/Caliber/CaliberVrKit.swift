@@ -767,7 +767,7 @@ public enum CaliberAsyncActionTokens {
         if low.contains("timeout") || low.contains("timed out") {
             return "Companion timed out - tap Retry"
         }
-        if low.contains("ssl") || low.contains("pin") || low.contains("certificate") {
+        if low.contains("ssl") || low.contains("spki") || low.contains("pin mismatch") || low.contains("certificate") {
             return "Companion security pin mismatch - tap Retry"
         }
         if low.contains("offline") || low.contains("unreachable") || low.contains("network") {
@@ -977,6 +977,7 @@ public struct CaliberRefreshButton: View {
                 if controller.phase == .loading {
                     ProgressView()
                         .tint(Color(caliberHex: CaliberVrTokens.emeraldDarkHex))
+                        .accessibilityLabel("Syncing")
                 } else {
                     Text(controller.currentLabel)
                         .font(.subheadline.weight(.semibold))
@@ -998,6 +999,17 @@ public struct CaliberRefreshButton: View {
         .scaleEffect(isPressedScale ? CaliberAsyncActionTokens.pressScale(reduceMotion: reduceMotion) : 1.0)
         .animation(swapAnim, value: controller.phase)
         .animation(CaliberVrMotion.confirmPulseAnimation(reduceMotion: reduceMotion), value: isPressedScale)
+        .onChange(of: controller.phase) { _, newPhase in
+            guard newPhase == .success, !reduceMotion else { return }
+            pressTask?.cancel()
+            isPressedScale = true
+            let resetNs = UInt64(CaliberAsyncActionTokens.confirmPulseDurationMs(reduceMotion: false)) * 500_000
+            pressTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: resetNs)
+                guard !Task.isCancelled else { return }
+                isPressedScale = false
+            }
+        }
         .onDisappear {
             pressTask?.cancel()
             pressTask = nil

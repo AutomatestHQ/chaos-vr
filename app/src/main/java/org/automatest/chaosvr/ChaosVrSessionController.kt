@@ -288,7 +288,14 @@ class ChaosVrSessionController {
                     }
                 }
                 "safety.trigger_rest" -> triggerRestBreak()
-                "safety.end_session" -> restTimer.parentEndSession()
+                "safety.end_session" -> {
+                    autoWalkEnabled = false
+                    cinemaPlaying = false
+                    remotePlayActive = false
+                    parentDrawerOpen = false
+                    closeDiegeticMenu()
+                    restTimer.parentEndSession()
+                }
                 "media.transport" -> when (arg) {
                     "pause" -> {
                         dadCopilotPaused = true

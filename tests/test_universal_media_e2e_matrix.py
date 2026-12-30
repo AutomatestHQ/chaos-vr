@@ -2,6 +2,7 @@
 """Live end-to-end media matrix, subtitle timeout/symlink hardening & tunnel-rotation failover tests (#97)."""
 from __future__ import annotations
 
+import array
 import hashlib
 import json
 import os
@@ -490,6 +491,12 @@ class UniversalMediaE2EMatrixTest(unittest.TestCase):
                         self.assertEqual(dec.returncode, 0, f"PCM decode failed for {name}: {dec.stderr!r}")
                         self.assertGreater(len(dec.stdout), expected_ch * 4 * 100)
                         self.assertEqual(len(dec.stdout) % (expected_ch * 4), 0)
+                        samples = array.array("f")
+                        samples.frombytes(dec.stdout)
+                        if sys.byteorder != "little":
+                            samples.byteswap()
+                        peak = max(abs(s) for s in samples)
+                        self.assertGreater(peak, 0.01, f"Decoded {expected_ch}ch stream {name} was silent (peak={peak})")
             finally:
                 srv.shutdown()
 

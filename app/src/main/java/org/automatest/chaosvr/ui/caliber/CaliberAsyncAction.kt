@@ -138,7 +138,7 @@ object CaliberAsyncAction {
         return when {
             "sockettimeout" in low || "timed out" in low || "timeout" in low ->
                 "Companion timed out — tap Retry"
-            "sslhandshake" in low || "ssl" in low || "certificate" in low || "pin" in low ->
+            "sslhandshake" in low || "ssl" in low || "certificate" in low || "spki" in low || "pin mismatch" in low ->
                 "Companion security pin mismatch — tap Retry"
             "unknownhost" in low || "connectexception" in low || "unreachable" in low ->
                 "Companion unreachable — check PC & tap Retry"

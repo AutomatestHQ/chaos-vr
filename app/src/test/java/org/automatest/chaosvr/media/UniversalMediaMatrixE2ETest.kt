@@ -759,6 +759,15 @@ class UniversalMediaMatrixE2ETest {
         assertTrue(session.finishRestBreakIfElapsed())
         assertEquals(ChaosVrSessionController.CINEMA_WORLD_SLUG, session.activeWorld)
 
+        // Dad Co-Pilot safety.end_session pauses playback, closes Control Deck, and locks session cap.
+        session.updateCinemaPlayback(playing = true, title = "Cinema Journey", channels = 6)
+        session.toggleDiegeticMenu()
+        val endEnv = dadSender.seal(7L, "safety.end_session|".toByteArray(Charsets.UTF_8))
+        assertTrue(session.handleSealedParentCommand(endEnv, vrReceiver) is CommandReceipt.Accepted)
+        assertEquals(RestMode.SESSION_CAP_REACHED, session.restTimer.mode)
+        assertFalse(session.cinemaPlaying)
+        assertFalse(session.diegeticMenuOpen)
+
         // 3. Caliber v2.1 UI invariants on Rest Sanctuary & 3D Stereo Control Deck.
         assertEquals("#0F172A", VisorTouchShield.COLOR_DARK_BG)
         assertEquals("#4ADE32", VisorTouchShield.COLOR_HOLD_FILL)

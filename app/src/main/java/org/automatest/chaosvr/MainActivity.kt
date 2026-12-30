@@ -2694,15 +2694,44 @@ class MainActivity : Activity() {
             if (!companionRefreshAction.beginAction()) {
                 return
             }
-            companionCatalogCoordinator.onManualRefresh(force = false)
+            if (!companionCatalogCoordinator.onManualRefresh(force = false) && !companionCatalogCoordinator.inFlight) {
+                companionRefreshAction.resetToIdle()
+            }
         } else {
             showCompanionPairingDialog()
         }
     }
 
-    internal fun applyDadCopilotCommand(command: String, arg: String) {
+    internal fun applyDadCopilotCommand(command: String, arg: String): org.automatest.chaosvr.copilot.CommandReceipt {
         val receipt = session.handleParentCommand(command, arg)
-        if (receipt is org.automatest.chaosvr.copilot.CommandReceipt.Accepted && ::moviePlayer.isInitialized) {
+        applyDadCopilotSideEffects(command, arg, receipt)
+        return receipt
+    }
+
+    internal fun applySealedDadCopilotCommand(
+        envelope: org.automatest.chaosvr.copilot.SealedEnvelopeV3,
+        channel: org.automatest.chaosvr.copilot.ChaosEnvelopeV3,
+    ): org.automatest.chaosvr.copilot.CommandReceipt {
+        val receipt = session.handleSealedParentCommand(envelope, channel)
+        val cmd = when (receipt) {
+            is org.automatest.chaosvr.copilot.CommandReceipt.Accepted -> receipt.command
+            is org.automatest.chaosvr.copilot.CommandReceipt.Rejected -> receipt.command
+        }
+        val arg = when (receipt) {
+            is org.automatest.chaosvr.copilot.CommandReceipt.Accepted -> receipt.detail.substringAfter('=', "")
+            is org.automatest.chaosvr.copilot.CommandReceipt.Rejected -> ""
+        }
+        applyDadCopilotSideEffects(cmd, arg, receipt)
+        return receipt
+    }
+
+    private fun applyDadCopilotSideEffects(
+        command: String,
+        arg: String,
+        receipt: org.automatest.chaosvr.copilot.CommandReceipt,
+    ) {
+        if (receipt !is org.automatest.chaosvr.copilot.CommandReceipt.Accepted) return
+        if (::moviePlayer.isInitialized) {
             when (command) {
                 "media.transport" -> when (arg) {
                     "pause", "stop" -> if (moviePlayer.isPlaying()) moviePlayer.togglePlayPause()
@@ -2710,11 +2739,15 @@ class MainActivity : Activity() {
                 }
                 "safety.trigger_rest", "safety.end_session" -> {
                     if (moviePlayer.isPlaying()) moviePlayer.togglePlayPause()
-                    if (::renderer.isInitialized) renderer.requestWorldSwitch(session.activeWorld)
                 }
             }
-            syncOverlays()
         }
+        if ((command == "safety.trigger_rest" || command == "safety.end_session" || command == "world.switch") &&
+            ::renderer.isInitialized
+        ) {
+            renderer.requestWorldSwitch(session.activeWorld)
+        }
+        syncOverlays()
     }
 
     private fun showCompanionPairingDialog() {
@@ -2883,7 +2916,7 @@ class MainActivity : Activity() {
         } catch (err: RejectedExecutionException) {
             val reason = CaliberAsyncAction.redactErrorReason(err.javaClass.simpleName)
             localLibraryRefreshAction.completeError(reason)
-            if (::hubOverlay.isInitialized) {
+            if (!isFinishing && !isDestroyed && ::hubOverlay.isInitialized) {
                 hubOverlay.showHint(reason) { refreshLocalLibraries(userInitiated = true) }
             }
         }
@@ -2912,11 +2945,17 @@ class MainActivity : Activity() {
     private fun formatCompanionStatusWithFreshness(): String {
         val paired = companionClient != null
         if (!paired) return companionStatusText
+        val nowMs = System.currentTimeMillis()
+        val lastSeen = companionCatalogCoordinator.lastSeenEpochMs
+        if (companionCatalogCoordinator.lastFailed) {
+            val age = CaliberAsyncAction.formatRelativeAge(lastSeen, nowMs)
+            return "$companionStatusText • $age"
+        }
         val freshness = CaliberAsyncAction.formatCompanionFreshness(
             isPaired = true,
-            isOnline = !companionCatalogCoordinator.lastFailed && !companionCatalogCoordinator.inFlight,
-            lastSeenEpochMs = companionCatalogCoordinator.lastSeenEpochMs,
-            nowEpochMs = System.currentTimeMillis(),
+            isOnline = !companionCatalogCoordinator.inFlight,
+            lastSeenEpochMs = lastSeen,
+            nowEpochMs = nowMs,
         )
         return "$companionStatusText • $freshness"
     }

@@ -173,9 +173,16 @@ public struct ChaosVRRootView: View {
                     )
                 }
                 HStack(alignment: .center, spacing: 10) {
-                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                    if reconnectController.lastSeenAt != nil {
+                        TimelineView(.periodic(from: .now, by: 1)) { context in
+                            CaliberStatusIndicator(
+                                text: "\(reconnectController.statusText) · \(CaliberAsyncActionTokens.formatCompanionFreshness(isPaired: reconnectController.activeConfig != nil, isOnline: reconnectController.activeTransport != .offline, lastSeen: reconnectController.lastSeenAt, now: context.date))",
+                                state: reconnectController.activeConfig == nil ? .empty : .default
+                            )
+                        }
+                    } else {
                         CaliberStatusIndicator(
-                            text: "\(reconnectController.statusText) · \(CaliberAsyncActionTokens.formatCompanionFreshness(isPaired: reconnectController.activeConfig != nil, isOnline: reconnectController.activeTransport != .offline, lastSeen: reconnectController.lastSeenAt, now: context.date))",
+                            text: "\(reconnectController.statusText) · \(CaliberAsyncActionTokens.formatCompanionFreshness(isPaired: reconnectController.activeConfig != nil, isOnline: reconnectController.activeTransport != .offline, lastSeen: nil))",
                             state: reconnectController.activeConfig == nil ? .empty : .default
                         )
                     }
@@ -399,15 +406,26 @@ public struct ChaosVRRootView: View {
             refreshAction.completeError("Pair Companion first - tap Retry")
             return
         }
-        let ok = await reconnectController.refreshCompanion()
-        if ok {
+        let outcome = await reconnectController.refreshCompanionOutcome()
+        guard !Task.isCancelled, reconnectController.activeConfig != nil else {
+            refreshAction.resetToIdle()
+            return
+        }
+        switch outcome {
+        case .refreshed:
             refreshAction.completeSuccess()
-        } else {
+        case .coalesced, .cancelled:
+            refreshAction.resetToIdle()
+        case .unpaired:
+            refreshAction.completeError("Pair Companion first - tap Retry")
+        case .offline:
             refreshAction.completeError("Companion offline")
         }
     }
 
     private func clearCompanionPairing() {
+        refreshTask?.cancel()
+        refreshTask = nil
         reconnectController.unpair()
         refreshAction.resetToIdle(clearLastUpdated: true)
         pairingError = false

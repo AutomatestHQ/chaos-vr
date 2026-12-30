@@ -172,7 +172,6 @@ class CaliberPullToRefreshScrollView(
                 draggingPull = false
                 currentDampedPullDp = 0f
                 if (trigger) {
-                    performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                     onRefreshTriggered()
                     if (!isRefreshing) {
                         hideIndicator()
@@ -210,6 +209,11 @@ class CaliberPullToRefreshScrollView(
 
     private fun hideIndicator() {
         indicatorPill.animate().cancel()
+        indicatorPill.background = GradientDrawable().apply {
+            setColor(Color.parseColor(CaliberPullToRefreshPolicy.WELL_BG_HEX))
+            cornerRadius = 18f * density
+            setStroke((1.5f * density).toInt(), Color.parseColor(CaliberPullToRefreshPolicy.BORDER_HEX))
+        }
         val reduceMotion = !ValueAnimator.areAnimatorsEnabled()
         val swapMs = CaliberAsyncAction.opticalSwapDurationMs(reduceMotion).toLong()
         if (swapMs <= 0L) {
@@ -303,10 +307,15 @@ class CaliberAsyncActionButtonView(
 
         when (snapshot.phase) {
             CaliberAsyncActionPhase.IDLE -> {
+                labelView.animate().cancel()
+                spinnerView.animate().cancel()
                 isEnabled = true
                 alpha = 1f
                 spinnerView.visibility = GONE
                 labelView.visibility = VISIBLE
+                labelView.scaleX = 1f
+                labelView.scaleY = 1f
+                labelView.alpha = 1f
                 labelView.text = snapshot.label
                 labelView.setTextColor(Color.parseColor(CaliberAsyncAction.QUIET_TEXT_HEX))
                 background = pillBg(CaliberAsyncAction.QUIET_FILL_HEX, CaliberAsyncAction.QUIET_BORDER_HEX, 1f)
@@ -337,10 +346,15 @@ class CaliberAsyncActionButtonView(
                 }
             }
             CaliberAsyncActionPhase.ERROR -> {
+                labelView.animate().cancel()
+                spinnerView.animate().cancel()
                 isEnabled = true
                 alpha = 1f
                 spinnerView.visibility = GONE
                 labelView.visibility = VISIBLE
+                labelView.scaleX = 1f
+                labelView.scaleY = 1f
+                labelView.alpha = 1f
                 labelView.text = snapshot.label
                 labelView.setTextColor(Color.parseColor(CaliberAsyncAction.QUIET_TEXT_HEX))
                 // WCAG 2.2 SC 1.4.11: #C4162A error surface framed with #FFFFFF border on dark UI.

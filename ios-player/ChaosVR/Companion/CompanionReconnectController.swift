@@ -9,6 +9,15 @@ import CryptoKit
 import Security
 #endif
 
+/// Outcome of a deduplicated manual/pull-to-refresh companion probe.
+public enum CompanionRefreshOutcome: Equatable, Sendable {
+    case refreshed
+    case coalesced
+    case unpaired
+    case offline
+    case cancelled
+}
+
 /// Transport classification mirrored with Android `ConnectivityManager.NetworkCallback`.
 public enum CompanionNetworkTransport: String, Equatable, Sendable {
     case wifi = "WIFI"
@@ -38,6 +47,7 @@ public final class CompanionReconnectController: ObservableObject {
     private nonisolated(unsafe) var pathMonitor: NWPathMonitor?
     private var lastNonOfflineTransport: CompanionNetworkTransport = .offline
     private var lastReconnectAt: Date = .distantPast
+    private var refreshGeneration: UInt64 = 0
     private let onReconnectRequested: (CompanionPairingConfig, CompanionNetworkTransport, Bool) -> Void
     private let verifyCatalogHandler: @Sendable (CompanionPairingConfig, CompanionNetworkTransport, Bool) async -> Bool
 
@@ -118,7 +128,10 @@ public final class CompanionReconnectController: ObservableObject {
     @discardableResult
     public func updatePairedConfig(_ config: CompanionPairingConfig) -> Bool {
         guard store.savePairing(config) else { return false }
+        refreshGeneration &+= 1
+        isRefreshing = false
         activeConfig = config
+        lastSeenAt = nil
         preferTunnel = (activeTransport == .cellular && config.tunnelUrl != nil)
         if activeTransport != .offline {
             lastReconnectAt = .distantPast
@@ -130,6 +143,7 @@ public final class CompanionReconnectController: ObservableObject {
     }
 
     public func unpair() {
+        refreshGeneration &+= 1
         store.clearPairing(manual: true)
         activeConfig = nil
         preferTunnel = false
@@ -138,32 +152,50 @@ public final class CompanionReconnectController: ObservableObject {
         statusText = "Companion: Not paired. Tap Pair Companion."
     }
 
-    /// Deduplicated manual/pull-to-refresh companion sync for SwiftUI `.refreshable` and K03 controls.
-    /// Performs a real SPKI-pinned catalog check and only updates `lastSeenAt` on verified HTTP 200 + HMAC proof.
-    @discardableResult
-    public func refreshCompanion(now: Date = Date()) async -> Bool {
-        guard !isRefreshing else { return false }
+    /// Deduplicated manual/pull-to-refresh companion sync returning a typed outcome.
+    /// Guards all post-await state updates with a monotonic generation token so unpair/re-pair
+    /// during an in-flight probe can never be overwritten by a stale completion.
+    public func refreshCompanionOutcome(now: Date = Date()) async -> CompanionRefreshOutcome {
+        guard !isRefreshing else { return .coalesced }
         guard let cfg = activeConfig else {
             statusText = "Companion: Not paired. Tap Pair Companion."
-            return false
+            return .unpaired
         }
         guard activeTransport != .offline else {
             statusText = "Companion: Offline · Waiting for network"
-            return false
+            return .offline
         }
+        refreshGeneration &+= 1
+        let myGen = refreshGeneration
+        let transportSnapshot = activeTransport
+        let tunnelSnapshot = preferTunnel
         isRefreshing = true
-        defer { isRefreshing = false }
+        defer {
+            if refreshGeneration == myGen {
+                isRefreshing = false
+            }
+        }
         lastReconnectAt = now
-        let mode = preferTunnel ? "Internet" : "LAN"
-        onReconnectRequested(cfg, activeTransport, preferTunnel)
-        let ok = await verifyCatalogHandler(cfg, activeTransport, preferTunnel)
+        let mode = tunnelSnapshot ? "Internet" : "LAN"
+        onReconnectRequested(cfg, transportSnapshot, tunnelSnapshot)
+        let ok = await verifyCatalogHandler(cfg, transportSnapshot, tunnelSnapshot)
+        guard !Task.isCancelled, refreshGeneration == myGen, activeConfig == cfg else {
+            return .cancelled
+        }
         if ok {
             lastSeenAt = now
             statusText = "Companion: \(mode) · \(cfg.host):\(cfg.port)"
+            return .refreshed
         } else {
             statusText = "Companion: Offline · \(cfg.host):\(cfg.port)"
+            return .offline
         }
-        return ok
+    }
+
+    /// Convenience boolean wrapper around `refreshCompanionOutcome(now:)`.
+    @discardableResult
+    public func refreshCompanion(now: Date = Date()) async -> Bool {
+        await refreshCompanionOutcome(now: now) == .refreshed
     }
 
     private func triggerReconnectIfAllowed(
@@ -190,19 +222,34 @@ public final class CompanionReconnectController: ObservableObject {
     }
 }
 
-/// Real SPKI-pinned TLSv1.3 + HMAC server-proof companion catalog probe (zero public CA fallback).
+/// Real SPKI-pinned TLSv1.3 + HMAC server-proof companion catalog probe.
+/// - LAN: pins leaf cert SPKI SHA-256 + self-signed anchor validity/SAN (`SecTrustSetAnchorCertificatesOnly`, zero public CA fallback).
+/// - Tunnel: validates system CA + hostname (`SecTrustEvaluateWithError`) + `X-ChaosVR-SPKI` + `X-ChaosVR-Server-Proof`.
 public enum CompanionSpkiPinnedProbe {
+    public static func formatHostForUrl(_ host: String) -> String {
+        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.contains(":") && !trimmed.hasPrefix("[") {
+            return "[\(trimmed)]"
+        }
+        return trimmed
+    }
+
     public static func verifyCatalog(
         config: CompanionPairingConfig,
         preferTunnel: Bool,
         timeoutSec: TimeInterval = 5.0
     ) async -> Bool {
         #if canImport(CryptoKit) && canImport(Security)
+        let normalizedPin = config.spkiPinHex.lowercased()
+        guard normalizedPin.count == 64 else { return false }
+        let usingTunnel: Bool
         let baseStr: String
         if preferTunnel, let tunnel = config.tunnelUrl {
+            usingTunnel = true
             baseStr = tunnel
         } else {
-            baseStr = "https://\(config.host):\(config.port)"
+            usingTunnel = false
+            baseStr = "https://\(formatHostForUrl(config.host)):\(config.port)"
         }
         guard let url = URL(string: "\(baseStr)/api/v1/catalog") else { return false }
         let nonce = randomHex(byteCount: 16)
@@ -211,7 +258,7 @@ public enum CompanionSpkiPinnedProbe {
         req.setValue(config.token, forHTTPHeaderField: "X-ChaosVR-Token")
         req.setValue(nonce, forHTTPHeaderField: "X-ChaosVR-Nonce")
 
-        let delegate = SpkiPinDelegate(expectedSpkiPinHex: config.spkiPinHex.lowercased())
+        let delegate = SpkiPinDelegate(expectedSpkiPinHex: normalizedPin, useSystemCaForTunnel: usingTunnel)
         let sessionCfg = URLSessionConfiguration.ephemeral
         sessionCfg.timeoutIntervalForRequest = timeoutSec
         sessionCfg.timeoutIntervalForResource = timeoutSec
@@ -222,12 +269,17 @@ public enum CompanionSpkiPinnedProbe {
         do {
             let (_, response) = try await session.data(for: req)
             guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { return false }
+            guard let serverSpki = http.value(forHTTPHeaderField: "X-ChaosVR-SPKI")?.lowercased(),
+                  constantTimeEquals(serverSpki, normalizedPin)
+            else {
+                return false
+            }
             guard let proof = http.value(forHTTPHeaderField: "X-ChaosVR-Server-Proof")?.lowercased() else {
                 return false
             }
             let expected = expectedServerProofHex(
                 token: config.token,
-                spkiPinHex: config.spkiPinHex.lowercased(),
+                spkiPinHex: normalizedPin,
                 nonce: nonce,
                 path: "/api/v1/catalog"
             )
@@ -321,9 +373,11 @@ public enum CompanionSpkiPinnedProbe {
     #if canImport(CryptoKit) && canImport(Security)
     private final class SpkiPinDelegate: NSObject, URLSessionDelegate, @unchecked Sendable {
         private let expectedSpkiPinHex: String
+        private let useSystemCaForTunnel: Bool
 
-        init(expectedSpkiPinHex: String) {
+        init(expectedSpkiPinHex: String, useSystemCaForTunnel: Bool) {
             self.expectedSpkiPinHex = expectedSpkiPinHex
+            self.useSystemCaForTunnel = useSystemCaForTunnel
         }
 
         func urlSession(
@@ -332,7 +386,21 @@ public enum CompanionSpkiPinnedProbe {
             completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
         ) {
             guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
-                  let trust = challenge.protectionSpace.serverTrust,
+                  let trust = challenge.protectionSpace.serverTrust
+            else {
+                completionHandler(.cancelAuthenticationChallenge, nil)
+                return
+            }
+            if useSystemCaForTunnel {
+                var cfError: CFError?
+                if SecTrustEvaluateWithError(trust, &cfError) {
+                    completionHandler(.useCredential, URLCredential(trust: trust))
+                } else {
+                    completionHandler(.cancelAuthenticationChallenge, nil)
+                }
+                return
+            }
+            guard expectedSpkiPinHex.count == 64,
                   let certs = SecTrustCopyCertificateChain(trust) as? [SecCertificate],
                   let leaf = certs.first
             else {
@@ -345,7 +413,15 @@ public enum CompanionSpkiPinnedProbe {
                 return
             }
             let digestHex = SHA256.hash(data: spki).map { String(format: "%02x", $0) }.joined()
-            if CompanionSpkiPinnedProbe.constantTimeEquals(digestHex, expectedSpkiPinHex) {
+            guard CompanionSpkiPinnedProbe.constantTimeEquals(digestHex, expectedSpkiPinHex) else {
+                completionHandler(.cancelAuthenticationChallenge, nil)
+                return
+            }
+            // Pin strictly to this verified self-signed leaf and evaluate certificate dates & host SANs (zero public CA fallback).
+            SecTrustSetAnchorCertificates(trust, [leaf] as CFArray)
+            SecTrustSetAnchorCertificatesOnly(trust, true)
+            var cfError: CFError?
+            if SecTrustEvaluateWithError(trust, &cfError) {
                 completionHandler(.useCredential, URLCredential(trust: trust))
             } else {
                 completionHandler(.cancelAuthenticationChallenge, nil)

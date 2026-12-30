@@ -193,6 +193,8 @@ class CaliberAsyncActionTest {
         assertFalse(redactedMixed.contains("\n"))
         assertTrue(redactedMixed.endsWith("tap Retry"))
         assertEquals("Please retry now", CaliberAsyncAction.redactErrorReason("Please retry now"))
+        assertEquals("Mapping error — tap Retry", CaliberAsyncAction.redactErrorReason("Mapping error"))
+        assertEquals("Companion security pin mismatch — tap Retry", CaliberAsyncAction.redactErrorReason("SPKI error"))
 
         // Pull-to-refresh rubber-band physics & Voxel Emerald palette guard
         assertEquals(0f, CaliberPullToRefreshPolicy.dampedPullDp(-10f), 0.0001f)

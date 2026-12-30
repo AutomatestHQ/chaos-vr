@@ -209,5 +209,11 @@ final class ChaosVRCoreTests: XCTestCase {
         let refreshed = await okCtrl.refreshCompanion(now: now.addingTimeInterval(5))
         XCTAssertTrue(refreshed)
         XCTAssertEqual(okCtrl.lastSeenAt, now.addingTimeInterval(5))
+
+        // IPv6 host bracketing and over-broad "pin" substring guard
+        XCTAssertEqual(CompanionSpkiPinnedProbe.formatHostForUrl("fe80::1"), "[fe80::1]")
+        XCTAssertEqual(CompanionSpkiPinnedProbe.formatHostForUrl("[::1]"), "[::1]")
+        XCTAssertEqual(CompanionSpkiPinnedProbe.formatHostForUrl("192.168.1.5"), "192.168.1.5")
+        XCTAssertEqual(CaliberAsyncActionTokens.redactErrorReason("Mapping error"), "Mapping error - tap Retry")
     }
 }
