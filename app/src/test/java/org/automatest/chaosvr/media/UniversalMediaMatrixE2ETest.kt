@@ -1,6 +1,26 @@
 // SPDX-License-Identifier: MIT
 package org.automatest.chaosvr.media
 
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.AuxEffectInfo
+import androidx.media3.common.C
+import androidx.media3.common.Format
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackParameters
+import androidx.media3.common.audio.AudioProcessor
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.audio.AudioOffloadSupport
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
+import org.automatest.chaosvr.ChaosVrSessionController
+import org.automatest.chaosvr.copilot.ChaosEnvelopeV3
+import org.automatest.chaosvr.copilot.CommandReceipt
+import org.automatest.chaosvr.safety.AcousticSafetyBus
+import org.automatest.chaosvr.safety.RestMode
+import org.automatest.chaosvr.safety.RestTimerPolicy
+import org.automatest.chaosvr.safety.ShieldState
+import org.automatest.chaosvr.safety.VisorTouchShield
+import org.automatest.chaosvr.ui.OverlayLayoutPolicy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -9,12 +29,16 @@ import org.junit.Test
 import java.io.File
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.nio.file.Files
 import java.security.MessageDigest
 import java.util.ArrayDeque
 import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.SSLHandshakeException
+import kotlin.math.abs
+import kotlin.math.sqrt
 
 /**
  * Automated end-to-end media matrix & companion tunnel-rotation failover test suite (#97):
@@ -488,5 +512,254 @@ class UniversalMediaMatrixE2ETest {
         }
         offLanClient.fetchCatalog(maxRetries = 0)
         assertTrue("fetchCatalog() must not reset shared preferTunnel before LAN succeeds", sawUsingTunnelDuringLanProbe)
+    }
+
+    @Test
+    @OptIn(UnstableApi::class)
+    fun cinemaStreamAudioLimiter82DbaAndSanctuaryDadCopilotEndToEndJourney() {
+        // 1. Live Companion stream chunk fetch + 504 subtitle_timeout non-hanging failure + Media3
+        //    non-bypassable AcousticSafetyAudioSink & HrtfAcousticAudioProcessor (<= 82.0 dBA across 1/2/6/8ch).
+        val hotFrames = 96
+        val pcm2chBytes = encodeFullScalePcm16(hotFrames, 2)
+        val cfg = CompanionPairingConfig("192.168.100.25", 8765, pin, token)
+        val streamClient = CompanionLanClient(cfg).apply {
+            sleepFn = {}
+            connectionFactory = { url ->
+                when {
+                    url.path.contains("/api/v1/subtitle/") -> FakeHttpsURLConnection(
+                        url,
+                        statusCode = 504,
+                        bodyBytes = """{"error":"subtitle_timeout"}""".toByteArray(Charsets.UTF_8),
+                    )
+                    else -> FakeHttpsURLConnection(
+                        url,
+                        statusCode = 206,
+                        bodyBytes = pcm2chBytes,
+                        declaredContentLength = pcm2chBytes.size.toLong(),
+                        autoProof = token to pin,
+                    )
+                }
+            }
+        }
+        val mediaSource = PinnedHttpsMediaDataSource(
+            client = streamClient,
+            streamPath = "/api/v1/media/movies/cinema_journey.hsbs.mkv",
+            knownSizeBytes = pcm2chBytes.size.toLong(),
+        )
+        val readBuf = ByteArray(pcm2chBytes.size)
+        val bytesRead = mediaSource.readAt(0L, readBuf, 0, readBuf.size)
+        mediaSource.close()
+        assertEquals(pcm2chBytes.size, bytesRead)
+
+        // Subtitle 504 timeout fails closed cleanly without hanging playback.
+        var sawSubtitleTimeout = false
+        try {
+            streamClient.fetchSubtitleWebVtt("/api/v1/subtitle/movies/cinema_journey.hsbs.mkv/0")
+        } catch (_: Throwable) {
+            sawSubtitleTimeout = true
+        }
+        assertTrue("HTTP 504 subtitle_timeout must fail closed without hanging", sawSubtitleTimeout)
+
+        // Non-bypassable AcousticSafetyAudioSink disables passthrough, offload, and tunneling.
+        val sinkDelegate = object : AudioSink {
+            var lastOffloadMode = -1
+            var configured: Format? = null
+            override fun setListener(listener: AudioSink.Listener) = Unit
+            override fun supportsFormat(format: Format): Boolean = true
+            override fun getFormatSupport(format: Format): Int = AudioSink.SINK_FORMAT_SUPPORTED_DIRECTLY
+            override fun getCurrentPositionUs(sourceEnded: Boolean): Long = 0L
+            override fun configure(inputFormat: Format, specifiedBufferSize: Int, outputChannels: IntArray?) {
+                configured = inputFormat
+            }
+            override fun play() = Unit
+            override fun handleDiscontinuity() = Unit
+            override fun handleBuffer(buffer: ByteBuffer, presentationTimeUs: Long, encodedAccessUnitCount: Int): Boolean = true
+            override fun playToEndOfStream() = Unit
+            override fun isEnded(): Boolean = false
+            override fun hasPendingData(): Boolean = false
+            override fun setPlaybackParameters(playbackParameters: PlaybackParameters) = Unit
+            override fun getPlaybackParameters(): PlaybackParameters = PlaybackParameters.DEFAULT
+            override fun setSkipSilenceEnabled(skipSilenceEnabled: Boolean) = Unit
+            override fun getSkipSilenceEnabled(): Boolean = false
+            override fun setAudioAttributes(audioAttributes: AudioAttributes) = Unit
+            override fun getAudioAttributes(): AudioAttributes? = null
+            override fun setAudioSessionId(audioSessionId: Int) = Unit
+            override fun setAuxEffectInfo(auxEffectInfo: AuxEffectInfo) = Unit
+            override fun enableTunnelingV21() = Unit
+            override fun disableTunneling() = Unit
+            override fun setVolume(volume: Float) = Unit
+            override fun pause() = Unit
+            override fun flush() = Unit
+            override fun reset() = Unit
+            override fun setOffloadMode(offloadMode: Int) {
+                this.lastOffloadMode = offloadMode
+            }
+        }
+        val guardedSink = AcousticSafetyAudioSink(sinkDelegate)
+        guardedSink.setOffloadMode(DefaultAudioSink.OFFLOAD_MODE_ENABLED_GAPLESS_NOT_REQUIRED)
+        assertEquals(DefaultAudioSink.OFFLOAD_MODE_DISABLED, sinkDelegate.lastOffloadMode)
+        val passthroughAc3 = Format.Builder()
+            .setSampleMimeType(MimeTypes.AUDIO_E_AC3_JOC)
+            .setChannelCount(8)
+            .setSampleRate(48_000)
+            .build()
+        assertFalse(guardedSink.supportsFormat(passthroughAc3))
+        assertEquals(AudioOffloadSupport.DEFAULT_UNSUPPORTED, guardedSink.getFormatOffloadSupport(passthroughAc3))
+
+        // Drive decoded PCM across 1, 2, 6, and 8 channels through HrtfAcousticAudioProcessor:
+        // peak & RMS MUST stay <= 82.0 dBA; invalid channel counts MUST throw UnhandledAudioFormatException.
+        val hrtf = HrtfAcousticAudioProcessor { q -> q[0] = 0f; q[1] = 0f; q[2] = 0f; q[3] = 1f }
+        val bus = AcousticSafetyBus()
+        for (ch in listOf(1, 2, 6, 8)) {
+            val rawFmt = Format.Builder()
+                .setSampleMimeType(MimeTypes.AUDIO_RAW)
+                .setPcmEncoding(C.ENCODING_PCM_16BIT)
+                .setChannelCount(ch)
+                .setSampleRate(48_000)
+                .build()
+            assertTrue(guardedSink.supportsFormat(rawFmt))
+            guardedSink.configure(rawFmt, 0, null)
+
+            val outFmt = hrtf.configure(AudioProcessor.AudioFormat(48_000, ch, C.ENCODING_PCM_16BIT))
+            assertEquals(2, outFmt.channelCount)
+            hrtf.flush()
+
+            val inputBytes = if (ch == 2) readBuf else encodeFullScalePcm16(hotFrames, ch)
+            hrtf.queueInput(ByteBuffer.wrap(inputBytes))
+            val outBuf = hrtf.getOutput().duplicate().order(ByteOrder.LITTLE_ENDIAN)
+            val sampleCount = outBuf.remaining() / 2
+            assertEquals("Expected stereo output for ch=$ch", hotFrames * 2, sampleCount)
+            val floats = FloatArray(sampleCount) { outBuf.short.toFloat() / 32767f }
+            var sumSq = 0.0
+            for (s in floats) {
+                assertTrue("Peak exceeded 82 dBA cap for ch=$ch: $s", abs(s) <= 0.1260f)
+                sumSq += (s * s).toDouble()
+            }
+            val rms = sqrt(sumSq / floats.size)
+            assertTrue("RMS exceeded 82 dBA cap for ch=$ch: $rms", rms <= 0.1260)
+            assertTrue("Estimated SPL exceeded 82.0 dBA for ch=$ch", bus.estimateSplDba(floats) <= 82.05)
+        }
+        for (badCh in listOf(0, 3, 4, 5, 7, 9)) {
+            var threw = false
+            try {
+                hrtf.configure(AudioProcessor.AudioFormat(48_000, badCh, C.ENCODING_PCM_16BIT))
+            } catch (_: AudioProcessor.UnhandledAudioFormatException) {
+                threw = true
+            }
+            assertTrue("Invalid channel count $badCh must throw UnhandledAudioFormatException", threw)
+        }
+        hrtf.reset()
+
+        // 2. End-to-end 5s Visor Touch-Shield, 20-20-20 Rest Sanctuary & Authenticated Dad Co-Pilot
+        //    pause/resume state transitions (ChaosEnvelopeV3 ECDSA-P256 + AES-256-GCM + replay guard).
+        val session = ChaosVrSessionController()
+        session.setSessionCapMinutes(40)
+        session.selectPillar(ChaosPillar.CINEMA)
+        session.enterVrMode()
+        session.setActiveCinemaMediaKey("cinema_journey.hsbs.mkv")
+        session.updateCinemaPlayback(playing = true, title = "Cinema Journey", channels = 6)
+        assertTrue(session.isVrMode)
+        assertTrue(session.cinemaPlaying)
+        assertEquals(ChaosVrSessionController.CINEMA_WORLD_SLUG, session.activeWorld)
+
+        // 5s Visor Touch-Shield: edge touch ignored, 2s release -> ABORT_FLASH, 5s hold -> UNLOCKED.
+        session.touchShield.onPointerDown(0.02f, 0.5f, 1, 1_000L)
+        assertEquals(ShieldState.SHIELDED, session.touchShield.state)
+        session.touchShield.onPointerDown(0.5f, 0.5f, 1, 2_000L)
+        assertEquals(ShieldState.HOLDING, session.touchShield.state)
+        session.touchShield.onPointerUp(4_000L)
+        assertEquals(ShieldState.ABORT_FLASH, session.touchShield.state)
+        session.touchShield.lock()
+        session.touchShield.onPointerDown(0.5f, 0.5f, 1, 10_000L)
+        assertTrue(session.touchShield.onHoldTick(15_000L))
+        assertEquals(ShieldState.UNLOCKED, session.touchShield.state)
+        session.touchShield.lock()
+
+        // Authenticated Dad Co-Pilot sealed pause -> replay rejected -> tamper rejected -> invalid 85 dBA rejected -> resume.
+        val dadKeys = ChaosEnvelopeV3.generateEcdsaP256KeyPair()
+        val ikm = ByteArray(32) { (it + 11).toByte() }
+        val dadSender = ChaosEnvelopeV3(ikm, dadKeys.public, dadKeys.private)
+        val vrReceiver = ChaosEnvelopeV3(ikm, dadKeys.public)
+
+        val pauseEnv = dadSender.seal(1L, "media.transport|pause".toByteArray(Charsets.UTF_8))
+        val pauseReceipt = session.handleSealedParentCommand(pauseEnv, vrReceiver)
+        assertTrue(pauseReceipt is CommandReceipt.Accepted)
+        assertTrue(session.dadCopilotPaused)
+        assertFalse(session.cinemaPlaying)
+
+        // Replay of sequence 1 MUST fail closed with SecurityException.
+        var replayBlocked = false
+        try {
+            session.handleSealedParentCommand(pauseEnv, vrReceiver)
+        } catch (_: SecurityException) {
+            replayBlocked = true
+        }
+        assertTrue("Replayed Dad Co-Pilot envelope must fail closed", replayBlocked)
+
+        // Tampered ciphertext MUST fail closed without altering playback state.
+        val tamperedEnv = dadSender.seal(2L, "media.transport|play".toByteArray(Charsets.UTF_8)).let { env ->
+            env.copy(ciphertext = env.ciphertext.copyOf().also { it[0] = (it[0].toInt() xor 0xFF).toByte() })
+        }
+        var tamperBlocked = false
+        try {
+            session.handleSealedParentCommand(tamperedEnv, vrReceiver)
+        } catch (_: SecurityException) {
+            tamperBlocked = true
+        }
+        assertTrue("Tampered Dad Co-Pilot envelope must fail closed", tamperBlocked)
+        assertTrue(session.dadCopilotPaused)
+
+        // Volume cap > 82.0 dBA MUST be rejected fail-closed.
+        val badCapEnv = dadSender.seal(3L, "audio.set_volume_cap|85.0".toByteArray(Charsets.UTF_8))
+        val badCapReceipt = session.handleSealedParentCommand(badCapEnv, vrReceiver)
+        assertTrue(badCapReceipt is CommandReceipt.Rejected)
+
+        // Authenticated resume restores cinema playback cleanly.
+        val resumeEnv = dadSender.seal(4L, "media.transport|play".toByteArray(Charsets.UTF_8))
+        val resumeReceipt = session.handleSealedParentCommand(resumeEnv, vrReceiver)
+        assertTrue(resumeReceipt is CommandReceipt.Accepted)
+        assertFalse(session.dadCopilotPaused)
+        assertTrue(session.cinemaPlaying)
+
+        // 20-20-20 Rest Sanctuary activation (automatic at 1200s active VR), non-skippable 20s countdown,
+        // Control Deck auto-closed during rest, and automatic return to Cinema world after 20s.
+        session.toggleDiegeticMenu()
+        assertTrue(session.diegeticMenuOpen)
+        session.restTimer.tickActive(RestTimerPolicy.WORK_INTERVAL_S)
+        assertEquals(RestMode.REST_BREAK_20S, session.restTimer.mode)
+        assertTrue(session.enforceRestStateGuards())
+        assertFalse(session.diegeticMenuOpen)
+        assertFalse(session.autoWalkEnabled)
+
+        // Dad-triggered rest also transitions cleanly to 09-zen-lantern-courtyard and back after 20s.
+        session.restTimer.tickRest(RestTimerPolicy.REST_DURATION_S)
+        assertEquals(RestMode.ACTIVE, session.restTimer.mode)
+        val restEnv = dadSender.seal(5L, "safety.trigger_rest|".toByteArray(Charsets.UTF_8))
+        assertTrue(session.handleSealedParentCommand(restEnv, vrReceiver) is CommandReceipt.Accepted)
+        assertEquals(RestMode.REST_BREAK_20S, session.restTimer.mode)
+        assertEquals(RestTimerPolicy.REST_SANCTUARY_WORLD, session.activeWorld)
+        assertEquals(20L, session.restTimer.remainingRestSeconds())
+        session.restTimer.tickRest(19L)
+        assertEquals(RestMode.REST_BREAK_20S, session.restTimer.mode)
+        assertFalse(session.finishRestBreakIfElapsed())
+        session.restTimer.tickRest(1L)
+        assertEquals(RestMode.ACTIVE, session.restTimer.mode)
+        assertTrue(session.finishRestBreakIfElapsed())
+        assertEquals(ChaosVrSessionController.CINEMA_WORLD_SLUG, session.activeWorld)
+
+        // 3. Caliber v2.1 UI invariants on Rest Sanctuary & 3D Stereo Control Deck.
+        assertEquals("#0F172A", VisorTouchShield.COLOR_DARK_BG)
+        assertEquals("#4ADE32", VisorTouchShield.COLOR_HOLD_FILL)
+        assertEquals("#64748B", VisorTouchShield.COLOR_TRACK)
+        assertTrue(OverlayLayoutPolicy.MIN_DISMISS_TOUCH_DP >= 48)
+    }
+
+    private fun encodeFullScalePcm16(frames: Int, channels: Int): ByteArray {
+        val sampleCount = frames * channels
+        val bb = ByteBuffer.allocate(sampleCount * 2).order(ByteOrder.LITTLE_ENDIAN)
+        for (i in 0 until sampleCount) {
+            bb.putShort(if (i % 2 == 0) Short.MAX_VALUE else (-32_000).toShort())
+        }
+        return bb.array()
     }
 }

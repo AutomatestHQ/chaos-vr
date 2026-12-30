@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 package org.automatest.chaosvr.media
 
+import org.automatest.chaosvr.ui.caliber.CaliberAsyncAction
 import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicLong
 
@@ -26,6 +27,7 @@ class CompanionCatalogCoordinator(
     },
     private val onPersistRotatedConfig: (CompanionPairingConfig) -> Unit = {},
     private val onStateChanged: (Snapshot) -> Unit = {},
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
 ) {
     data class Snapshot(
         val config: CompanionPairingConfig?,
@@ -34,6 +36,8 @@ class CompanionCatalogCoordinator(
         val inFlight: Boolean,
         val lastFailed: Boolean,
         val hideHint: Boolean = false,
+        val lastSeenEpochMs: Long? = null,
+        val errorReason: String? = null,
     )
 
     private val stateLock = Any()
@@ -55,6 +59,12 @@ class CompanionCatalogCoordinator(
     @Volatile var lastFailed: Boolean = false
         private set
 
+    @Volatile var lastSeenEpochMs: Long? = null
+        private set
+
+    @Volatile var lastErrorReason: String? = null
+        private set
+
     fun isCatalogEmpty(): Boolean = synchronized(stateLock) {
         activeCatalog.movies.isEmpty() && activeCatalog.experiences.isEmpty()
     }
@@ -66,6 +76,7 @@ class CompanionCatalogCoordinator(
             activeCatalog = initialCatalog
             inFlight = false
             lastFailed = false
+            lastErrorReason = null
         }
     }
 
@@ -90,7 +101,11 @@ class CompanionCatalogCoordinator(
         return if (shouldFetch) requestFetch(force = false) else false
     }
 
-    fun onManualRefresh(): Boolean = requestFetch(force = true)
+    /**
+     * Manual refresh (button tap or pull-to-refresh). Uses the in-flight dedupe lock by default
+     * (`force = false`) so concurrent taps coalesce cleanly instead of stampeding the companion.
+     */
+    fun onManualRefresh(force: Boolean = false): Boolean = requestFetch(force = force)
 
     /**
      * Triggered by Android `ConnectivityManager.NetworkCallback` on Wi-Fi <-> 5G switch or
@@ -150,6 +165,8 @@ class CompanionCatalogCoordinator(
             lastFailed = false
             activeClient = null
             activeCatalog = CompanionCatalog(emptyList(), emptyList())
+            lastSeenEpochMs = null
+            lastErrorReason = null
             statusText = DEFAULT_UNPAIRED_STATUS
             snapshotLocked(hideHint = false)
         }
@@ -167,6 +184,7 @@ class CompanionCatalogCoordinator(
             client = cur
             epoch = epochCounter.incrementAndGet()
             inFlight = true
+            lastErrorReason = null
             cfg = client.config
             statusText = "Companion: Connecting to ${cfg.displayEndpointLabel(null)}..."
             connectingSnap = snapshotLocked(hideHint = false)
@@ -189,6 +207,8 @@ class CompanionCatalogCoordinator(
                         } else {
                             inFlight = false
                             lastFailed = false
+                            lastErrorReason = null
+                            lastSeenEpochMs = clockMs()
                             if (result.updatedConfig != null && result.updatedClient != null) {
                                 activeClient = resolvedClient
                                 rotatedToPersist = resolvedCfg
@@ -217,6 +237,7 @@ class CompanionCatalogCoordinator(
                         } else {
                             inFlight = false
                             lastFailed = true
+                            lastErrorReason = CaliberAsyncAction.redactErrorReason(err.javaClass.simpleName)
                             activeCatalog = CompanionCatalog(emptyList(), emptyList())
                             statusText = "Companion: Offline • ${cfg.displayEndpointLabel(null)} [${err.javaClass.simpleName}]"
                             snapshotLocked(hideHint = false)
@@ -236,6 +257,7 @@ class CompanionCatalogCoordinator(
                 if (activeClient === client && epoch == epochCounter.get()) {
                     inFlight = false
                     lastFailed = true
+                    lastErrorReason = CaliberAsyncAction.redactErrorReason(err.javaClass.simpleName)
                     statusText = "Companion: Offline • ${cfg.displayEndpointLabel(null)} [${err.javaClass.simpleName}]"
                     snapshotLocked(hideHint = false)
                 } else {
@@ -257,6 +279,8 @@ class CompanionCatalogCoordinator(
         inFlight = inFlight,
         lastFailed = lastFailed,
         hideHint = hideHint,
+        lastSeenEpochMs = lastSeenEpochMs,
+        errorReason = lastErrorReason,
     )
 
     companion object {

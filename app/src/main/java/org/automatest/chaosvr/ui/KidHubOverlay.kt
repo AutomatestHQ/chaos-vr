@@ -40,6 +40,8 @@ import org.automatest.chaosvr.media.RemotePlayImmersiveMode
 import org.automatest.chaosvr.media.RemotePlayPreflightReport
 import org.automatest.chaosvr.media.RemotePlayTargetApp
 import org.automatest.chaosvr.media.VrExperienceItem
+import org.automatest.chaosvr.ui.caliber.CaliberAsyncAction
+import org.automatest.chaosvr.ui.caliber.CaliberAsyncActionSnapshot
 import org.automatest.chaosvr.ui.caliber.CaliberVrMotion
 
 /**
@@ -59,6 +61,7 @@ class KidHubOverlay(
     private val onPlaySavedExperience: (VrExperienceItem, CompanionMediaItem) -> Unit = { _, _ -> },
     private val onStreamExtraExperience: (CompanionMediaItem) -> Unit = {},
     private val onRefreshCompanion: () -> Unit = {},
+    private val onRefreshLocalLibraries: () -> Unit = {},
     private val onConnectCompanion: () -> Unit,
     private val onStreamMovie: (CompanionMediaItem) -> Unit,
     private val onDownloadMovie: (CompanionMediaItem) -> Unit,
@@ -111,14 +114,21 @@ class KidHubOverlay(
     private val lookPanel: LinearLayout
     private val expPanel: LinearLayout
     private val expContentScroll: MaxHeightScrollView
+    private val expPullToRefresh: CaliberPullToRefreshScrollView
     private val expListRow: LinearLayout
     private val enjoyPanel: LinearLayout
     private val consolePanel: ConsolePanelView
     private val cinemaContentScroll: MaxHeightScrollView
+    private val cinemaPullToRefresh: CaliberPullToRefreshScrollView
     private val companionMoviesList: LinearLayout
     private val localMoviesRow: LinearLayout
     private val companionStatusExp: TextView
     private val companionStatusEnjoy: TextView
+    private val expRefreshBtn: CaliberAsyncActionButtonView
+    private val enjoyRefreshBtn: CaliberAsyncActionButtonView
+    private val localRefreshBtn: CaliberAsyncActionButtonView
+    private var companionInFlightUi: Boolean = false
+    private var localInFlightUi: Boolean = false
     private val expDownloadSlots = mutableMapOf<String, MutableList<DownloadSlotViews>>()
     private val cinemaDownloadSlots = mutableMapOf<String, MutableList<DownloadSlotViews>>()
     private var lastExpRenderKey: String? = null
@@ -464,15 +474,20 @@ class KidHubOverlay(
             text = context.getString(R.string.hub_companion_exp_default)
             textSize = 11f
             typeface = Typeface.DEFAULT_BOLD
+            fontFeatureSettings = "tnum, zero"
             maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
             setTextColor(Color.parseColor("#FFFFFF"))
             setPadding((12f * density).toInt(), (6f * density).toInt(), (12f * density).toInt(), (6f * density).toInt())
             background = roundCard(Color.argb(225, 22, 32, 51), "#293548", 14f, 1f)
         }
-        val expRefresh = makePill("REFRESH", "#1E293B", "#64748B", "#FFFFFF", "exp_companion_refresh_btn") {
-            onRefreshCompanion()
-        }
+        val expRefresh = CaliberAsyncActionButtonView(
+            context = context,
+            idleLabel = CaliberAsyncAction.DEFAULT_IDLE_LABEL,
+            a11yId = "exp_companion_refresh_btn",
+            onTrigger = onRefreshCompanion,
+        )
+        expRefreshBtn = expRefresh
         val expPair = makePill("PAIR", "#1E293B", "#64748B", "#FFFFFF", "companion_connect_btn") {
             onConnectCompanion()
         }
@@ -501,8 +516,13 @@ class KidHubOverlay(
             layoutParams = LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
             addView(expScroll, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         }
+        expPullToRefresh = CaliberPullToRefreshScrollView(context, expContentScroll) {
+            onRefreshCompanion()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+        }
         expPanel.addView(expHeader)
-        expPanel.addView(expContentScroll)
+        expPanel.addView(expPullToRefresh)
 
         // 3. CINEMA Panel (Private VR Cinema + Companion LAN/Internet + Local Files + Full-3D & Recline Toggles)
         enjoyPanel = LinearLayout(context).apply {
@@ -523,13 +543,23 @@ class KidHubOverlay(
             text = context.getString(R.string.hub_companion_not_paired)
             textSize = 11f
             typeface = Typeface.DEFAULT_BOLD
+            fontFeatureSettings = "tnum, zero"
             maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
             setTextColor(Color.parseColor("#FFFFFF"))
         }
-        val enjoyRefresh = makePill("REFRESH", "#1E293B", "#64748B", "#FFFFFF", "cinema_companion_refresh_btn") {
-            onRefreshCompanion()
-        }
+        enjoyRefreshBtn = CaliberAsyncActionButtonView(
+            context = context,
+            idleLabel = CaliberAsyncAction.DEFAULT_IDLE_LABEL,
+            a11yId = "cinema_companion_refresh_btn",
+            onTrigger = onRefreshCompanion,
+        )
+        localRefreshBtn = CaliberAsyncActionButtonView(
+            context = context,
+            idleLabel = "RESCAN",
+            a11yId = "cinema_local_refresh_btn",
+            onTrigger = onRefreshLocalLibraries,
+        )
         val enjoyPair = makePill("PAIR", "#1E293B", "#64748B", "#FFFFFF", "cinema_companion_btn") {
             onConnectCompanion()
         }
@@ -542,7 +572,9 @@ class KidHubOverlay(
         }
         enjoyHeader.addView(companionStatusEnjoy, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
         enjoyHeader.addView(gap(6))
-        enjoyHeader.addView(enjoyRefresh)
+        enjoyHeader.addView(enjoyRefreshBtn)
+        enjoyHeader.addView(gap(6))
+        enjoyHeader.addView(localRefreshBtn)
         enjoyHeader.addView(gap(6))
         enjoyHeader.addView(enjoyPair)
         enjoyHeader.addView(gap(6))
@@ -572,6 +604,12 @@ class KidHubOverlay(
         cinemaContentScroll = MaxHeightScrollView(context).apply {
             layoutParams = LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
             addView(cinemaContentInner, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        }
+        cinemaPullToRefresh = CaliberPullToRefreshScrollView(context, cinemaContentScroll) {
+            onRefreshCompanion()
+            onRefreshLocalLibraries()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
         }
 
         val formatScroll = HorizontalScrollView(context).apply {
@@ -609,6 +647,7 @@ class KidHubOverlay(
             contentDescription = "cinema_timeline_text"
             textSize = 11f
             typeface = Typeface.DEFAULT_BOLD
+            fontFeatureSettings = "tnum, zero"
             setTextColor(Color.parseColor("#CBD5E1"))
             setPadding((6f * density).toInt(), 0, (6f * density).toInt(), 0)
         }
@@ -695,7 +734,7 @@ class KidHubOverlay(
         formatScroll.addView(formatRow)
 
         enjoyCard.addView(enjoyHeader)
-        enjoyCard.addView(cinemaContentScroll)
+        enjoyCard.addView(cinemaPullToRefresh)
         enjoyCard.addView(transportRow)
         enjoyCard.addView(formatScroll)
         enjoyPanel.addView(enjoyCard)
@@ -1534,6 +1573,25 @@ class KidHubOverlay(
             hintBanner.setOnClickListener(null)
         }
         hintBannerRow.visibility = VISIBLE
+    }
+
+    fun updateCompanionRefreshAction(snapshot: CaliberAsyncActionSnapshot) {
+        companionInFlightUi = snapshot.inFlight
+        expRefreshBtn.render(snapshot)
+        enjoyRefreshBtn.render(snapshot)
+        expPullToRefresh.setRefreshing(companionInFlightUi)
+        cinemaPullToRefresh.setRefreshing(companionInFlightUi || localInFlightUi)
+    }
+
+    fun updateLocalRefreshAction(snapshot: CaliberAsyncActionSnapshot) {
+        localInFlightUi = snapshot.inFlight
+        localRefreshBtn.render(snapshot)
+        cinemaPullToRefresh.setRefreshing(companionInFlightUi || localInFlightUi)
+    }
+
+    fun updateCompanionStatusText(statusText: String) {
+        companionStatusExp.text = statusText
+        companionStatusEnjoy.text = statusText
     }
 
     fun hideHint() {

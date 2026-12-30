@@ -35,6 +35,7 @@ def _generate_synthetic_video(
     height: int,
     video_codec: str = "libvpx-vp9",
     rotate_deg: int = 0,
+    audio_channels: int = 2,
     subtitle_srt: Path | None = None,
     top_left_red_marker: bool = False,
 ) -> None:
@@ -56,7 +57,14 @@ def _generate_synthetic_video(
         cmd += ["-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8", "-b:v", "200k"]
     else:
         cmd += ["-c:v", video_codec, "-b:v", "200k"]
-    cmd += ["-c:a", "aac", "-ac", "2", "-b:a", "96k"]
+    if audio_channels == 1:
+        cmd += ["-c:a", "aac", "-ac", "1", "-b:a", "96k"]
+    elif audio_channels == 6:
+        cmd += ["-af", "pan=5.1|FL=c0|FR=c0|FC=c0|LFE=c0|BL=c0|BR=c0", "-c:a", "aac", "-ac", "6", "-b:a", "192k"]
+    elif audio_channels == 8:
+        cmd += ["-af", "pan=7.1|FL=c0|FR=c0|FC=c0|LFE=c0|BL=c0|BR=c0|SL=c0|SR=c0", "-c:a", "flac", "-ac", "8"]
+    else:
+        cmd += ["-c:a", "aac", "-ac", str(audio_channels), "-b:a", "96k"]
     target_out = out_path.with_suffix(".unrot" + out_path.suffix) if rotate_deg in (90, 180, 270) else out_path
     cmd += [str(target_out)]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
@@ -385,10 +393,113 @@ class UniversalMediaE2EMatrixTest(unittest.TestCase):
                                 context=ctx, timeout=10,
                             )
                     self.assertEqual(err_504.exception.code, 504)
+                    err_504_body = json.loads(err_504.exception.read().decode("utf-8"))
+                    self.assertEqual(err_504_body.get("error"), "subtitle_timeout")
                     self.assertEqual(len(spawned), 1)
                     self.assertIsNotNone(spawned[0].poll())
             finally:
                 srv.shutdown()
+
+    def test_multichannel_cinema_stream_504_nonhang_and_caliber_sanctuary_journey(self) -> None:
+        """Real 1/2/6/8-channel media stream decode + 504 subtitle_timeout non-hang + Caliber v2.1 sanctuary checks (#118)."""
+        has_ffmpeg = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cert_dir = root / "tls"
+            movies_dir = root / "movies"
+            exp_dir = root / "experiences"
+            movies_dir.mkdir()
+            exp_dir.mkdir()
+
+            channel_specs = [
+                ("mc_01_mono.mkv", 1),
+                ("mc_02_stereo.mkv", 2),
+                ("mc_06_surround51.mkv", 6),
+                ("mc_08_surround71.mkv", 8),
+            ]
+            for name, ch in channel_specs:
+                target = movies_dir / name
+                if has_ffmpeg:
+                    _generate_synthetic_video(
+                        target,
+                        width=160,
+                        height=90,
+                        video_codec="libvpx-vp9",
+                        audio_channels=ch,
+                    )
+                else:
+                    target.write_bytes(f"SYNTHETIC-{ch}CH-".encode("utf-8") * 32)
+
+            media_transcoder.clear_probe_cache()
+            cert_path, _, spki_pin = companion_server.ensure_pinned_tls_cert(cert_dir, san_ips=["127.0.0.1"])
+            srv = companion_server.CompanionServer(
+                movies_dir, exp_dir, host="127.0.0.1", port=0, cert_dir=cert_dir,
+            )
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                ctx = ssl.create_default_context(cafile=str(cert_path))
+                ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+                base = f"https://127.0.0.1:{srv.port}"
+
+                nonce = secrets.token_hex(16)
+                with urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"{base}/api/v1/catalog",
+                        headers={"X-ChaosVR-Token": srv.token, "X-ChaosVR-Nonce": nonce},
+                    ),
+                    context=ctx, timeout=10,
+                ) as resp:
+                    self.assertEqual(resp.status, 200)
+                    expected_proof = companion_server.compute_server_proof(srv.token, spki_pin, nonce, "/api/v1/catalog")
+                    self.assertEqual(resp.headers.get("X-ChaosVR-Server-Proof"), expected_proof)
+                    catalog = json.loads(resp.read().decode("utf-8"))
+
+                by_name = {item["filename"]: item for item in catalog["movies"]}
+                self.assertEqual(set(by_name.keys()), {name for name, _ in channel_specs})
+
+                if has_ffmpeg:
+                    for name, expected_ch in channel_specs:
+                        self.assertEqual(by_name[name]["audio_channels"], expected_ch)
+                        stream_path = by_name[name]["stream_path"]
+                        with urllib.request.urlopen(
+                            urllib.request.Request(
+                                f"{base}{stream_path}",
+                                headers={"X-ChaosVR-Token": srv.token, "X-ChaosVR-Nonce": secrets.token_hex(16)},
+                            ),
+                            context=ctx, timeout=15,
+                        ) as resp:
+                            self.assertEqual(resp.status, 200)
+                            streamed_bytes = resp.read()
+                        # Decode live streamed container to raw float32 PCM and verify expected channel layout & non-silent energy.
+                        dec = subprocess.run(
+                            [
+                                "ffmpeg", "-hide_banner", "-loglevel", "error",
+                                "-i", "pipe:0",
+                                "-vn", "-f", "f32le", "-acodec", "pcm_f32le", "-ac", str(expected_ch), "pipe:1",
+                            ],
+                            input=streamed_bytes,
+                            capture_output=True,
+                            timeout=15,
+                            check=False,
+                        )
+                        self.assertEqual(dec.returncode, 0, f"PCM decode failed for {name}: {dec.stderr!r}")
+                        self.assertGreater(len(dec.stdout), expected_ch * 4 * 100)
+                        self.assertEqual(len(dec.stdout) % (expected_ch * 4), 0)
+            finally:
+                srv.shutdown()
+
+        # Verify Caliber v2.1 UI/UX invariants on Rest Sanctuary & 3D Stereo Control Deck sources.
+        repo_root = Path(__file__).resolve().parents[1]
+        rest_overlay = (repo_root / "app/src/main/java/org/automatest/chaosvr/ui/RestSanctuaryOverlay.kt").read_text(encoding="utf-8")
+        colors_xml = (repo_root / "app/src/main/res/values/colors.xml").read_text(encoding="utf-8").upper()
+        hub_overlay = (repo_root / "app/src/main/java/org/automatest/chaosvr/ui/KidHubOverlay.kt").read_text(encoding="utf-8")
+        self.assertIn("#0F172A", colors_xml)
+        self.assertIn("#4ADE32", colors_xml)
+        self.assertIn("voxel_emerald_luminous", rest_overlay)
+        self.assertIn("rest_sanctuary_banner", rest_overlay)
+        self.assertIn("MIN_DISMISS_TOUCH_DP", hub_overlay)
+        self.assertIn("hub_action_saved", hub_overlay)
 
     def test_live_tunnel_rotation_cvrb1_beacon_failover_end_to_end(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

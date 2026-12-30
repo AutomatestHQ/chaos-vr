@@ -140,4 +140,63 @@ final class ChaosVRCoreTests: XCTestCase {
         ctrl.unpair()
         XCTAssertTrue(store.isManuallyUnpaired)
     }
+
+    @MainActor
+    func testCaliberAsyncActionFourPhaseLifecycleAndReconnectRefresh() async {
+        let controller = CaliberAsyncActionController(idleLabel: "Refresh")
+        XCTAssertEqual(controller.phase, .idle)
+        XCTAssertEqual(controller.currentLabel, "Refresh")
+        XCTAssertEqual(CaliberAsyncActionTokens.pressScale(reduceMotion: false), 0.97, accuracy: 0.0001)
+        XCTAssertEqual(CaliberAsyncActionTokens.pressScale(reduceMotion: true), 1.0, accuracy: 0.0001)
+        XCTAssertEqual(CaliberAsyncActionTokens.opticalSwapDurationMs(reduceMotion: false), 180)
+        XCTAssertEqual(CaliberAsyncActionTokens.opticalSwapDurationMs(reduceMotion: true), 0)
+        XCTAssertEqual(CaliberAsyncActionTokens.confirmPulseDurationMs(reduceMotion: false), 220)
+        XCTAssertEqual(CaliberAsyncActionTokens.confirmPulseDurationMs(reduceMotion: true), 0)
+
+        // In-flight dedupe lock rejects concurrent taps while loading
+        XCTAssertTrue(controller.beginAction())
+        XCTAssertEqual(controller.phase, .loading)
+        XCTAssertEqual(controller.lastHapticCue, .tap)
+        XCTAssertFalse(controller.beginAction())
+
+        // Success phase transitions to "✓ Updated" with confirm haptic and freshness timestamp
+        let now = Date(timeIntervalSince1970: 1_766_952_000)
+        XCTAssertTrue(controller.completeSuccess(now: now, autoReset: false))
+        XCTAssertEqual(controller.phase, .success)
+        XCTAssertEqual(controller.currentLabel, "✓ Updated")
+        XCTAssertEqual(controller.lastHapticCue, .confirm)
+        XCTAssertEqual(controller.lastUpdatedAt, now)
+        XCTAssertEqual(CaliberAsyncActionTokens.formatRelativeAge(lastSeen: now, now: now.addingTimeInterval(2)), "Just now")
+        XCTAssertEqual(CaliberAsyncActionTokens.formatRelativeAge(lastSeen: now, now: now.addingTimeInterval(1860)), "31m ago")
+        XCTAssertEqual(
+            CaliberAsyncActionTokens.formatCompanionFreshness(isPaired: true, isOnline: false, lastSeen: now, now: now.addingTimeInterval(1860)),
+            "Offline · 31m ago"
+        )
+
+        // Error redacts secrets/URLs and exposes 1-tap Retry
+        XCTAssertTrue(controller.completeError("https://192.168.1.5:8765?token=secret123456"))
+        XCTAssertEqual(controller.phase, .error)
+        XCTAssertEqual(controller.currentLabel, "Retry")
+        XCTAssertEqual(controller.lastHapticCue, .reject)
+        XCTAssertFalse(controller.errorMessage?.contains("secret123456") ?? true)
+
+        // Dispose prevents further mutations
+        controller.dispose()
+        XCTAssertEqual(controller.phase, .idle)
+        XCTAssertFalse(controller.beginAction())
+
+        // ReconnectController refresh updates lastSeenAt when paired and online
+        let suiteName = "org.automatest.chaosvr.refresh.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = CompanionPairingStore(defaults: defaults, service: suiteName)
+        let ctrl = CompanionReconnectController(store: store)
+        let pin = String(repeating: "c", count: 64)
+        let cfg = CompanionPairingConfig(host: "192.168.1.77", port: 8765, spkiPinHex: pin, token: "0123456789abcdef")
+        XCTAssertTrue(ctrl.updatePairedConfig(cfg))
+        ctrl.handleTransportTransition(.wifi, now: now)
+        let refreshed = await ctrl.refreshCompanion(now: now.addingTimeInterval(5))
+        XCTAssertTrue(refreshed)
+        XCTAssertEqual(ctrl.lastSeenAt, now.addingTimeInterval(5))
+    }
 }

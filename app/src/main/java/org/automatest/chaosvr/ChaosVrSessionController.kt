@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 package org.automatest.chaosvr
 
+import org.automatest.chaosvr.copilot.ChaosEnvelopeV3
 import org.automatest.chaosvr.copilot.CommandReceipt
 import org.automatest.chaosvr.copilot.DadCopilotCommandRouter
+import org.automatest.chaosvr.copilot.SealedEnvelopeV3
 import org.automatest.chaosvr.depth.DepthRuntimeController
 import org.automatest.chaosvr.gl.StereoWorldScene
 import org.automatest.chaosvr.media.CardooInputRouter
@@ -141,6 +143,9 @@ class ChaosVrSessionController {
         private set
     @Volatile
     var cinemaPlaying: Boolean = false
+        private set
+    @Volatile
+    var dadCopilotPaused: Boolean = false
         private set
     @Volatile
     var cinemaChannels: Int = 0
@@ -282,9 +287,41 @@ class ChaosVrSessionController {
                 }
                 "safety.trigger_rest" -> triggerRestBreak()
                 "safety.end_session" -> restTimer.parentEndSession()
+                "media.transport" -> when (arg) {
+                    "pause" -> {
+                        dadCopilotPaused = true
+                        cinemaPlaying = false
+                    }
+                    "play" -> {
+                        dadCopilotPaused = false
+                        if (cinemaNowPlaying != null || cinemaActiveMediaKey != null) {
+                            cinemaPlaying = true
+                        }
+                    }
+                    "stop" -> {
+                        dadCopilotPaused = false
+                        cinemaPlaying = false
+                    }
+                }
             }
         }
         return receipt
+    }
+
+    /**
+     * Authenticates and decrypts a sealed ChaosEnvelopeV3 parent command (ECDSA-P256 + HKDF-SHA256 +
+     * AES-256-GCM + monotonic anti-replay) and dispatches it through DadCopilotCommandRouter.
+     * Throws SecurityException (fail-closed) on tampered signature or replayed sequence.
+     */
+    fun handleSealedParentCommand(
+        envelope: SealedEnvelopeV3,
+        channel: ChaosEnvelopeV3,
+    ): CommandReceipt {
+        val raw = channel.open(envelope).toString(Charsets.UTF_8).trim()
+        val sep = raw.indexOf('|')
+        val command = if (sep >= 0) raw.substring(0, sep).trim() else raw
+        val arg = if (sep >= 0) raw.substring(sep + 1).trim() else ""
+        return handleParentCommand(command, arg)
     }
 
     fun evaluateWidevine(protected: Boolean, hasEglExt: Boolean) =

@@ -24,6 +24,8 @@ public final class CompanionReconnectController: ObservableObject {
     @Published public private(set) var activeTransport: CompanionNetworkTransport = .offline
     @Published public private(set) var statusText: String = "Companion: Not paired. Tap Pair Companion."
     @Published public private(set) var preferTunnel: Bool = false
+    @Published public private(set) var lastSeenAt: Date? = nil
+    @Published public private(set) var isRefreshing: Bool = false
 
     private let store: CompanionPairingStore
     private let monitorQueue = DispatchQueue(label: "org.automatest.chaosvr.nwpath", qos: .utility)
@@ -120,7 +122,31 @@ public final class CompanionReconnectController: ObservableObject {
         store.clearPairing(manual: true)
         activeConfig = nil
         preferTunnel = false
+        lastSeenAt = nil
+        isRefreshing = false
         statusText = "Companion: Not paired. Tap Pair Companion."
+    }
+
+    /// Deduplicated manual/pull-to-refresh companion sync for SwiftUI `.refreshable` and K03 controls.
+    @discardableResult
+    public func refreshCompanion(now: Date = Date()) async -> Bool {
+        guard !isRefreshing else { return false }
+        guard let cfg = activeConfig else {
+            statusText = "Companion: Not paired. Tap Pair Companion."
+            return false
+        }
+        guard activeTransport != .offline else {
+            statusText = "Companion: Offline · Waiting for network"
+            return false
+        }
+        isRefreshing = true
+        defer { isRefreshing = false }
+        lastReconnectAt = now
+        let mode = preferTunnel ? "Internet" : "LAN"
+        onReconnectRequested(cfg, activeTransport, preferTunnel)
+        lastSeenAt = now
+        statusText = "Companion: \(mode) · \(cfg.host):\(cfg.port)"
+        return true
     }
 
     private func triggerReconnectIfAllowed(

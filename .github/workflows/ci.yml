@@ -56,6 +56,26 @@ jobs:
           cmake --build build-host -j4
           ctest --test-dir build-host --output-on-failure
 
+  shaft-e2e-journey:
+    name: SHAFT Real Media, 82 dBA HRTF & 504 Timeout E2E Journey (#118)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v4
+        with:
+          distribution: temurin
+          java-version: "25"
+      - name: Build Native Host HRTF 82 dBA Binary & Run SHAFT E2E Journey Suite
+        run: |
+          cmake -S native -B build-host -DCHAOSVR_BUILD_TESTS=ON
+          cmake --build build-host --target test_w4_media_hrtf -j4
+          mvn -B -f e2e-shaft/pom.xml test -Dtest=CompanionUniversalMediaE2ETest
+
   android-ndk-build-lint:
     name: Android NDK arm64-v8a Build, Unit Tests & Lint
     runs-on: ubuntu-latest
