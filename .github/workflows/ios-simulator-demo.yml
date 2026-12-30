@@ -1,0 +1,375 @@
+# SPDX-License-Identifier: MIT
+name: iOS Simulator Demo Capture
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - "ios-player/**"
+      - ".github/workflows/ios-simulator-demo.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-sim-demo-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  capture-ios-simulator-demo:
+    name: iOS Simulator Build, UI Journey & GIF Capture (macos-15)
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install xcodegen and ffmpeg
+        run: |
+          set -euo pipefail
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          export HOMEBREW_NO_INSTALL_CLEANUP=1
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            brew install ffmpeg
+          fi
+          xcodegen --version
+          ffmpeg -version | head -n 2
+
+      - name: Select and boot available iPhone Simulator
+        id: sim
+        run: |
+          set -euo pipefail
+          SIM_UDID="$(python3 - <<'PY'
+          import json, subprocess, sys
+
+          raw = subprocess.check_output(
+              ["xcrun", "simctl", "list", "devices", "available", "-j"],
+              text=True,
+          )
+          data = json.loads(raw)
+          devices = data.get("devices", {})
+
+          preferred = [
+              "iPhone 16 Pro",
+              "iPhone 16",
+              "iPhone 15 Pro",
+              "iPhone 15",
+          ]
+          candidates = []
+          for runtime, devs in devices.items():
+              if "iOS-" not in runtime:
+                  continue
+              for dev in devs:
+                  if not dev.get("isAvailable"):
+                      continue
+                  name = dev.get("name", "")
+                  if not name.startswith("iPhone"):
+                      continue
+                  rank = preferred.index(name) if name in preferred else len(preferred)
+                  candidates.append((rank, runtime, name, dev["udid"]))
+          if not candidates:
+              sys.exit("No available iOS iPhone Simulator found")
+          # Prefer highest matching model, then newest iOS runtime
+          candidates.sort(key=lambda item: (item[0], -int("".join(ch for ch in item[1].split("iOS-")[-1] if ch.isdigit()) or "0"), item[2]))
+          chosen = candidates[0]
+          print(f"Chosen simulator: {chosen[2]} ({chosen[1]}) -> {chosen[3]}", file=sys.stderr)
+          print(chosen[3])
+          PY
+          )"
+          echo "udid=${SIM_UDID}" >> "$GITHUB_OUTPUT"
+          xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+          xcrun simctl ui "$SIM_UDID" appearance dark || true
+          xcrun simctl status_bar "$SIM_UDID" override \
+            --time "9:41" \
+            --batteryState charged \
+            --batteryLevel 100 \
+            --wifiBars 3 \
+            --cellularMode active \
+            --cellularBars 4 || true
+
+      - name: Generate simulator Xcode project, build & record real UI journey
+        id: capture
+        env:
+          SIM_UDID: ${{ steps.sim.outputs.udid }}
+        run: |
+          set -euo pipefail
+          REPO_ROOT="$(pwd)"
+          PROJ_DIR="$RUNNER_TEMP/ios-sim-proj"
+          DERIVED="$RUNNER_TEMP/ios-sim-derived"
+          OUT_DIR="$RUNNER_TEMP/ios-sim-demo-out"
+          rm -rf "$PROJ_DIR" "$DERIVED" "$OUT_DIR"
+          mkdir -p "$PROJ_DIR/UITests" "$OUT_DIR/inspect"
+
+          # Create simulator Info.plist derived from Support/Info.xtool.plist (DTPlatformName=iphonesimulator)
+          python3 - "$REPO_ROOT/ios-player/Support/Info.xtool.plist" "$PROJ_DIR/Info.sim.plist" <<'PY'
+          import plistlib, sys
+          from pathlib import Path
+
+          BANNED_COPPA = {
+              "NSMicrophoneUsageDescription",
+              "NSCameraUsageDescription",
+              "NSUserTrackingUsageDescription",
+              "NSLocationWhenInUseUsageDescription",
+              "NSLocationAlwaysUsageDescription",
+              "NSLocationAlwaysAndWhenInUseUsageDescription",
+              "NSContactsUsageDescription",
+              "NSPhotoLibraryUsageDescription",
+              "NSPhotoLibraryAddUsageDescription",
+              "NSBluetoothAlwaysUsageDescription",
+              "NSCalendarsUsageDescription",
+          }
+          src = Path(sys.argv[1])
+          dst = Path(sys.argv[2])
+          info = plistlib.loads(src.read_bytes())
+          assert not (BANNED_COPPA & set(info.keys())), f"COPPA keys present: {BANNED_COPPA & set(info.keys())}"
+          ats = info.get("NSAppTransportSecurity") or {}
+          assert ats.get("NSAllowsArbitraryLoads") is False, ats
+          info["DTPlatformName"] = "iphonesimulator"
+          info["CFBundleExecutable"] = "ChaosVRApp"
+          info["CFBundleSupportedPlatforms"] = ["iPhoneSimulator"]
+          dst.write_bytes(plistlib.dumps(info))
+          PY
+
+          cat > "$PROJ_DIR/UITests/ChaosVRDemoUITests.swift" <<'SWIFT'
+          // SPDX-License-Identifier: MIT
+          import XCTest
+
+          final class ChaosVRDemoUITests: XCTestCase {
+              override func setUpWithError() throws {
+                  continueAfterFailure = false
+              }
+
+              @MainActor
+              func testCaptureRealIosDemoJourney() throws {
+                  let app = XCUIApplication(bundleIdentifier: "org.automatest.chaosvr")
+                  app.activate()
+
+                  XCTAssertTrue(app.staticTexts["Chaos VR"].waitForExistence(timeout: 10))
+                  XCTAssertTrue(app.staticTexts["82 dBA"].waitForExistence(timeout: 5))
+                  XCTAssertTrue(app.staticTexts["0 Mic/Cam"].waitForExistence(timeout: 5))
+
+                  // Hold on initial Caliber v2.1 + Voxel Emerald dashboard
+                  Thread.sleep(forTimeInterval: 1.0)
+
+                  // Scroll smoothly to Cinema Acoustic Preset controls
+                  app.swipeUp()
+                  Thread.sleep(forTimeInterval: 0.6)
+
+                  let cinemaBtn = app.buttons["Cinema"]
+                  if cinemaBtn.waitForExistence(timeout: 3) {
+                      cinemaBtn.tap()
+                      Thread.sleep(forTimeInterval: 0.7)
+                  }
+
+                  let stereoBtn = app.buttons["Stereo"]
+                  if stereoBtn.waitForExistence(timeout: 3) {
+                      stereoBtn.tap()
+                      Thread.sleep(forTimeInterval: 0.7)
+                  }
+
+                  let hrtfBtn = app.buttons["HRTF 5.1"]
+                  if hrtfBtn.waitForExistence(timeout: 3) {
+                      hrtfBtn.tap()
+                      Thread.sleep(forTimeInterval: 0.6)
+                  }
+
+                  // Scroll back up and demonstrate ADR-007 non-skippable 20s Eye-Rest Sanctuary
+                  app.swipeDown()
+                  Thread.sleep(forTimeInterval: 0.5)
+
+                  let restBtn = app.buttons["Preview 20s Eye-Rest Sanctuary"]
+                  XCTAssertTrue(restBtn.waitForExistence(timeout: 5))
+                  restBtn.tap()
+                  Thread.sleep(forTimeInterval: 1.8)
+              }
+          }
+          SWIFT
+
+          cat > "$PROJ_DIR/project.yml" <<YAML
+          name: ChaosVRSimulator
+          options:
+            deploymentTarget:
+              iOS: "17.0"
+          settings:
+            base:
+              SWIFT_VERSION: "6.0"
+              IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+              CODE_SIGN_IDENTITY: "-"
+              DEVELOPMENT_TEAM: ""
+          targets:
+            ChaosVRCore:
+              type: library.static
+              platform: iOS
+              sources:
+                - path: ${REPO_ROOT}/ios-player/ChaosVR
+                  excludes:
+                    - Resources
+            ChaosVRApp:
+              type: application
+              platform: iOS
+              sources:
+                - path: ${REPO_ROOT}/ios-player/Sources/ChaosVRApp
+                - path: ${REPO_ROOT}/ios-player/ChaosVR/Resources
+              dependencies:
+                - target: ChaosVRCore
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: org.automatest.chaosvr
+                  PRODUCT_NAME: ChaosVRApp
+                  INFOPLIST_FILE: Info.sim.plist
+                  GENERATE_INFOPLIST_FILE: NO
+                  ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+            ChaosVRDemoUITests:
+              type: bundle.ui-testing
+              platform: iOS
+              sources:
+                - path: UITests
+              dependencies:
+                - target: ChaosVRApp
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: org.automatest.chaosvr.uitests
+                  GENERATE_INFOPLIST_FILE: YES
+                  TEST_TARGET_NAME: ChaosVRApp
+          schemes:
+            ChaosVRApp:
+              build:
+                targets:
+                  ChaosVRApp: all
+                  ChaosVRDemoUITests: [test]
+              test:
+                targets:
+                  - ChaosVRDemoUITests
+          YAML
+
+          (
+            cd "$PROJ_DIR"
+            xcodegen generate
+            xcodebuild build-for-testing \
+              -project ChaosVRSimulator.xcodeproj \
+              -scheme ChaosVRApp \
+              -destination "id=${SIM_UDID}" \
+              -derivedDataPath "$DERIVED" \
+              -sdk iphonesimulator \
+              CODE_SIGN_IDENTITY="-" \
+              DEVELOPMENT_TEAM=""
+          )
+
+          APP_PATH="$DERIVED/Build/Products/Debug-iphonesimulator/ChaosVRApp.app"
+          test -d "$APP_PATH"
+          test -f "$APP_PATH/ChaosVRApp"
+          python3 - "$APP_PATH/Info.plist" <<'PY'
+          import plistlib, sys
+          from pathlib import Path
+
+          info = plistlib.loads(Path(sys.argv[1]).read_bytes())
+          assert info.get("DTPlatformName") == "iphonesimulator", info.get("DTPlatformName")
+          assert info.get("CFBundleIdentifier") == "org.automatest.chaosvr", info.get("CFBundleIdentifier")
+          assert info.get("CFBundleExecutable") == "ChaosVRApp", info.get("CFBundleExecutable")
+          print("[PASS] Verified simulator bundle:", info.get("CFBundleIdentifier"), info.get("DTPlatformName"))
+          PY
+
+          xcrun simctl install "$SIM_UDID" "$APP_PATH"
+          xcrun simctl launch "$SIM_UDID" org.automatest.chaosvr
+          sleep 2
+
+          # Verify ChaosVRApp process remains alive
+          if ! xcrun simctl spawn "$SIM_UDID" launchctl list | grep -qi "org.automatest.chaosvr"; then
+            echo "ChaosVRApp process not alive after launch!" >&2
+            exit 1
+          fi
+
+          # Capture crisp poster screenshot from live running simulator app
+          xcrun simctl io "$SIM_UDID" screenshot --type=png "$OUT_DIR/ios-preview-raw.png"
+          ffmpeg -y -i "$OUT_DIR/ios-preview-raw.png" \
+            -vf "scale=360:-1:flags=lanczos" \
+            -frames:v 1 "$OUT_DIR/ios-preview.png"
+
+          # Record real interactive UI journey on booted simulator
+          RAW_MOV="$OUT_DIR/ios-demo-raw.mov"
+          xcrun simctl io "$SIM_UDID" recordVideo --codec=h264 --force "$RAW_MOV" &
+          REC_PID=$!
+          sleep 0.4
+
+          TEST_RC=0
+          (
+            cd "$PROJ_DIR"
+            xcodebuild test-without-building \
+              -project ChaosVRSimulator.xcodeproj \
+              -scheme ChaosVRApp \
+              -destination "id=${SIM_UDID}" \
+              -derivedDataPath "$DERIVED" \
+              -only-testing:ChaosVRDemoUITests/ChaosVRDemoUITests/testCaptureRealIosDemoJourney
+          ) || TEST_RC=$?
+
+          kill -INT "$REC_PID" || true
+          wait "$REC_PID" || true
+
+          if [ "$TEST_RC" -ne 0 ]; then
+            echo "XCUITest demo journey failed with exit code $TEST_RC" >&2
+            exit "$TEST_RC"
+          fi
+
+          test -s "$RAW_MOV"
+          DUR="$(ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "$RAW_MOV")"
+          echo "Recorded raw simulator video duration: ${DUR}s"
+
+          # Trim leading XCUITest runner startup overhead if duration > 7.5s so loop stays crisp (~6.5s)
+          START_SEC="$(python3 - "$DUR" <<'PY'
+          import sys
+          d = float(sys.argv[1])
+          print(f"{max(0.0, d - 6.8):.2f}" if d > 7.5 else "0.00")
+          PY
+          )"
+
+          PALETTE="$OUT_DIR/palette.png"
+          GIF_OUT="$OUT_DIR/ios-demo.gif"
+          ffmpeg -y -ss "$START_SEC" -i "$RAW_MOV" \
+            -vf "fps=10,scale=360:-1:flags=lanczos,palettegen=stats_mode=diff" \
+            "$PALETTE"
+          ffmpeg -y -ss "$START_SEC" -i "$RAW_MOV" -i "$PALETTE" \
+            -lavfi "fps=10,scale=360:-1:flags=lanczos[x];[x][1:v]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle" \
+            "$GIF_OUT"
+
+          GIF_BYTES="$(wc -c < "$GIF_OUT" | tr -d ' ')"
+          echo "Initial ios-demo.gif size: ${GIF_BYTES} bytes"
+          if [ "$GIF_BYTES" -gt 1500000 ]; then
+            echo "Re-encoding with 8fps / 320px / 128 colors to stay <= 1.5 MB..."
+            ffmpeg -y -ss "$START_SEC" -i "$RAW_MOV" \
+              -vf "fps=8,scale=320:-1:flags=lanczos,palettegen=max_colors=128:stats_mode=diff" \
+              "$PALETTE"
+            ffmpeg -y -ss "$START_SEC" -i "$RAW_MOV" -i "$PALETTE" \
+              -lavfi "fps=8,scale=320:-1:flags=lanczos[x];[x][1:v]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle" \
+              "$GIF_OUT"
+            GIF_BYTES="$(wc -c < "$GIF_OUT" | tr -d ' ')"
+            echo "Re-encoded ios-demo.gif size: ${GIF_BYTES} bytes"
+          fi
+          test "$GIF_BYTES" -le 1500000
+
+          # Extract 4 inspection frames across the GIF for visual zero-PII & non-blank review
+          ffmpeg -y -i "$GIF_OUT" -vf "select='eq(n,0)+eq(n,18)+eq(n,36)+eq(n,54)'" -vsync 0 "$OUT_DIR/inspect/frame-%02d.png" || true
+          ls -lh "$OUT_DIR/ios-demo.gif" "$OUT_DIR/ios-preview.png" "$OUT_DIR/inspect/"
+          echo "out_dir=${OUT_DIR}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload real iOS Simulator demo GIF & poster PNG artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: chaos-vr-ios-simulator-demo
+          path: |
+            ${{ steps.capture.outputs.out_dir }}/ios-demo.gif
+            ${{ steps.capture.outputs.out_dir }}/ios-preview.png
+            ${{ steps.capture.outputs.out_dir }}/inspect/*.png
+          retention-days: 14
