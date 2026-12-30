@@ -42,6 +42,7 @@ class CaliberPullToRefreshScrollView(
     private val indicatorSpinner: ProgressBar
     private val indicatorLabel: TextView
 
+    private var activePointerId = MotionEvent.INVALID_POINTER_ID
     private var touchDownX = 0f
     private var touchDownY = 0f
     private var draggingPull = false
@@ -106,20 +107,25 @@ class CaliberPullToRefreshScrollView(
         if (isRefreshing) return false
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                activePointerId = ev.getPointerId(0)
                 touchDownX = ev.x
                 touchDownY = ev.y
                 draggingPull = false
                 currentDampedPullDp = 0f
             }
             MotionEvent.ACTION_MOVE -> {
-                val dx = abs(ev.x - touchDownX)
-                val dy = ev.y - touchDownY
+                val pIdx = ev.findPointerIndex(activePointerId)
+                if (pIdx < 0) return false
+                val dx = abs(ev.getX(pIdx) - touchDownX)
+                val dy = ev.getY(pIdx) - touchDownY
                 if (scrollView.scrollY == 0 && dy > touchSlop && dy > dx * 1.25f) {
                     draggingPull = true
                     return true
                 }
             }
+            MotionEvent.ACTION_POINTER_UP -> handleSecondaryPointerUp(ev)
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                activePointerId = MotionEvent.INVALID_POINTER_ID
                 draggingPull = false
             }
         }
@@ -129,8 +135,25 @@ class CaliberPullToRefreshScrollView(
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (!draggingPull && !isRefreshing) return super.onTouchEvent(event)
         when (event.actionMasked) {
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                val idx = event.actionIndex
+                if (idx >= 0) {
+                    val prevIdx = event.findPointerIndex(activePointerId)
+                    val prevOffsetY = if (prevIdx >= 0) event.getY(prevIdx) - touchDownY else 0f
+                    activePointerId = event.getPointerId(idx)
+                    touchDownX = event.getX(idx)
+                    touchDownY = event.getY(idx) - prevOffsetY
+                }
+                return true
+            }
+            MotionEvent.ACTION_POINTER_UP -> {
+                handleSecondaryPointerUp(event)
+                return true
+            }
             MotionEvent.ACTION_MOVE -> {
-                val rawDp = ((event.y - touchDownY) / density).coerceAtLeast(0f)
+                val pIdx = event.findPointerIndex(activePointerId)
+                if (pIdx < 0) return true
+                val rawDp = ((event.getY(pIdx) - touchDownY) / density).coerceAtLeast(0f)
                 currentDampedPullDp = CaliberPullToRefreshPolicy.dampedPullDp(rawDp)
                 val progress = CaliberPullToRefreshPolicy.progressFraction(currentDampedPullDp)
                 indicatorPill.visibility = VISIBLE
@@ -145,18 +168,22 @@ class CaliberPullToRefreshScrollView(
             }
             MotionEvent.ACTION_UP -> {
                 val trigger = CaliberPullToRefreshPolicy.shouldTrigger(currentDampedPullDp, isRefreshing)
+                activePointerId = MotionEvent.INVALID_POINTER_ID
                 draggingPull = false
                 currentDampedPullDp = 0f
                 if (trigger) {
                     performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-                    setRefreshing(true)
                     onRefreshTriggered()
+                    if (!isRefreshing) {
+                        hideIndicator()
+                    }
                 } else {
                     hideIndicator()
                 }
                 return true
             }
             MotionEvent.ACTION_CANCEL -> {
+                activePointerId = MotionEvent.INVALID_POINTER_ID
                 draggingPull = false
                 currentDampedPullDp = 0f
                 if (!isRefreshing) hideIndicator()
@@ -164,6 +191,21 @@ class CaliberPullToRefreshScrollView(
             }
         }
         return super.onTouchEvent(event)
+    }
+
+    private fun handleSecondaryPointerUp(ev: MotionEvent) {
+        val pointerIdx = ev.actionIndex
+        if (ev.getPointerId(pointerIdx) == activePointerId) {
+            val newIdx = if (pointerIdx == 0) 1 else 0
+            if (newIdx < ev.pointerCount) {
+                val prevOffsetY = ev.getY(pointerIdx) - touchDownY
+                activePointerId = ev.getPointerId(newIdx)
+                touchDownX = ev.getX(newIdx)
+                touchDownY = ev.getY(newIdx) - prevOffsetY
+            } else {
+                activePointerId = MotionEvent.INVALID_POINTER_ID
+            }
+        }
     }
 
     private fun hideIndicator() {
@@ -210,6 +252,7 @@ class CaliberAsyncActionButtonView(
     private val labelView: TextView
     private val spinnerView: ProgressBar
     private var lastPhase: CaliberAsyncActionPhase = CaliberAsyncActionPhase.IDLE
+    private var lastHapticSeq: Long = -1L
 
     init {
         contentDescription = a11yId
@@ -249,9 +292,12 @@ class CaliberAsyncActionButtonView(
         }
     }
 
-    fun render(snapshot: CaliberAsyncActionSnapshot) {
+    fun render(snapshot: CaliberAsyncActionSnapshot, emitHaptic: Boolean = true) {
         val reduceMotion = !ValueAnimator.areAnimatorsEnabled()
-        emitHaptic(snapshot.hapticCue)
+        if (emitHaptic && snapshot.eventSeq != lastHapticSeq) {
+            lastHapticSeq = snapshot.eventSeq
+            emitHaptic(snapshot.hapticCue)
+        }
         val phaseChanged = snapshot.phase != lastPhase
         lastPhase = snapshot.phase
 

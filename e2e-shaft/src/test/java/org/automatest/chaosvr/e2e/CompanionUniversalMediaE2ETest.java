@@ -78,6 +78,8 @@ public class CompanionUniversalMediaE2ETest {
                 exp_dir.mkdir(parents=True, exist_ok=True)
 
                 has_ffmpeg = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
+                if os.environ.get("REQUIRE_FFMPEG") == "1" and not has_ffmpeg:
+                    raise SystemExit("REQUIRE_FFMPEG=1 set but ffmpeg/ffprobe not found on PATH")
                 specs = [
                     ("01_matrix.hsbs.mkv", 320, 180, 0, 2),
                     ("02_matrix.sbs.mkv", 640, 180, 0, 2),

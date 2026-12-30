@@ -153,6 +153,8 @@ class _LocalHttpsRelayServer:
 class UniversalMediaE2EMatrixTest(unittest.TestCase):
     def test_live_companion_media_matrix_mkv_sbs_ou_rotated_subtitles_and_504(self) -> None:
         has_ffmpeg = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
+        if os.environ.get("REQUIRE_FFMPEG") == "1":
+            self.assertTrue(has_ffmpeg, "REQUIRE_FFMPEG=1 set but ffmpeg/ffprobe not found on PATH")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             cert_dir = root / "tls"
@@ -403,6 +405,8 @@ class UniversalMediaE2EMatrixTest(unittest.TestCase):
     def test_multichannel_cinema_stream_504_nonhang_and_caliber_sanctuary_journey(self) -> None:
         """Real 1/2/6/8-channel media stream decode + 504 subtitle_timeout non-hang + Caliber v2.1 sanctuary checks (#118)."""
         has_ffmpeg = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
+        if os.environ.get("REQUIRE_FFMPEG") == "1":
+            self.assertTrue(has_ffmpeg, "REQUIRE_FFMPEG=1 set but ffmpeg/ffprobe not found on PATH")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             cert_dir = root / "tls"

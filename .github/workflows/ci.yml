@@ -40,7 +40,15 @@ jobs:
         run: python3 scripts/ci/check_ios_xtool_package.py
       - name: CAS Manifest Verifier
         run: python3 scripts/ci/verify_cas_manifest.py
+      - name: Install FFmpeg for Real Media Fixture E2E (#118)
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
       - name: Python CI Gate Unit Tests
+        env:
+          REQUIRE_FFMPEG: "1"
         run: python3 -m unittest discover -s tests -p "test_*.py" -v
 
   native-host-ctest:
@@ -59,6 +67,7 @@ jobs:
   shaft-e2e-journey:
     name: SHAFT Real Media, 82 dBA HRTF & 504 Timeout E2E Journey (#118)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -70,7 +79,15 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
+      - name: Install FFmpeg for Real Media Fixtures (#118)
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
       - name: Build Native Host HRTF 82 dBA Binary & Run SHAFT E2E Journey Suite
+        env:
+          REQUIRE_FFMPEG: "1"
         run: |
           cmake -S native -B build-host -DCHAOSVR_BUILD_TESTS=ON
           cmake --build build-host --target test_w4_media_hrtf -j4

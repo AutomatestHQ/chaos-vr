@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 package org.automatest.chaosvr.ui.caliber
 
+import java.util.concurrent.Executor
+
 /**
  * Haptic feedback cues mapped by CaliberAsyncAction to Android HapticFeedbackConstants
  * (VIRTUAL_KEY / CONFIRM / REJECT) without requiring Android framework classes in JVM unit tests.
@@ -36,6 +38,7 @@ data class CaliberAsyncActionSnapshot(
     val settledHoldMs: Long = CaliberAsyncAction.SETTLED_SUCCESS_RESET_MS,
     val minWidthDp: Float = CaliberAsyncAction.FIXED_MIN_WIDTH_DP,
     val minHeightDp: Float = CaliberAsyncAction.QUIET_K03_MIN_HEIGHT_DP,
+    val eventSeq: Long = 0L,
 ) {
     val preserveZeroCls: Boolean
         get() = minWidthDp >= CaliberAsyncAction.FIXED_MIN_WIDTH_DP &&
@@ -68,11 +71,17 @@ object CaliberAsyncAction {
     const val ERROR_FILL_HEX: String = CaliberVrTokens.GARNET_ERROR // #C4162A
     const val ERROR_BORDER_HEX: String = CaliberVrTokens.DARK_TEXT_PRIMARY // #FFFFFF (WCAG SC 1.4.11)
 
-    private val URL_RE = Regex("""https?://\S+""", RegexOption.IGNORE_CASE)
-    private val SECRET_KV_RE = Regex("""(?i)\b(token|pin|spki|secret|password|key|auth)\s*[:=]\s*\S+""")
+    private val URI_SCHEME_RE = Regex("""[a-zA-Z][a-zA-Z0-9+.\-]*://\S+""")
+    private val BEARER_RE = Regex("""(?i)\bBearer\s+\S+""")
+    private val SECRET_KV_RE = Regex(
+        """(?i)(?:["']?(token|pin|spki|secret|password|passwd|key|auth|authorization|cookie)["']?\s*(?:[:=]|%3D)\s*["']?[^\s"',;&}]+["']?)""",
+    )
+    private val HEX_SECRET_RE = Regex("""\b[0-9a-fA-F]{32,}\b""")
     private val IPV4_RE = Regex("""\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b""")
-    private val PATH_RE = Regex("""(?:/[\w.\-]+){2,}""")
-    private val CONTROL_RE = Regex("""[\r\n\t\u0000-\u001F\u007F]+""")
+    private val IPV6_RE = Regex("""\[?(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}\]?(?::\d+)?""")
+    private val UNIX_PATH_RE = Regex("""(?:/[^\s/:,;'"\\]+){2,}""")
+    private val WIN_PATH_RE = Regex("""[A-Za-z]:\\[^\s,;'"\\]+(?:\\[^\s,;'"\\]+)*""")
+    private val CONTROL_AND_BIDI_RE = Regex("""[\r\n\t\u0000-\u001F\u007F\u200E\u200F\u202A-\u202E\u2066-\u2069]+""")
 
     fun pressScaleFor(reduceMotion: Boolean): Float =
         if (reduceMotion) 1.0f else PRESS_SCALE
@@ -124,7 +133,7 @@ object CaliberAsyncAction {
      */
     fun redactErrorReason(raw: String?): String {
         if (raw.isNullOrBlank()) return "Sync failed — tap Retry"
-        val cleaned = CONTROL_RE.replace(raw, " ").trim()
+        val cleaned = CONTROL_AND_BIDI_RE.replace(raw, " ").trim()
         val low = cleaned.lowercase()
         return when {
             "sockettimeout" in low || "timed out" in low || "timeout" in low ->
@@ -138,10 +147,14 @@ object CaliberAsyncAction {
             "ioexception" in low || "securityexception" in low ->
                 "Library scan error — tap Retry"
             else -> {
-                var safe = URL_RE.replace(cleaned, "[redacted]")
-                safe = SECRET_KV_RE.replace(safe, "$1=[redacted]")
+                var safe = URI_SCHEME_RE.replace(cleaned, "[redacted]")
+                safe = BEARER_RE.replace(safe, "Bearer [redacted]")
+                safe = SECRET_KV_RE.replace(safe, "[redacted]")
+                safe = HEX_SECRET_RE.replace(safe, "[redacted]")
                 safe = IPV4_RE.replace(safe, "[host]")
-                safe = PATH_RE.replace(safe, "[path]")
+                safe = IPV6_RE.replace(safe, "[host]")
+                safe = UNIX_PATH_RE.replace(safe, "[path]")
+                safe = WIN_PATH_RE.replace(safe, "[path]")
                 safe = safe.trim().take(72)
                 if (safe.isEmpty() || safe == "[redacted]") {
                     "Sync failed — tap Retry"
@@ -197,6 +210,7 @@ class CaliberAsyncActionController(
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     private val scheduleReset: (delayMs: Long, task: Runnable) -> Unit = { _, _ -> },
     private val cancelPendingResets: () -> Unit = {},
+    private val uiExecutor: Executor = Executor { it.run() },
     private val onStateChanged: (CaliberAsyncActionSnapshot) -> Unit = {},
 ) {
     private val lock = Any()
@@ -205,6 +219,7 @@ class CaliberAsyncActionController(
     private var lastUpdatedEpochMs: Long? = null
     private var generation: Long = 0L
     private var disposed: Boolean = false
+    private var lastDeliveredSeq: Long = 0L
 
     @Volatile
     var currentSnapshot: CaliberAsyncActionSnapshot = buildSnapshotLocked(CaliberHapticCue.NONE)
@@ -213,6 +228,22 @@ class CaliberAsyncActionController(
     fun isInFlight(): Boolean = synchronized(lock) { phase == CaliberAsyncActionPhase.LOADING }
 
     fun isDisposed(): Boolean = synchronized(lock) { disposed }
+
+    private fun dispatchState(snap: CaliberAsyncActionSnapshot) {
+        uiExecutor.execute {
+            val shouldDeliver = synchronized(lock) {
+                if (disposed || snap.eventSeq <= lastDeliveredSeq) {
+                    false
+                } else {
+                    lastDeliveredSeq = snap.eventSeq
+                    true
+                }
+            }
+            if (shouldDeliver) {
+                onStateChanged(snap)
+            }
+        }
+    }
 
     /**
      * User-initiated tap/pull trigger. Deduplicates when already LOADING; emits VIRTUAL_KEY haptic.
@@ -226,7 +257,7 @@ class CaliberAsyncActionController(
             buildSnapshotLocked(CaliberHapticCue.VIRTUAL_KEY).also { currentSnapshot = it }
         }
         cancelPendingResets()
-        onStateChanged(snap)
+        dispatchState(snap)
         return true
     }
 
@@ -243,7 +274,7 @@ class CaliberAsyncActionController(
             buildSnapshotLocked(CaliberHapticCue.NONE).also { currentSnapshot = it }
         }
         cancelPendingResets()
-        onStateChanged(snap)
+        dispatchState(snap)
         return true
     }
 
@@ -265,18 +296,19 @@ class CaliberAsyncActionController(
                 .also { currentSnapshot = it }
         }
         cancelPendingResets()
-        onStateChanged(snap)
+        dispatchState(snap)
         scheduleReset(CaliberAsyncAction.SETTLED_SUCCESS_RESET_MS, Runnable {
             val resetSnap = synchronized(lock) {
                 if (disposed || generation != settledGen || phase != CaliberAsyncActionPhase.SUCCESS) {
                     null
                 } else {
+                    generation++
                     phase = CaliberAsyncActionPhase.IDLE
                     buildSnapshotLocked(CaliberHapticCue.NONE).also { currentSnapshot = it }
                 }
             }
             if (resetSnap != null) {
-                onStateChanged(resetSnap)
+                dispatchState(resetSnap)
             }
         })
         return true
@@ -295,7 +327,7 @@ class CaliberAsyncActionController(
                 .also { currentSnapshot = it }
         }
         cancelPendingResets()
-        onStateChanged(snap)
+        dispatchState(snap)
         return true
     }
 
@@ -313,7 +345,7 @@ class CaliberAsyncActionController(
             buildSnapshotLocked(CaliberHapticCue.NONE).also { currentSnapshot = it }
         }
         cancelPendingResets()
-        onStateChanged(snap)
+        dispatchState(snap)
     }
 
     /**
@@ -349,6 +381,7 @@ class CaliberAsyncActionController(
             pressScale = CaliberAsyncAction.pressScaleFor(reduced),
             opticalSwapMs = CaliberAsyncAction.opticalSwapDurationMs(reduced),
             confirmPulseMs = CaliberAsyncAction.confirmPulseDurationMs(reduced),
+            eventSeq = generation,
         )
     }
 }

@@ -61,6 +61,7 @@ class KidHubOverlay(
     private val onPlaySavedExperience: (VrExperienceItem, CompanionMediaItem) -> Unit = { _, _ -> },
     private val onStreamExtraExperience: (CompanionMediaItem) -> Unit = {},
     private val onRefreshCompanion: () -> Unit = {},
+    private val onPullRefreshCompanion: () -> Unit = onRefreshCompanion,
     private val onRefreshLocalLibraries: () -> Unit = {},
     private val onConnectCompanion: () -> Unit,
     private val onStreamMovie: (CompanionMediaItem) -> Unit,
@@ -517,7 +518,7 @@ class KidHubOverlay(
             addView(expScroll, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         }
         expPullToRefresh = CaliberPullToRefreshScrollView(context, expContentScroll) {
-            onRefreshCompanion()
+            onPullRefreshCompanion()
         }.apply {
             layoutParams = LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
         }
@@ -606,7 +607,7 @@ class KidHubOverlay(
             addView(cinemaContentInner, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         }
         cinemaPullToRefresh = CaliberPullToRefreshScrollView(context, cinemaContentScroll) {
-            onRefreshCompanion()
+            onPullRefreshCompanion()
             onRefreshLocalLibraries()
         }.apply {
             layoutParams = LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
@@ -1577,15 +1578,18 @@ class KidHubOverlay(
 
     fun updateCompanionRefreshAction(snapshot: CaliberAsyncActionSnapshot) {
         companionInFlightUi = snapshot.inFlight
-        expRefreshBtn.render(snapshot)
-        enjoyRefreshBtn.render(snapshot)
+        val expVisible = visibility == VISIBLE && expPanel.visibility == VISIBLE
+        val enjoyVisible = visibility == VISIBLE && enjoyPanel.visibility == VISIBLE
+        expRefreshBtn.render(snapshot, emitHaptic = expVisible)
+        enjoyRefreshBtn.render(snapshot, emitHaptic = !expVisible && enjoyVisible)
         expPullToRefresh.setRefreshing(companionInFlightUi)
         cinemaPullToRefresh.setRefreshing(companionInFlightUi || localInFlightUi)
     }
 
     fun updateLocalRefreshAction(snapshot: CaliberAsyncActionSnapshot) {
         localInFlightUi = snapshot.inFlight
-        localRefreshBtn.render(snapshot)
+        val enjoyVisible = visibility == VISIBLE && enjoyPanel.visibility == VISIBLE
+        localRefreshBtn.render(snapshot, emitHaptic = enjoyVisible)
         cinemaPullToRefresh.setRefreshing(companionInFlightUi || localInFlightUi)
     }
 

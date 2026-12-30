@@ -187,6 +187,7 @@ class ChaosVrSessionController {
         autoWalkEnabled = false
         remotePlayActive = false
         parentDrawerOpen = false
+        dadCopilotPaused = false
         closeDiegeticMenu()
         touchShield.lock()
     }
@@ -206,6 +207,7 @@ class ChaosVrSessionController {
             preRestWorld = activeWorld
         }
         autoWalkEnabled = false
+        cinemaPlaying = false
         closeDiegeticMenu()
         remotePlayActive = false
         restTimer.parentTriggerRest()
@@ -293,6 +295,9 @@ class ChaosVrSessionController {
                         cinemaPlaying = false
                     }
                     "play" -> {
+                        if (restTimer.mode != org.automatest.chaosvr.safety.RestMode.ACTIVE || !isVrMode) {
+                            return CommandReceipt.Rejected(command, "REST_OR_NON_VR_LOCKED")
+                        }
                         dadCopilotPaused = false
                         if (cinemaNowPlaying != null || cinemaActiveMediaKey != null) {
                             cinemaPlaying = true
@@ -855,7 +860,7 @@ class ChaosVrSessionController {
 
     fun updateCinemaPlayback(playing: Boolean, title: String?, channels: Int) {
         val wasPlaying = cinemaPlaying
-        cinemaPlaying = playing
+        cinemaPlaying = playing && !dadCopilotPaused && restTimer.mode == org.automatest.chaosvr.safety.RestMode.ACTIVE
         cinemaNowPlaying = title
         cinemaChannels = channels
         if (playing || wasPlaying || activePillar != ChaosPillar.LOOK) {
@@ -870,6 +875,7 @@ class ChaosVrSessionController {
     fun recoverFromPlaybackError(): Boolean {
         autoWalkEnabled = false
         remotePlayActive = false
+        dadCopilotPaused = false
         val wasVr = isVrMode
         cinemaPlaying = false
         closeDiegeticMenu()

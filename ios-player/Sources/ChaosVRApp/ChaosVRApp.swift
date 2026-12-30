@@ -173,10 +173,12 @@ public struct ChaosVRRootView: View {
                     )
                 }
                 HStack(alignment: .center, spacing: 10) {
-                    CaliberStatusIndicator(
-                        text: "\(reconnectController.statusText) · \(CaliberAsyncActionTokens.formatCompanionFreshness(isPaired: reconnectController.activeConfig != nil, isOnline: reconnectController.activeTransport != .offline, lastSeen: reconnectController.lastSeenAt))",
-                        state: reconnectController.activeConfig == nil ? .empty : .default
-                    )
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        CaliberStatusIndicator(
+                            text: "\(reconnectController.statusText) · \(CaliberAsyncActionTokens.formatCompanionFreshness(isPaired: reconnectController.activeConfig != nil, isOnline: reconnectController.activeTransport != .offline, lastSeen: reconnectController.lastSeenAt, now: context.date))",
+                            state: reconnectController.activeConfig == nil ? .empty : .default
+                        )
+                    }
                     Spacer(minLength: 4)
                     CaliberRefreshButton(controller: refreshAction) {
                         triggerCompanionRefreshFromButton()
@@ -185,8 +187,13 @@ public struct ChaosVRRootView: View {
                 if let errMsg = refreshAction.errorMessage, refreshAction.phase == .error {
                     HStack(alignment: .center, spacing: 8) {
                         CaliberToastBanner(message: errMsg, state: .error)
-                        CaliberActionButton(title: "Retry", state: .default, isPrimaryCta: false) {
-                            triggerCompanionRefreshFromButton()
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                triggerCompanionRefreshFromButton()
+                            }
+                            .accessibilityAddTraits(.isButton)
+                        CaliberCloseButton(accessibilityLabelText: "Dismiss sync error") {
+                            refreshAction.resetToIdle()
                         }
                     }
                 }

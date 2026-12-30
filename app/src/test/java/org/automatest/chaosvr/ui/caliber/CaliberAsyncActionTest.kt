@@ -180,10 +180,16 @@ class CaliberAsyncActionTest {
         assertEquals("Library scan error — tap Retry", CaliberAsyncAction.redactErrorReason("IOException"))
         val redactedUrl = CaliberAsyncAction.redactErrorReason("https://192.168.1.2:8765/x?token=abc")
         assertEquals("Sync failed — tap Retry", redactedUrl)
-        val redactedMixed = CaliberAsyncAction.redactErrorReason("Auth fail token=secret999 on 10.0.0.5 /etc/shadow/file\nline2")
+        val redactedMixed = CaliberAsyncAction.redactErrorReason(
+            "Auth fail chaosvr://10.0.0.5:8765 Bearer tok123456 \"token\":\"secret999\" C:\\Users\\admin\\k.pem /etc/shadow/file [fe80::1]:8443\u202E\nline2",
+        )
         assertFalse(redactedMixed.contains("secret999"))
+        assertFalse(redactedMixed.contains("tok123456"))
         assertFalse(redactedMixed.contains("10.0.0.5"))
+        assertFalse(redactedMixed.contains("fe80::1"))
         assertFalse(redactedMixed.contains("/etc/shadow"))
+        assertFalse(redactedMixed.contains("Users\\admin"))
+        assertFalse(redactedMixed.contains("\u202E"))
         assertFalse(redactedMixed.contains("\n"))
         assertTrue(redactedMixed.endsWith("tap Retry"))
         assertEquals("Please retry now", CaliberAsyncAction.redactErrorReason("Please retry now"))
@@ -291,10 +297,13 @@ class CaliberAsyncActionTest {
 
     @Test
     fun androidAndIosSurfacesWirePullToRefreshAndCaliberAsyncAction() {
-        val mainActivity = File("src/main/java/org/automatest/chaosvr/MainActivity.kt").readText()
-        val hubOverlay = File("src/main/java/org/automatest/chaosvr/ui/KidHubOverlay.kt").readText()
-        val ptrView = File("src/main/java/org/automatest/chaosvr/ui/CaliberPullToRefreshView.kt").readText()
-        val iosApp = File("../ios-player/Sources/ChaosVRApp/ChaosVRApp.swift").readText()
+        val repoRoot = listOf(File("."), File(".."))
+            .map { it.canonicalFile }
+            .first { File(it, "app/src/main/java/org/automatest/chaosvr/MainActivity.kt").isFile }
+        val mainActivity = File(repoRoot, "app/src/main/java/org/automatest/chaosvr/MainActivity.kt").readText()
+        val hubOverlay = File(repoRoot, "app/src/main/java/org/automatest/chaosvr/ui/KidHubOverlay.kt").readText()
+        val ptrView = File(repoRoot, "app/src/main/java/org/automatest/chaosvr/ui/CaliberPullToRefreshView.kt").readText()
+        val iosApp = File(repoRoot, "ios-player/Sources/ChaosVRApp/ChaosVRApp.swift").readText()
 
         assertTrue(mainActivity.contains("CaliberAsyncActionController"))
         assertTrue(mainActivity.contains("companionRefreshAction.dispose()"))
@@ -305,7 +314,9 @@ class CaliberAsyncActionTest {
         assertTrue(ptrView.contains("HapticFeedbackConstants.VIRTUAL_KEY"))
         assertTrue(ptrView.contains("HapticFeedbackConstants.CONFIRM"))
         assertTrue(ptrView.contains("HapticFeedbackConstants.REJECT"))
+        assertTrue(ptrView.contains("activePointerId"))
         assertTrue(iosApp.contains(".refreshable"))
         assertTrue(iosApp.contains("CaliberRefreshButton"))
+        assertTrue(iosApp.contains("TimelineView(.periodic"))
     }
 }

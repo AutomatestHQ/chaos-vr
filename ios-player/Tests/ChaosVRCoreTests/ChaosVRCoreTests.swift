@@ -173,30 +173,41 @@ final class ChaosVRCoreTests: XCTestCase {
             "Offline · 31m ago"
         )
 
-        // Error redacts secrets/URLs and exposes 1-tap Retry
-        XCTAssertTrue(controller.completeError("https://192.168.1.5:8765?token=secret123456"))
+        // Error redacts secrets/URLs/Bearer/IPv6/paths/bidi and exposes 1-tap Retry
+        XCTAssertTrue(controller.completeError("chaosvr://192.168.1.5:8765 Bearer secretToken123456 {\"token\": \"abcd1234\"} /etc/shadow/file\u{202E}"))
         XCTAssertEqual(controller.phase, .error)
         XCTAssertEqual(controller.currentLabel, "Retry")
         XCTAssertEqual(controller.lastHapticCue, .reject)
-        XCTAssertFalse(controller.errorMessage?.contains("secret123456") ?? true)
+        XCTAssertFalse(controller.errorMessage?.contains("secretToken123456") ?? true)
+        XCTAssertFalse(controller.errorMessage?.contains("abcd1234") ?? true)
+        XCTAssertFalse(controller.errorMessage?.contains("192.168.1.5") ?? true)
+        XCTAssertFalse(controller.errorMessage?.contains("/etc/shadow") ?? true)
+        XCTAssertFalse(controller.errorMessage?.contains("\u{202E}") ?? true)
 
         // Dispose prevents further mutations
         controller.dispose()
         XCTAssertEqual(controller.phase, .idle)
         XCTAssertFalse(controller.beginAction())
 
-        // ReconnectController refresh updates lastSeenAt when paired and online
+        // ReconnectController refresh NEVER fabricates success when probe fails; updates lastSeenAt only on verified sync
         let suiteName = "org.automatest.chaosvr.refresh.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
         let store = CompanionPairingStore(defaults: defaults, service: suiteName)
-        let ctrl = CompanionReconnectController(store: store)
         let pin = String(repeating: "c", count: 64)
         let cfg = CompanionPairingConfig(host: "192.168.1.77", port: 8765, spkiPinHex: pin, token: "0123456789abcdef")
-        XCTAssertTrue(ctrl.updatePairedConfig(cfg))
-        ctrl.handleTransportTransition(.wifi, now: now)
-        let refreshed = await ctrl.refreshCompanion(now: now.addingTimeInterval(5))
+
+        let failingCtrl = CompanionReconnectController(store: store, verifyCatalogHandler: { _, _, _ in false })
+        XCTAssertTrue(failingCtrl.updatePairedConfig(cfg))
+        failingCtrl.handleTransportTransition(.wifi, now: now)
+        let failedRefresh = await failingCtrl.refreshCompanion(now: now.addingTimeInterval(3))
+        XCTAssertFalse(failedRefresh)
+        XCTAssertNil(failingCtrl.lastSeenAt)
+
+        let okCtrl = CompanionReconnectController(store: store, verifyCatalogHandler: { _, _, _ in true })
+        okCtrl.handleTransportTransition(.wifi, now: now)
+        let refreshed = await okCtrl.refreshCompanion(now: now.addingTimeInterval(5))
         XCTAssertTrue(refreshed)
-        XCTAssertEqual(ctrl.lastSeenAt, now.addingTimeInterval(5))
+        XCTAssertEqual(okCtrl.lastSeenAt, now.addingTimeInterval(5))
     }
 }

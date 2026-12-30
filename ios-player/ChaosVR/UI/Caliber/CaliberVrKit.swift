@@ -757,10 +757,12 @@ public enum CaliberAsyncActionTokens {
         guard let raw, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return "Sync failed - tap Retry"
         }
-        let cleaned = raw
-            .replacingOccurrences(of: "\r", with: " ")
-            .replacingOccurrences(of: "\n", with: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleaned = replacingMatches(
+            in: raw,
+            pattern: "[\\r\\n\\t\\u{0000}-\\u{001F}\\u{007F}\\u{200E}\\u{200F}\\u{202A}-\\u{202E}\\u{2066}-\\u{2069}]+",
+            with: " "
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return "Sync failed - tap Retry" }
         let low = cleaned.lowercased()
         if low.contains("timeout") || low.contains("timed out") {
             return "Companion timed out - tap Retry"
@@ -771,11 +773,30 @@ public enum CaliberAsyncActionTokens {
         if low.contains("offline") || low.contains("unreachable") || low.contains("network") {
             return "Companion unreachable - tap Retry"
         }
-        if low.contains("http://") || low.contains("https://") || low.contains("token=") || low.contains("pin=") {
+        var safe = cleaned
+        safe = replacingMatches(in: safe, pattern: "[a-zA-Z][a-zA-Z0-9+.\\-]*://\\S+", with: "[redacted]")
+        safe = replacingMatches(in: safe, pattern: "(?i)\\bBearer\\s+\\S+", with: "Bearer [redacted]")
+        safe = replacingMatches(
+            in: safe,
+            pattern: "(?i)[\"']?(token|pin|spki|secret|password|passwd|key|auth|authorization|cookie)[\"']?\\s*(?:[:=]|%3D)\\s*[\"']?[^\\s\"',;&}]+[\"']?",
+            with: "[redacted]"
+        )
+        safe = replacingMatches(in: safe, pattern: "\\b[0-9a-fA-F]{32,}\\b", with: "[redacted]")
+        safe = replacingMatches(in: safe, pattern: "\\b(?:\\d{1,3}\\.){3}\\d{1,3}(?::\\d+)?\\b", with: "[host]")
+        safe = replacingMatches(in: safe, pattern: "\\[?(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}\\]?(?::\\d+)?", with: "[host]")
+        safe = replacingMatches(in: safe, pattern: "(?:/[^\\s/:,;'\"\\\\]+){2,}", with: "[path]")
+        safe = replacingMatches(in: safe, pattern: "[A-Za-z]:\\\\[^\\s,;'\"\\\\]+(?:\\\\[^\\s,;'\"\\\\]+)*", with: "[path]")
+        let trimmed = String(safe.trimmingCharacters(in: .whitespacesAndNewlines).prefix(72))
+        if trimmed.isEmpty || trimmed == "[redacted]" {
             return "Sync failed - tap Retry"
         }
-        let trimmed = String(cleaned.prefix(72))
         return trimmed.lowercased().contains("retry") ? trimmed : "\(trimmed) - tap Retry"
+    }
+
+    private static func replacingMatches(in text: String, pattern: String, with template: String) -> String {
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return text }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: template)
     }
 }
 
@@ -788,7 +809,7 @@ public final class CaliberAsyncActionController: ObservableObject {
 
     public let idleLabel: String
     private var generation: UInt64 = 0
-    private var resetTask: Task<Void, Never>?
+    private nonisolated(unsafe) var resetTask: Task<Void, Never>?
     private var disposed: Bool = false
 
     public init(idleLabel: String = CaliberAsyncActionTokens.defaultIdleLabel) {
@@ -797,6 +818,7 @@ public final class CaliberAsyncActionController: ObservableObject {
 
     deinit {
         resetTask?.cancel()
+        resetTask = nil
     }
 
     public var isInFlight: Bool { phase == .loading }

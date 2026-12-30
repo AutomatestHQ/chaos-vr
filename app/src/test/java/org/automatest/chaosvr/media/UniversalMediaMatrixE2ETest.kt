@@ -552,13 +552,13 @@ class UniversalMediaMatrixE2ETest {
         assertEquals(pcm2chBytes.size, bytesRead)
 
         // Subtitle 504 timeout fails closed cleanly without hanging playback.
-        var sawSubtitleTimeout = false
+        var sawSubtitle504 = false
         try {
             streamClient.fetchSubtitleWebVtt("/api/v1/subtitle/movies/cinema_journey.hsbs.mkv/0")
-        } catch (_: Throwable) {
-            sawSubtitleTimeout = true
+        } catch (err: java.io.IOException) {
+            sawSubtitle504 = err.message?.contains("504") == true
         }
-        assertTrue("HTTP 504 subtitle_timeout must fail closed without hanging", sawSubtitleTimeout)
+        assertTrue("HTTP 504 subtitle_timeout must throw IOException with HTTP 504 status", sawSubtitle504)
 
         // Non-bypassable AcousticSafetyAudioSink disables passthrough, offload, and tunneling.
         val sinkDelegate = object : AudioSink {
@@ -637,7 +637,10 @@ class UniversalMediaMatrixE2ETest {
             }
             val rms = sqrt(sumSq / floats.size)
             assertTrue("RMS exceeded 82 dBA cap for ch=$ch: $rms", rms <= 0.1260)
-            assertTrue("Estimated SPL exceeded 82.0 dBA for ch=$ch", bus.estimateSplDba(floats) <= 82.05)
+            assertTrue(
+                "Estimated SPL exceeded hard 82.0 dBA cap for ch=$ch: ${bus.estimateSplDba(floats)}",
+                bus.estimateSplDba(floats) <= AcousticSafetyBus.MAX_SPL_DBA,
+            )
         }
         for (badCh in listOf(0, 3, 4, 5, 7, 9)) {
             var threw = false
@@ -686,6 +689,9 @@ class UniversalMediaMatrixE2ETest {
         assertTrue(pauseReceipt is CommandReceipt.Accepted)
         assertTrue(session.dadCopilotPaused)
         assertFalse(session.cinemaPlaying)
+        // Player callback cannot override an active Dad Co-Pilot pause.
+        session.updateCinemaPlayback(playing = true, title = "Cinema Journey", channels = 6)
+        assertFalse("updateCinemaPlayback must honor active Dad Co-Pilot pause", session.cinemaPlaying)
 
         // Replay of sequence 1 MUST fail closed with SecurityException.
         var replayBlocked = false
@@ -738,6 +744,12 @@ class UniversalMediaMatrixE2ETest {
         assertTrue(session.handleSealedParentCommand(restEnv, vrReceiver) is CommandReceipt.Accepted)
         assertEquals(RestMode.REST_BREAK_20S, session.restTimer.mode)
         assertEquals(RestTimerPolicy.REST_SANCTUARY_WORLD, session.activeWorld)
+        assertFalse("Entering rest break must pause cinema playback", session.cinemaPlaying)
+        // Dad Co-Pilot play command MUST fail closed during mandatory 20-20-20 rest sanctuary.
+        val playDuringRest = dadSender.seal(6L, "media.transport|play".toByteArray(Charsets.UTF_8))
+        val restPlayReceipt = session.handleSealedParentCommand(playDuringRest, vrReceiver)
+        assertTrue("Play command must be rejected during mandatory rest", restPlayReceipt is CommandReceipt.Rejected)
+        assertFalse(session.cinemaPlaying)
         assertEquals(20L, session.restTimer.remainingRestSeconds())
         session.restTimer.tickRest(19L)
         assertEquals(RestMode.REST_BREAK_20S, session.restTimer.mode)

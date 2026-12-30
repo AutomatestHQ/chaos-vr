@@ -208,6 +208,7 @@ class MainActivity : Activity() {
                 companionRefreshResetRunnable?.let { handler.removeCallbacks(it) }
                 companionRefreshResetRunnable = null
             },
+            uiExecutor = Executor { runnable -> runOnUiThread(runnable) },
             onStateChanged = { snap ->
                 if (!isFinishing && !isDestroyed && ::hubOverlay.isInitialized) {
                     hubOverlay.updateCompanionRefreshAction(snap)
@@ -228,6 +229,7 @@ class MainActivity : Activity() {
                 localRefreshResetRunnable?.let { handler.removeCallbacks(it) }
                 localRefreshResetRunnable = null
             },
+            uiExecutor = Executor { runnable -> runOnUiThread(runnable) },
             onStateChanged = { snap ->
                 if (!isFinishing && !isDestroyed && ::hubOverlay.isInitialized) {
                     hubOverlay.updateLocalRefreshAction(snap)
@@ -690,6 +692,11 @@ class MainActivity : Activity() {
                 enterVrModeForActivePillar()
             },
             onRefreshCompanion = ::refreshOrPairCompanion,
+            onPullRefreshCompanion = {
+                if (companionClient != null) {
+                    refreshOrPairCompanion()
+                }
+            },
             onRefreshLocalLibraries = { refreshLocalLibraries(userInitiated = true) },
             onConnectCompanion = { showCompanionPairingDialog() },
             onStreamMovie = { remote ->
@@ -2687,14 +2694,26 @@ class MainActivity : Activity() {
             if (!companionRefreshAction.beginAction()) {
                 return
             }
-            if (!companionCatalogCoordinator.onManualRefresh(force = false) &&
-                !companionCatalogCoordinator.inFlight &&
-                companionRefreshAction.isInFlight()
-            ) {
-                companionRefreshAction.completeError("Sync busy")
-            }
+            companionCatalogCoordinator.onManualRefresh(force = false)
         } else {
             showCompanionPairingDialog()
+        }
+    }
+
+    internal fun applyDadCopilotCommand(command: String, arg: String) {
+        val receipt = session.handleParentCommand(command, arg)
+        if (receipt is org.automatest.chaosvr.copilot.CommandReceipt.Accepted && ::moviePlayer.isInitialized) {
+            when (command) {
+                "media.transport" -> when (arg) {
+                    "pause", "stop" -> if (moviePlayer.isPlaying()) moviePlayer.togglePlayPause()
+                    "play" -> if (!moviePlayer.isPlaying() && session.cinemaPlaying) moviePlayer.togglePlayPause()
+                }
+                "safety.trigger_rest", "safety.end_session" -> {
+                    if (moviePlayer.isPlaying()) moviePlayer.togglePlayPause()
+                    if (::renderer.isInitialized) renderer.requestWorldSwitch(session.activeWorld)
+                }
+            }
+            syncOverlays()
         }
     }
 
@@ -2782,7 +2801,6 @@ class MainActivity : Activity() {
         downloadProgress.clear()
         downloadErrors.clear()
         companionCatalogCoordinator.onCleared()
-        companionRefreshAction.resetToIdle(clearLastUpdated = true)
     }
 
     private fun loadCinemaPreferences() {
