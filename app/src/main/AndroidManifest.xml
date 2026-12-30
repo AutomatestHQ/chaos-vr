@@ -1,12 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- SPDX-License-Identifier: MIT -->
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <!-- Zero camera, zero microphone (COPPA zero-mic ADR-019), zero location, zero contacts, zero AD_ID, zero storage permissions. -->
     <!-- Companion LAN streaming/downloads use strictly pinned TLSv1.3 (DualPinSpkiTrustManager), zero cleartext. -->
     <!-- ROG Companion Host Bridge delivers 7.1/stereo PCM over CVRP directly into NativeBridge.mixRemotePlaySurround71 (<= 82.0 dBA). -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
 
@@ -18,26 +20,108 @@
 
     <application
         android:allowBackup="false"
+        android:appCategory="video"
+        android:enableOnBackInvokedCallback="true"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:networkSecurityConfig="@xml/network_security_config"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/Theme.ChaosVR"
-        android:usesCleartextTraffic="false">
+        android:usesCleartextTraffic="false"
+        tools:targetApi="tiramisu">
         <service
             android:name=".remoteplay.RemotePlayProjectionService"
             android:exported="false"
             android:foregroundServiceType="mediaProjection" />
+        <receiver
+            android:name=".media.CompanionReconnectReceiver"
+            android:directBootAware="false"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
         <activity
             android:name=".MainActivity"
-            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode"
+            android:enableOnBackInvokedCallback="true"
             android:exported="true"
-            android:screenOrientation="sensorLandscape">
+            android:launchMode="singleTask"
+            android:screenOrientation="sensorLandscape"
+            tools:targetApi="tiramisu">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- Wave CMC (#101 / ADR-020): Local-only COPPA-safe Android "Open with" Video Player Chooser Registration -->
+        <activity-alias
+            android:name=".media.CinemaPlayerActivity"
+            android:exported="true"
+            android:label="@string/app_name"
+            android:targetActivity=".MainActivity">
+            <!-- Filter 1: Standard local/SAF video MIME types -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:mimeType="video/*" />
+                <data android:mimeType="video/x-matroska" />
+                <data android:mimeType="application/x-matroska" />
+                <data android:mimeType="video/mp4" />
+                <data android:mimeType="video/webm" />
+                <data android:mimeType="video/avi" />
+                <data android:mimeType="video/x-msvideo" />
+                <data android:mimeType="video/quicktime" />
+                <data android:mimeType="video/mp2t" />
+            </intent-filter>
+            <!-- Filter 2: Multi-dot .mkv/.mp4/.webm/.avi/.mov/.m4v/.ts octet-stream fallback (API 29-35) -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:host="*" />
+                <data android:mimeType="application/octet-stream" />
+                <data android:pathSuffix=".mkv" tools:targetApi="s" />
+                <data android:pathSuffix=".MKV" tools:targetApi="s" />
+                <data android:pathSuffix=".mp4" tools:targetApi="s" />
+                <data android:pathSuffix=".MP4" tools:targetApi="s" />
+                <data android:pathSuffix=".webm" tools:targetApi="s" />
+                <data android:pathSuffix=".WEBM" tools:targetApi="s" />
+                <data android:pathSuffix=".avi" tools:targetApi="s" />
+                <data android:pathSuffix=".AVI" tools:targetApi="s" />
+                <data android:pathSuffix=".mov" tools:targetApi="s" />
+                <data android:pathSuffix=".MOV" tools:targetApi="s" />
+                <data android:pathSuffix=".m4v" tools:targetApi="s" />
+                <data android:pathSuffix=".M4V" tools:targetApi="s" />
+                <data android:pathSuffix=".ts" tools:targetApi="s" />
+                <data android:pathSuffix=".TS" tools:targetApi="s" />
+                <data android:pathPattern=".*\\.mkv" />
+                <data android:pathPattern=".*\\..*\\.mkv" />
+                <data android:pathPattern=".*\\..*\\..*\\.mkv" />
+                <data android:pathPattern=".*\\..*\\..*\\..*\\.mkv" />
+                <data android:pathPattern=".*\\..*\\..*\\..*\\..*\\.mkv" />
+                <data android:pathPattern=".*\\..*\\..*\\..*\\..*\\..*\\.mkv" />
+                <data android:pathPattern=".*\\..*\\..*\\..*\\..*\\..*\\..*\\.mkv" />
+                <data android:pathPattern=".*\\.MKV" />
+                <data android:pathPattern=".*\\..*\\.MKV" />
+                <data android:pathPattern=".*\\..*\\..*\\.MKV" />
+                <data android:pathPattern=".*\\.mp4" />
+                <data android:pathPattern=".*\\..*\\.mp4" />
+                <data android:pathPattern=".*\\..*\\..*\\.mp4" />
+                <data android:pathPattern=".*\\.MP4" />
+                <data android:pathPattern=".*\\.webm" />
+                <data android:pathPattern=".*\\.avi" />
+                <data android:pathPattern=".*\\.mov" />
+                <data android:pathPattern=".*\\.m4v" />
+                <data android:pathPattern=".*\\.ts" />
+            </intent-filter>
+        </activity-alias>
     </application>
 </manifest>

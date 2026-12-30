@@ -2,8 +2,11 @@
 package org.automatest.chaosvr
 
 import android.app.Activity
+import android.app.ActivityManager
+import android.app.Dialog
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Rect
 import android.hardware.Sensor
@@ -12,6 +15,7 @@ import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.hardware.display.DisplayManager
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.Uri
 import android.net.wifi.WifiInfo
@@ -22,9 +26,11 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.view.Display
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -33,12 +39,16 @@ import android.view.Surface
 import android.view.View
 import android.view.WindowManager
 import android.widget.FrameLayout
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import java.nio.ByteBuffer
+import org.automatest.chaosvr.diagnostics.ChaosVrDiagnosticRingLogger
 import org.automatest.chaosvr.gl.ChaosVrGlRenderer
 import org.automatest.chaosvr.gl.ImuSensorDriver
 import org.automatest.chaosvr.media.CardooInputRouter
 import org.automatest.chaosvr.media.ChaosPillar
 import org.automatest.chaosvr.media.CinemaLibraryManager
+import org.automatest.chaosvr.media.CinemaMediaIntentAndFormatDetector
 import org.automatest.chaosvr.media.CinemaMoviePlayer
 import org.automatest.chaosvr.media.CinemaPreferencesState
 import org.automatest.chaosvr.media.CinemaRuntimeBridge
@@ -47,6 +57,7 @@ import org.automatest.chaosvr.media.CompanionCatalogCoordinator
 import org.automatest.chaosvr.media.CompanionLanClient
 import org.automatest.chaosvr.media.CompanionMediaItem
 import org.automatest.chaosvr.media.CompanionPairingConfig
+import org.automatest.chaosvr.media.CompanionPersistencePolicy
 import org.automatest.chaosvr.media.DownloadProgressFormatter
 import org.automatest.chaosvr.media.DownloadProgressSnapshot
 import org.automatest.chaosvr.media.ExperienceCatalog
@@ -60,6 +71,7 @@ import org.automatest.chaosvr.media.SubtitleFormat
 import org.automatest.chaosvr.media.SubtitleTrackEngine
 import org.automatest.chaosvr.media.UniversalMediaFormatRegistry
 import org.automatest.chaosvr.media.VrExperienceItem
+import org.automatest.chaosvr.navigation.ChaosVrBackNavigationEngine
 import org.automatest.chaosvr.remoteplay.PlayStationGamepadRouter
 import org.automatest.chaosvr.remoteplay.RemotePlayAndroidHost
 import org.automatest.chaosvr.remoteplay.RemotePlayApiClient
@@ -68,6 +80,8 @@ import org.automatest.chaosvr.remoteplay.RemotePlayProjectionService
 import org.automatest.chaosvr.remoteplay.RemotePlayStreamPlayer
 import org.automatest.chaosvr.safety.RestMode
 import org.automatest.chaosvr.safety.ShieldState
+import org.automatest.chaosvr.ui.CaliberDiagnosticsSheetView
+import org.automatest.chaosvr.ui.CaliberFloatingExitToastView
 import org.automatest.chaosvr.ui.CompanionPairDialog
 import org.automatest.chaosvr.ui.KeepScreenOnPolicy
 import org.automatest.chaosvr.ui.KidHubOverlay
@@ -94,6 +108,58 @@ class MainActivity : Activity() {
     private val ioPool = Executors.newFixedThreadPool(2)
     private val catalogPool = Executors.newSingleThreadExecutor()
     private val statPool = Executors.newSingleThreadExecutor()
+    private val diagPool = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "chaosvr-diag-writer").apply { isDaemon = true }
+    }
+
+    private val backNavEngine = ChaosVrBackNavigationEngine()
+    private val networkSwitchTracker = CompanionPersistencePolicy.NetworkSwitchTracker()
+    private lateinit var diagnosticLogger: ChaosVrDiagnosticRingLogger
+    private lateinit var exitToastView: CaliberFloatingExitToastView
+    private var activeCompanionDialog: Dialog? = null
+    private var activeDiagnosticsDialog: Dialog? = null
+    private var processStartElapsedMs: Long = 0L
+    private var backInvokedCallback: Any? = null
+    private var networkCallbackRegistered: Boolean = false
+    private var edgeSwipeTracking: Boolean = false
+    private var edgeSwipeStartX: Float = 0f
+    private var edgeSwipeStartY: Float = 0f
+    private var edgeSwipeTriggered: Boolean = false
+    private val diagFlushScheduled = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    private val clearColdCrashCounterRunnable = Runnable {
+        if (!isFinishing && !isDestroyed) {
+            getSharedPreferences(DIAG_PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putInt(DIAG_KEY_COLD_CRASHES, 0)
+                .apply()
+        }
+    }
+
+    private val hideExitToastRunnable = Runnable {
+        if (::exitToastView.isInitialized) {
+            exitToastView.hideToast()
+        }
+        backNavEngine.resetExitArm()
+    }
+
+    private val connectivityManager by lazy {
+        getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+    }
+
+    private val defaultNetworkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+            dispatchNetworkCapabilitiesUpdate(networkCapabilities)
+        }
+
+        override fun onLost(network: Network) {
+            networkSwitchTracker.recordTransition(
+                CompanionPersistencePolicy.NetworkTransport.OFFLINE,
+                companionClient != null,
+                SystemClock.elapsedRealtime(),
+            )
+        }
+    }
 
     private lateinit var glView: GLSurfaceView
     private lateinit var imuDriver: ImuSensorDriver
@@ -120,7 +186,7 @@ class MainActivity : Activity() {
 
     private var cachedLocalMovies: List<LocalMovieItem> = emptyList()
     private var cachedLocalExperiences: List<LocalMovieItem> = emptyList()
-    private var companionClient: CompanionLanClient? = null
+    @Volatile private var companionClient: CompanionLanClient? = null
     private var companionStatusText: String = CompanionCatalogCoordinator.DEFAULT_UNPAIRED_STATUS
     private val companionCatalogCoordinator: CompanionCatalogCoordinator by lazy {
         CompanionCatalogCoordinator(
@@ -337,6 +403,9 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        processStartElapsedMs = SystemClock.elapsedRealtime()
+        initDiagnosticForensics()
+        registerPredictiveBackCallback()
         enableImmersiveSticky()
         cinemaBridge.prepareLocalUri("cas://01-caliber-obsidian-cinema", isDrmProtected = false, hasEglProtectedExt = false)
 
@@ -752,6 +821,7 @@ class MainActivity : Activity() {
                 syncParentDrawer()
                 syncHubData()
             },
+            onOpenDiagnostics = ::openDiagnosticsSheet,
             onTriggerRest = {
                 persistCurrentMovieResume()
                 if (moviePlayer.isPlaying()) moviePlayer.togglePlayPause()
@@ -770,6 +840,9 @@ class MainActivity : Activity() {
         shieldRing = TouchShieldRingView(this)
         root.addView(shieldRing, FrameLayout.LayoutParams(ringPx, ringPx, Gravity.CENTER))
 
+        exitToastView = CaliberFloatingExitToastView(this)
+        root.addView(exitToastView, matchParent())
+
         setContentView(root)
         CinemaLibraryManager.cleanupStalePartFiles(moviesDir())
         CinemaLibraryManager.cleanupStalePartFiles(experiencesDir())
@@ -779,6 +852,23 @@ class MainActivity : Activity() {
         refreshLocalLibraries()
         syncCinemaParamsToRenderer()
         syncOverlays()
+        handleIncomingViewIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        if (intent != null) {
+            setIntent(intent)
+            handleIncomingViewIntent(intent)
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        // In-place Caliber v2.1 Light/Dark theme & layout sync with zero Activity.recreate().
+        if (::hubOverlay.isInitialized) {
+            syncHubData()
+        }
     }
 
     override fun onResume() {
@@ -786,16 +876,14 @@ class MainActivity : Activity() {
         isActivityResumed = true
         enableImmersiveSticky()
         updateDisplayRotation()
+        registerNetworkSwitchCallback()
         displayManager?.registerDisplayListener(displayListener, handler)
         proximitySensor?.let { sensor ->
             sensorManager?.registerListener(proximityListener, sensor, SensorManager.SENSOR_DELAY_NORMAL)
         }
         refreshLocalLibraries()
-        if (companionClient != null &&
-            session.companionCatalog.movies.isEmpty() &&
-            session.companionCatalog.experiences.isEmpty()
-        ) {
-            companionCatalogCoordinator.requestFetch(force = false)
+        if (companionClient != null) {
+            companionCatalogCoordinator.onForegroundResume(SystemClock.elapsedRealtime())
         }
         imuDriver.start()
         glView.onResume()
@@ -813,6 +901,7 @@ class MainActivity : Activity() {
     override fun onPause() {
         isActivityResumed = false
         headsetProximityNear = false
+        unregisterNetworkSwitchCallback()
         sensorManager?.unregisterListener(proximityListener)
         syncKeepScreenOn(forceClear = true)
         displayManager?.unregisterDisplayListener(displayListener)
@@ -821,6 +910,12 @@ class MainActivity : Activity() {
         handler.removeCallbacks(holdTickRunnable)
         handler.removeCallbacks(clearAbortFlashRunnable)
         handler.removeCallbacks(pendingSingleTapRunnable)
+        handler.removeCallbacks(hideExitToastRunnable)
+        handler.removeCallbacks(clearColdCrashCounterRunnable)
+        if (::exitToastView.isInitialized) {
+            exitToastView.hideToast()
+        }
+        backNavEngine.resetExitArm()
         pendingLongPressKeys.clear()
         consumedLongPressKeys.clear()
         deckLaunchEpoch.incrementAndGet()
@@ -847,10 +942,19 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        handler.removeCallbacks(clearColdCrashCounterRunnable)
+        handler.removeCallbacks(hideExitToastRunnable)
+        unregisterPredictiveBackCallback()
+        unregisterNetworkSwitchCallback()
+        activeCompanionDialog?.dismiss()
+        activeCompanionDialog = null
+        activeDiagnosticsDialog?.dismiss()
+        activeDiagnosticsDialog = null
         stopRemotePlayRuntime()
         statPool.shutdownNow()
         catalogPool.shutdownNow()
         ioPool.shutdownNow()
+        diagPool.shutdownNow()
         if (::thumbnailLoader.isInitialized) {
             thumbnailLoader.shutdown()
         }
@@ -993,14 +1097,18 @@ class MainActivity : Activity() {
         return super.dispatchGenericMotionEvent(ev)
     }
 
-    private fun openPickedMovieUri(uri: Uri, name: String) {
+    private fun openPickedMovieUri(
+        uri: Uri,
+        name: String,
+        stereoOverride: org.automatest.chaosvr.media.CinemaStereoMode? = null,
+    ): Boolean {
         clearPendingScrub()
         persistCurrentMovieResume()
         playbackEpoch.incrementAndGet()
         lastPlaybackTitle = name
-        lastPlaybackRetry = { openPickedMovieUri(uri, name) }
+        lastPlaybackRetry = { openPickedMovieUri(uri, name, stereoOverride) }
         session.selectPillar(ChaosPillar.CINEMA)
-        session.setCinemaStereoMode(CinemaLibraryManager.detectStereoMode(name))
+        session.setCinemaStereoMode(stereoOverride ?: CinemaLibraryManager.detectStereoMode(name))
         session.setActiveCinemaMediaKey(name)
         resetCinemaMediaExtras()
         syncCinemaParamsToRenderer()
@@ -1016,6 +1124,7 @@ class MainActivity : Activity() {
         } else {
             syncHubData()
         }
+        return started
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
@@ -1083,7 +1192,17 @@ class MainActivity : Activity() {
             )
             return dispatchCardooKeyCommand(cmd, repeat = 0) || super.onKeyUp(keyCode, event)
         }
+        if (keyCode == KeyEvent.KEYCODE_BACK && event?.isCanceled != true) {
+            handleBackTrigger(ChaosVrBackNavigationEngine.BackSource.HARDWARE_OR_BT_KEY_BACK)
+            return true
+        }
         return super.onKeyUp(keyCode, event)
+    }
+
+    @Deprecated("Deprecated in Android API 33+; OnBackInvokedCallback handles API 33+")
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        handleBackTrigger(ChaosVrBackNavigationEngine.BackSource.HARDWARE_OR_BT_KEY_BACK)
     }
 
     private fun dispatchCardooKeyCommand(
@@ -1228,6 +1347,77 @@ class MainActivity : Activity() {
                 openParentDrawer()
                 return true
             }
+        }
+
+        // One UI immersive-sticky <= 28dp inward edge-swipe back fallback (#102).
+        // Never intercept touches while mandatory ADR-007 RestSanctuary or ParentDrawer is visible.
+        val edgeSwipeAllowed = session.restTimer.mode == RestMode.ACTIVE && !session.parentDrawerOpen
+        if (edgeSwipeAllowed) {
+            val density = resources.displayMetrics.density
+            val onScrubberForEdge = ::hubOverlay.isInitialized &&
+                hubOverlay.visibility == View.VISIBLE &&
+                hubOverlay.isPointInsideTimelineScrubber(ev.rawX, ev.rawY)
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    val gutterPx = ChaosVrBackNavigationEngine.MAX_EDGE_GUTTER_DP * density
+                    val nearEdge = ev.x <= gutterPx || ev.x >= (w - gutterPx)
+                    edgeSwipeTracking = nearEdge && !onScrubberForEdge && ev.pointerCount == 1
+                    edgeSwipeStartX = ev.x
+                    edgeSwipeStartY = ev.y
+                    edgeSwipeTriggered = false
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (edgeSwipeTracking && !edgeSwipeTriggered && ev.pointerCount == 1 &&
+                        ChaosVrBackNavigationEngine.isQualifyingInwardEdgeSwipe(
+                            edgeSwipeStartX,
+                            edgeSwipeStartY,
+                            ev.x,
+                            ev.y,
+                            w.toInt(),
+                            density,
+                        )
+                    ) {
+                        edgeSwipeTriggered = true
+                        edgeSwipeTracking = false
+                        val cancelEv = MotionEvent.obtain(ev).apply { action = MotionEvent.ACTION_CANCEL }
+                        try {
+                            super.dispatchTouchEvent(cancelEv)
+                        } finally {
+                            cancelEv.recycle()
+                        }
+                        handleBackTrigger(ChaosVrBackNavigationEngine.BackSource.EDGE_SWIPE_FALLBACK)
+                        return true
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (edgeSwipeTracking && !edgeSwipeTriggered && ev.actionMasked == MotionEvent.ACTION_UP &&
+                        ChaosVrBackNavigationEngine.isQualifyingInwardEdgeSwipe(
+                            edgeSwipeStartX,
+                            edgeSwipeStartY,
+                            ev.x,
+                            ev.y,
+                            w.toInt(),
+                            density,
+                        )
+                    ) {
+                        edgeSwipeTracking = false
+                        edgeSwipeTriggered = true
+                        val cancelEv = MotionEvent.obtain(ev).apply { action = MotionEvent.ACTION_CANCEL }
+                        try {
+                            super.dispatchTouchEvent(cancelEv)
+                        } finally {
+                            cancelEv.recycle()
+                        }
+                        handleBackTrigger(ChaosVrBackNavigationEngine.BackSource.EDGE_SWIPE_FALLBACK)
+                        return true
+                    }
+                    edgeSwipeTracking = false
+                    edgeSwipeTriggered = false
+                }
+            }
+        } else {
+            edgeSwipeTracking = false
+            edgeSwipeTriggered = false
         }
 
         // In zero-HUD VR mode, route center-zone taps/holds through CardoO Action Button + Touch-Shield.
@@ -2189,6 +2379,13 @@ class MainActivity : Activity() {
     }
 
     private fun handlePlaybackFailure(title: String?, reasonTag: String) {
+        recordDiagnostic(
+            ChaosVrDiagnosticRingLogger.Severity.ERROR,
+            ChaosVrDiagnosticRingLogger.Subsystem.CODEC,
+            reasonTag,
+            "Playback failed for ${title ?: "unknown"} ($reasonTag)",
+            "PlaybackException",
+        )
         clearPendingScrub()
         val displayTitle = title ?: lastPlaybackTitle ?: session.cinemaNowPlaying
         if (::moviePlayer.isInitialized) {
@@ -2422,7 +2619,8 @@ class MainActivity : Activity() {
 
     private fun showCompanionPairingDialog() {
         val currentCfg = companionClient?.config ?: session.companionConfig
-        CompanionPairDialog.show(
+        activeCompanionDialog?.dismiss()
+        activeCompanionDialog = CompanionPairDialog.show(
             context = this,
             existing = currentCfg,
             onPaired = { cfg ->
@@ -2432,6 +2630,7 @@ class MainActivity : Activity() {
                 companionCatalogCoordinator.onPaired(client)
             },
             onClear = ::clearCompanionConfig,
+            onDismiss = { activeCompanionDialog = null },
         )
     }
 
@@ -2439,22 +2638,29 @@ class MainActivity : Activity() {
         val prefs = getSharedPreferences(CompanionPairingConfig.PREFS_NAME, Context.MODE_PRIVATE)
         val raw = prefs.getString(CompanionPairingConfig.PREF_KEY_PAIRING_URI, null)
         val manualUnpaired = prefs.getBoolean(CompanionPairingConfig.PREF_KEY_MANUAL_UNPAIRED, false)
+        val pendingBeaconRefresh = prefs.getBoolean(CompanionPersistencePolicy.PREF_KEY_PENDING_BEACON_REFRESH, false)
         val (cfg, autoImported) = CompanionPairingConfig.resolveStartupPairing(
             savedUri = raw,
             manualUnpaired = manualUnpaired,
             loadSealedAsset = ::loadOwnerSealedCompanionAsset,
         )
         if (cfg == null) return
-        if (autoImported) {
+        if (autoImported || pendingBeaconRefresh) {
             prefs.edit()
                 .putString(CompanionPairingConfig.PREF_KEY_PAIRING_URI, cfg.toPairingUri())
                 .putBoolean(CompanionPairingConfig.PREF_KEY_MANUAL_UNPAIRED, false)
-                .commit()
+                .putBoolean(CompanionPersistencePolicy.PREF_KEY_PENDING_BEACON_REFRESH, false)
+                .apply()
         }
         session.setCompanionState(cfg, session.companionCatalog)
         val client = CompanionLanClient(cfg)
         companionClient = client
-        companionCatalogCoordinator.onStartup(client)
+        if (pendingBeaconRefresh) {
+            companionCatalogCoordinator.attachClient(client, session.companionCatalog)
+            companionCatalogCoordinator.requestFetch(force = true)
+        } else {
+            companionCatalogCoordinator.onStartup(client)
+        }
     }
 
     private fun loadOwnerSealedCompanionAsset(): CompanionPairingConfig? = try {
@@ -2598,6 +2804,7 @@ class MainActivity : Activity() {
 
     private fun syncOverlays() {
         syncKeepScreenOn()
+        updateProcessStateBreadcrumb()
         val restMode = session.restTimer.mode
         session.enforceRestStateGuards()
         if (::renderer.isInitialized) {
@@ -2608,6 +2815,11 @@ class MainActivity : Activity() {
         }
         when {
             restMode == RestMode.REST_BREAK_20S || restMode == RestMode.SESSION_CAP_REACHED -> {
+                // ADR-007: mandatory RestSanctuary must never be covered by interactive dialogs.
+                activeCompanionDialog?.dismiss()
+                activeCompanionDialog = null
+                activeDiagnosticsDialog?.dismiss()
+                activeDiagnosticsDialog = null
                 hubOverlay.visibility = View.GONE
                 parentDrawer.visibility = View.GONE
                 restOverlay.updateCountdown(
@@ -2826,6 +3038,13 @@ class MainActivity : Activity() {
     }
 
     private fun handleRemotePlayBlackout() {
+        recordDiagnostic(
+            ChaosVrDiagnosticRingLogger.Severity.WARN,
+            ChaosVrDiagnosticRingLogger.Subsystem.GL_STEREO,
+            "FLAG_SECURE_BLACKOUT",
+            "Remote play FLAG_SECURE black screen detected",
+            "BlackoutDetected",
+        )
         remotePlayBlackoutDetected = true
         stopRemotePlayRuntime()
         session.exitVrMode()
@@ -3067,11 +3286,436 @@ class MainActivity : Activity() {
         FrameLayout.LayoutParams.MATCH_PARENT,
     )
 
+    // --- Wave CMC (#101): Native Android "Open with" Direct-to-Cinema Fast-Path ---
+
+    private fun handleIncomingViewIntent(incoming: Intent?) {
+        if (incoming == null || incoming.action != Intent.ACTION_VIEW) return
+        if (session.restTimer.mode != RestMode.ACTIVE) return
+        val uri = incoming.data ?: return
+        val scheme = uri.scheme?.lowercase() ?: return
+        if (scheme != "content" && scheme != "file") return
+        val rawPath = uri.path.orEmpty()
+        if (scheme == "file" && (rawPath.startsWith("/data/data/") || rawPath.startsWith("/data/user/") || rawPath.contains(".."))) {
+            return
+        }
+        val mime = incoming.type
+        try {
+            ioPool.execute {
+                val displayName = resolveDisplayName(uri)
+                val candidatePath = if (displayName.contains('.')) displayName else rawPath
+                if (!CinemaMediaIntentAndFormatDetector.isSupportedOpenWithCandidate(candidatePath, mime)) {
+                    return@execute
+                }
+                val plan = CinemaMediaIntentAndFormatDetector.buildDirectCinemaLaunchPlan(
+                    displayName = displayName,
+                    width = 1920,
+                    height = 1080,
+                    audioChannelCount = 6,
+                )
+                val mappedStereo = when (plan.detectedLayout) {
+                    CinemaMediaIntentAndFormatDetector.StereoLayout.MONO_2D -> org.automatest.chaosvr.media.CinemaStereoMode.REALTIME_2D_TO_3D
+                    CinemaMediaIntentAndFormatDetector.StereoLayout.OVER_UNDER_LR,
+                    CinemaMediaIntentAndFormatDetector.StereoLayout.OVER_UNDER_RL -> org.automatest.chaosvr.media.CinemaStereoMode.FULL_OU
+                    CinemaMediaIntentAndFormatDetector.StereoLayout.SIDE_BY_SIDE_LR,
+                    CinemaMediaIntentAndFormatDetector.StereoLayout.SIDE_BY_SIDE_RL -> org.automatest.chaosvr.media.CinemaStereoMode.HALF_SBS
+                    CinemaMediaIntentAndFormatDetector.StereoLayout.VR180_SBS -> org.automatest.chaosvr.media.CinemaStereoMode.VR180_SBS
+                    CinemaMediaIntentAndFormatDetector.StereoLayout.VR360_MONO -> org.automatest.chaosvr.media.CinemaStereoMode.VR360_MONO
+                    CinemaMediaIntentAndFormatDetector.StereoLayout.VR360_OU -> org.automatest.chaosvr.media.CinemaStereoMode.VR360_OU
+                }
+                runOnUiThread {
+                    if (isFinishing || isDestroyed || session.restTimer.mode != RestMode.ACTIVE) return@runOnUiThread
+                    val started = openPickedMovieUri(uri, displayName, stereoOverride = mappedStereo)
+                    if (!started) return@runOnUiThread
+                    if (plan.skipLobbyDirectToCinema) {
+                        session.enterVrMode()
+                        session.closeDiegeticMenu()
+                        renderer.vrStereoMode = true
+                        renderer.requestWorldSwitch(session.activeWorld)
+                        syncCinemaParamsToRenderer()
+                        syncDeckStateToRenderer()
+                        if (plan.yawOnlyHorizonLockedRecenter) {
+                            imuDriver.recenter()
+                        }
+                        syncKeepScreenOn()
+                        syncOverlays()
+                    }
+                    recordDiagnostic(
+                        ChaosVrDiagnosticRingLogger.Severity.INFO,
+                        ChaosVrDiagnosticRingLogger.Subsystem.CODEC,
+                        "OPEN_WITH_DIRECT_CINEMA",
+                        "Direct Cinema launch layout=${plan.detectedLayout}",
+                        "None",
+                    )
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            // Activity shutting down.
+        }
+    }
+
+    // --- Wave #106: ConnectivityManager.NetworkCallback Instant Failover ---
+
+    private fun registerNetworkSwitchCallback() {
+        if (networkCallbackRegistered) return
+        try {
+            connectivityManager?.registerDefaultNetworkCallback(defaultNetworkCallback)
+            networkCallbackRegistered = true
+        } catch (_: Throwable) {
+            networkCallbackRegistered = false
+        }
+    }
+
+    private fun unregisterNetworkSwitchCallback() {
+        if (!networkCallbackRegistered) return
+        try {
+            connectivityManager?.unregisterNetworkCallback(defaultNetworkCallback)
+        } catch (_: Throwable) {
+            // Already unregistered by framework.
+        } finally {
+            networkCallbackRegistered = false
+        }
+    }
+
+    private fun dispatchNetworkCapabilitiesUpdate(caps: NetworkCapabilities?) {
+        val nextTransport = when {
+            caps == null -> CompanionPersistencePolicy.NetworkTransport.OFFLINE
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> CompanionPersistencePolicy.NetworkTransport.WIFI
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> CompanionPersistencePolicy.NetworkTransport.CELLULAR
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> CompanionPersistencePolicy.NetworkTransport.ETHERNET
+            else -> CompanionPersistencePolicy.NetworkTransport.WIFI
+        }
+        val nowMs = SystemClock.elapsedRealtime()
+        val decision = networkSwitchTracker.recordTransition(nextTransport, companionClient != null, nowMs)
+        when (decision.action) {
+            CompanionPersistencePolicy.NetworkReconnectAction.FAILOVER_CELLULAR_TUNNEL -> {
+                companionCatalogCoordinator.onNetworkSwitch(
+                    isCellular = true,
+                    transportChanged = decision.transportChanged,
+                    nowElapsedMs = nowMs,
+                )
+            }
+            CompanionPersistencePolicy.NetworkReconnectAction.RECONNECT_LAN_OR_TUNNEL -> {
+                companionCatalogCoordinator.onNetworkSwitch(
+                    isCellular = false,
+                    transportChanged = decision.transportChanged,
+                    nowElapsedMs = nowMs,
+                )
+            }
+            else -> Unit
+        }
+    }
+
+    // --- Wave CVX-CVR-E1 (#102): Predictive Back + Dual-Mode Caliber Floating Exit Toast ---
+
+    private fun registerPredictiveBackCallback() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val cb = OnBackInvokedCallback {
+                handleBackTrigger(ChaosVrBackNavigationEngine.BackSource.ON_BACK_INVOKED_CALLBACK)
+            }
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                cb,
+            )
+            backInvokedCallback = cb
+        }
+    }
+
+    private fun unregisterPredictiveBackCallback() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val cb = backInvokedCallback as? OnBackInvokedCallback
+            if (cb != null) {
+                try {
+                    onBackInvokedDispatcher.unregisterOnBackInvokedCallback(cb)
+                } catch (_: Throwable) {
+                    // Ignore during teardown.
+                }
+            }
+            backInvokedCallback = null
+        }
+    }
+
+    private fun handleBackTrigger(source: ChaosVrBackNavigationEngine.BackSource) {
+        val restActive = session.restTimer.mode == RestMode.REST_BREAK_20S ||
+            session.restTimer.mode == RestMode.SESSION_CAP_REACHED
+        val dialogOpen = (activeCompanionDialog?.isShowing == true) ||
+            (activeDiagnosticsDialog?.isShowing == true)
+        val snap = ChaosVrBackNavigationEngine.RuntimeSnapshot(
+            restActive,
+            session.isVrMode && session.touchShield.state == ShieldState.SHIELDED,
+            dialogOpen,
+            session.parentDrawerOpen,
+            session.diegeticMenuOpen,
+            session.remotePlayActive,
+            ::moviePlayer.isInitialized && (moviePlayer.isPlaying() || session.cinemaPlaying),
+            session.isVrMode,
+        )
+        val darkTheme = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) != Configuration.UI_MODE_NIGHT_NO
+        val decision = backNavEngine.dispatchBack(source, snap, SystemClock.elapsedRealtime(), darkTheme)
+        when (decision.action()) {
+            ChaosVrBackNavigationEngine.NavigationAction.IGNORED_DEDUP,
+            ChaosVrBackNavigationEngine.NavigationAction.BLOCKED_REST_SANCTUARY_MANDATORY,
+            ChaosVrBackNavigationEngine.NavigationAction.BLOCKED_VISOR_TOUCH_SHIELD_LOCKED -> Unit
+
+            ChaosVrBackNavigationEngine.NavigationAction.DISMISS_COMPANION_DIALOG -> {
+                activeDiagnosticsDialog?.dismiss()
+                activeDiagnosticsDialog = null
+                activeCompanionDialog?.dismiss()
+                activeCompanionDialog = null
+            }
+
+            ChaosVrBackNavigationEngine.NavigationAction.CLOSE_PARENT_DRAWER -> {
+                session.closeParentDrawerAndLock()
+                syncOverlays()
+            }
+
+            ChaosVrBackNavigationEngine.NavigationAction.CLOSE_DIEGETIC_VR_MENU -> {
+                session.closeDiegeticMenu()
+                syncDeckStateToRenderer()
+                audioEngine.playDeckDismiss()
+            }
+
+            ChaosVrBackNavigationEngine.NavigationAction.STOP_REMOTE_PLAY_TO_HUB -> {
+                stopRemotePlayRuntime()
+                session.exitVrMode()
+                renderer.vrStereoMode = false
+                syncOverlays()
+            }
+
+            ChaosVrBackNavigationEngine.NavigationAction.STOP_CINEMA_PLAYBACK_TO_LIBRARY -> {
+                persistCurrentMovieResume()
+                stopActiveMediaPlayback()
+                session.exitVrMode()
+                renderer.vrStereoMode = false
+                syncOverlays()
+            }
+
+            ChaosVrBackNavigationEngine.NavigationAction.EXIT_VR_WORLD_TO_MAIN_MENU -> {
+                saveVoxelGrid()
+                session.exitVrMode()
+                renderer.vrStereoMode = false
+                syncOverlays()
+            }
+
+            ChaosVrBackNavigationEngine.NavigationAction.SHOW_FLOATING_EXIT_TOAST -> {
+                if (decision.triggerConfirmHaptic()) {
+                    window.decorView.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                }
+                if (::exitToastView.isInitialized) {
+                    exitToastView.showSpec(decision.toastSpec())
+                }
+                handler.removeCallbacks(hideExitToastRunnable)
+                handler.postDelayed(hideExitToastRunnable, ChaosVrBackNavigationEngine.EXIT_CONFIRM_WINDOW_MS)
+            }
+
+            ChaosVrBackNavigationEngine.NavigationAction.EXIT_APPLICATION -> {
+                handler.removeCallbacks(hideExitToastRunnable)
+                if (::exitToastView.isInitialized) {
+                    exitToastView.hideToast()
+                }
+                finish()
+            }
+        }
+    }
+
+    // --- Wave CVX-CVR-E2 (#103): 90Hz-Safe Zero-PII Ring Logger, Crash Self-Heal & Diagnostics Sheet ---
+
+    private fun initDiagnosticForensics() {
+        val appCtx = applicationContext
+        diagnosticLogger = ChaosVrDiagnosticRingLogger(File(appCtx.filesDir, "diagnostics").toPath())
+        activeAppContext = appCtx
+        activeDiagLogger = diagnosticLogger
+        activeProcessStartElapsedMs = processStartElapsedMs
+
+        // Only clear cold-start crash counter once the app survives past CRASH_LOOP_WINDOW_MS (15s).
+        handler.removeCallbacks(clearColdCrashCounterRunnable)
+        handler.postDelayed(clearColdCrashCounterRunnable, ChaosVrDiagnosticRingLogger.CRASH_LOOP_WINDOW_MS)
+
+        if (uncaughtHandlerInstalled.compareAndSet(false, true)) {
+            val prevHandler = Thread.getDefaultUncaughtExceptionHandler()
+            Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+                try {
+                    val ctx = activeAppContext
+                    val logger = activeDiagLogger
+                    val startMs = activeProcessStartElapsedMs
+                    if (ctx != null && logger != null) {
+                        val uptimeMs = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(0L)
+                        val frames = throwable.stackTrace.take(5).map { "${it.fileName ?: it.className}:${it.lineNumber}" }
+                        logger.appendCrashLedgerRecord(
+                            ChaosVrDiagnosticRingLogger.LogEvent(
+                                System.currentTimeMillis(),
+                                System.nanoTime(),
+                                ChaosVrDiagnosticRingLogger.Severity.FATAL,
+                                ChaosVrDiagnosticRingLogger.Subsystem.UI,
+                                "UNCAUGHT_${thread.name}",
+                                throwable.message ?: throwable.javaClass.simpleName,
+                                throwable.javaClass.name,
+                                frames,
+                            ),
+                        )
+                        val prefs = ctx.getSharedPreferences(DIAG_PREFS_NAME, Context.MODE_PRIVATE)
+                        val currentCrashes = prefs.getInt(DIAG_KEY_COLD_CRASHES, 0)
+                        val nextCrashes = if (uptimeMs <= ChaosVrDiagnosticRingLogger.CRASH_LOOP_WINDOW_MS) currentCrashes + 1 else 0
+                        prefs.edit().putInt(DIAG_KEY_COLD_CRASHES, nextCrashes).commit()
+                        if (ChaosVrDiagnosticRingLogger.shouldSelfHealShaderCaches(nextCrashes, uptimeMs)) {
+                            // Purge ONLY shader/code caches; never wipe user thumbnails or diagnosticsDir.
+                            ctx.codeCacheDir.listFiles()?.forEach { it.deleteRecursively() }
+                            File(ctx.cacheDir, "shaders").takeIf { it.exists() }?.deleteRecursively()
+                        }
+                    }
+                } catch (_: Throwable) {
+                    // Never mask original crash propagation.
+                } finally {
+                    prevHandler?.uncaughtException(thread, throwable)
+                }
+            }
+        }
+
+        // Background API 30+ ApplicationExitInfo harvest (SIGKILL=9 OOM folding, tie-safe watermark).
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                diagPool.execute {
+                    try {
+                        val am = appCtx.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return@execute
+                        val diagPrefs = appCtx.getSharedPreferences(DIAG_PREFS_NAME, Context.MODE_PRIVATE)
+                        val watermark = diagPrefs.getLong(DIAG_KEY_EXIT_WATERMARK_MS, 0L)
+                        val seenKeys = HashSet(diagPrefs.getStringSet(DIAG_KEY_EXIT_SEEN_IDS, emptySet()) ?: emptySet())
+                        var maxTs = watermark
+                        val exits = am.getHistoricalProcessExitReasons(appCtx.packageName, 0, 10)
+                        for (info in exits) {
+                            val entryKey = "${info.timestamp}:${info.pid}:${info.reason}:${info.status}"
+                            if (info.timestamp < watermark || seenKeys.contains(entryKey)) continue
+                            if (info.timestamp > maxTs) maxTs = info.timestamp
+                            seenKeys.add(entryKey)
+                            val code = ChaosVrDiagnosticRingLogger.classifyExitReason(info.reason, info.status)
+                            val desc = info.description ?: code
+                            diagnosticLogger.appendCrashLedgerRecord(
+                                ChaosVrDiagnosticRingLogger.LogEvent(
+                                    info.timestamp,
+                                    System.nanoTime(),
+                                    ChaosVrDiagnosticRingLogger.Severity.WARN,
+                                    ChaosVrDiagnosticRingLogger.Subsystem.SAFETY,
+                                    code,
+                                    "Historical exit: $desc (pss=${info.pss}KB)",
+                                    "ApplicationExitInfo",
+                                    listOf("reason=${info.reason}", "status=${info.status}"),
+                                ),
+                            )
+                        }
+                        if (maxTs > watermark || seenKeys.size != (diagPrefs.getStringSet(DIAG_KEY_EXIT_SEEN_IDS, emptySet())?.size ?: 0)) {
+                            val bounded = seenKeys.toList().takeLast(32).toSet()
+                            diagPrefs.edit()
+                                .putLong(DIAG_KEY_EXIT_WATERMARK_MS, maxTs)
+                                .putStringSet(DIAG_KEY_EXIT_SEEN_IDS, bounded)
+                                .apply()
+                        }
+                    } catch (_: Throwable) {
+                        // Best-effort forensic read; never fail startup.
+                    }
+                }
+            } catch (_: RejectedExecutionException) {
+                // Shutting down.
+            }
+        }
+    }
+
+    private fun recordDiagnostic(
+        severity: ChaosVrDiagnosticRingLogger.Severity,
+        subsystem: ChaosVrDiagnosticRingLogger.Subsystem,
+        code: String,
+        message: String,
+        excClass: String,
+    ) {
+        if (!::diagnosticLogger.isInitialized) return
+        diagnosticLogger.offerNonBlocking(
+            ChaosVrDiagnosticRingLogger.LogEvent(
+                System.currentTimeMillis(),
+                System.nanoTime(),
+                severity,
+                subsystem,
+                code,
+                message,
+                excClass,
+                emptyList(),
+            ),
+        )
+        // Coalesce disk flushes so 90Hz error bursts enqueue at most one background writer task.
+        if (diagFlushScheduled.compareAndSet(false, true)) {
+            try {
+                diagPool.execute {
+                    try {
+                        diagnosticLogger.flushPendingToDisk()
+                    } catch (_: Throwable) {
+                        // Bounded background flush; never impact UI/GLThread.
+                    } finally {
+                        diagFlushScheduled.set(false)
+                    }
+                }
+            } catch (_: RejectedExecutionException) {
+                diagFlushScheduled.set(false)
+            }
+        }
+    }
+
+    private fun updateProcessStateBreadcrumb() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        try {
+            val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return
+            val payload = ChaosVrDiagnosticRingLogger.encodeProcessStateSummary(
+                session.activePillar.name,
+                session.activeWorld,
+                session.cinemaStereoMode.name,
+                session.cinemaAudioTrackLabel,
+            )
+            am.setProcessStateSummary(payload)
+        } catch (_: Throwable) {
+            // Non-fatal on restricted environments.
+        }
+    }
+
+    private fun openDiagnosticsSheet() {
+        if (!::diagnosticLogger.isInitialized) return
+        try {
+            diagPool.execute {
+                val payload = try {
+                    diagnosticLogger.flushPendingToDisk()
+                    diagnosticLogger.readRecentScrubbedBundle(60)
+                } catch (_: Throwable) {
+                    ""
+                }
+                val dropped = diagnosticLogger.droppedEventsCount()
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    activeDiagnosticsDialog?.dismiss()
+                    activeDiagnosticsDialog = CaliberDiagnosticsSheetView.show(
+                        context = this,
+                        scrubbedJsonl = payload,
+                        droppedEvents = dropped,
+                        onStatusFeedback = { msg ->
+                            if (::hubOverlay.isInitialized) hubOverlay.showHint(msg)
+                        },
+                    ).apply {
+                        setOnDismissListener { activeDiagnosticsDialog = null }
+                    }
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            // Activity tearing down.
+        }
+    }
+
     companion object {
         private const val REQ_PICK_MOVIE = 4102
         private const val OWNER_COMPANION_ASSET = "owner-companion.uri"
         private const val SCRUB_SETTLE_WINDOW_NS = 1_200_000_000L
         private const val REMOTE_PLAY_BLACKOUT_PROBE_START_DELAY_MS = 1_500L
         private const val REMOTE_PLAY_BLACKOUT_PROBE_MS = 120L
+        private const val DIAG_PREFS_NAME = "chaos_vr_diag_state"
+        private const val DIAG_KEY_COLD_CRASHES = "cold_start_crashes"
+        private const val DIAG_KEY_EXIT_WATERMARK_MS = "last_exit_watermark_ms"
+        private const val DIAG_KEY_EXIT_SEEN_IDS = "last_exit_seen_ids"
+        private val uncaughtHandlerInstalled = java.util.concurrent.atomic.AtomicBoolean(false)
+        @Volatile private var activeProcessStartElapsedMs: Long = 0L
+        @Volatile private var activeAppContext: Context? = null
+        @Volatile private var activeDiagLogger: ChaosVrDiagnosticRingLogger? = null
     }
 }

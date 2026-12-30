@@ -187,6 +187,7 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
     }
     private val transportLock = Any()
     @Volatile private var preferTunnel: Boolean = false
+    @Volatile private var cellularTransportActive: Boolean = false
     private var lastLanFailureMs: Long? = null
     @Volatile var lastFailoverDiagnostic: String? = null
         private set
@@ -200,6 +201,21 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
     fun activeTransportLabel(): String = if (preferTunnel && tunnelSslContext != null) "Internet" else "LAN"
 
     fun isUsingTunnel(): Boolean = preferTunnel && tunnelSslContext != null
+
+    /**
+     * Adjusts LAN vs Internet tunnel transport preference immediately when Android reports a
+     * network interface switch (e.g. Wi-Fi <-> 5G cellular).
+     */
+    fun onNetworkTransportChanged(isCellular: Boolean) = synchronized(transportLock) {
+        cellularTransportActive = isCellular
+        if (isCellular && tunnelSslContext != null) {
+            preferTunnel = true
+            lastLanFailureMs = clockMs()
+        } else {
+            preferTunnel = false
+            lastLanFailureMs = null
+        }
+    }
 
     private fun claimTryLanFirst(nowMs: Long): Pair<Boolean, Boolean> = synchronized(transportLock) {
         if (!preferTunnel) return true to false
@@ -500,6 +516,9 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
             if (newTunnel == currentTunnel) throw err
             val updatedCfg = config.copy(tunnelUrl = newTunnel)
             val retryClient = clientBuilder(updatedCfg)
+            if (cellularTransportActive) {
+                retryClient.onNetworkTransportChanged(true)
+            }
             val retryCatalog = retryClient.fetchCatalog(maxRetries = 1)
             return CatalogRecoveryResult(
                 catalog = retryCatalog,
@@ -515,7 +534,7 @@ class CompanionLanClient(val config: CompanionPairingConfig) {
                 path = "/api/v1/catalog",
                 tunnelConnectTimeoutMs = DEFAULT_TUNNEL_CONNECT_TIMEOUT_MS,
                 readTimeoutMs = DEFAULT_TUNNEL_PROBE_READ_TIMEOUT_MS,
-                forceProbeLanFirst = true,
+                forceProbeLanFirst = !cellularTransportActive,
             )
             try {
                 val code = conn.responseCode

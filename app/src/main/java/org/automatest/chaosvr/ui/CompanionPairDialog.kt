@@ -33,7 +33,8 @@ object CompanionPairDialog {
         existing: CompanionPairingConfig?,
         onPaired: (CompanionPairingConfig) -> Unit,
         onClear: () -> Unit = {},
-    ) {
+        onDismiss: () -> Unit = {},
+    ): Dialog {
         val dm = context.resources.displayMetrics
         val density = dm.density
         val pad = (16f * density).toInt()
@@ -211,6 +212,8 @@ object CompanionPairDialog {
                 uriField.selectAll()
             }
         }
+        dialog.setOnDismissListener { onDismiss() }
         dialog.show()
+        return dialog
     }
 }
