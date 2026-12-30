@@ -22,6 +22,8 @@
     <string name="parent_ipd_initial">54.0 mm</string>
     <string name="parent_session_cap">Session Cap</string>
     <string name="parent_look_down_recenter">Look-Down Recenter</string>
+    <string name="parent_diagnostics_title">Diagnostics &amp; Crash Logs</string>
+    <string name="parent_diagnostics_btn">DIAGNOSTICS</string>
 
     <!-- Rest Sanctuary Overlay -->
     <string name="rest_title">Rest Your Eyes!</string>

@@ -26,6 +26,7 @@ class ParentDrawerView(
     private val onSelectCap: (Int) -> Unit,
     private val onToggleGazeRecenter: () -> Unit = {},
     private val onToggleRemotePlayWhitelist: () -> Unit = {},
+    private val onOpenDiagnostics: () -> Unit = {},
     private val onTriggerRest: () -> Unit,
     private val onCloseLock: () -> Unit,
 ) : FrameLayout(context) {
@@ -202,6 +203,14 @@ class ParentDrawerView(
         exitVrBtn = makeBtn("EXIT VR TO HUB", "#1E293B", "#64748B", "parent_exit_vr_btn") {
             onExitVr()
         }
+        val diagBtn = makeBtn(
+            context.getString(R.string.parent_diagnostics_btn),
+            "#1E293B",
+            "#64748B",
+            "parent_diagnostics_btn",
+        ) {
+            onOpenDiagnostics()
+        }
         val restBtn = makeBtn("EYE BREAK (20s)", "#3C8527", "#4ADE32", "parent_rest_btn", strokeDp = 2f) {
             onTriggerRest()
         }
@@ -210,6 +219,10 @@ class ParentDrawerView(
         }
 
         actionsRow.addView(exitVrBtn)
+        actionsRow.addView(View(context).apply {
+            layoutParams = LinearLayout.LayoutParams((8f * density).toInt(), 1)
+        })
+        actionsRow.addView(diagBtn)
         actionsRow.addView(View(context).apply {
             layoutParams = LinearLayout.LayoutParams((8f * density).toInt(), 1)
         })

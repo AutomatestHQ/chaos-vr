@@ -38,6 +38,7 @@ class CompanionCatalogCoordinator(
 
     private val stateLock = Any()
     private val epochCounter = AtomicLong(0L)
+    private var lastNetworkTriggerMs: Long = -10_000L
 
     @Volatile var activeClient: CompanionLanClient? = null
         private set
@@ -91,6 +92,57 @@ class CompanionCatalogCoordinator(
 
     fun onManualRefresh(): Boolean = requestFetch(force = true)
 
+    /**
+     * Triggered by Android `ConnectivityManager.NetworkCallback` on Wi-Fi <-> 5G switch or
+     * network restoration. Immediately updates LAN/tunnel preference and triggers beacon-backed
+     * reconnect/failover while debouncing rapid same-transport flaps.
+     */
+    fun onNetworkSwitch(
+        isCellular: Boolean,
+        transportChanged: Boolean,
+        nowElapsedMs: Long = System.nanoTime() / 1_000_000L,
+    ): Boolean {
+        val shouldFetch: Boolean
+        val shouldForce: Boolean
+        synchronized(stateLock) {
+            val client = activeClient ?: return false
+            val elapsedSinceLast = nowElapsedMs - lastNetworkTriggerMs
+            if (!transportChanged && !lastFailed &&
+                elapsedSinceLast < CompanionPersistencePolicy.NETWORK_SWITCH_DEBOUNCE_MS
+            ) {
+                return false
+            }
+            if (transportChanged && inFlight && elapsedSinceLast < CompanionPersistencePolicy.NETWORK_SWITCH_DEBOUNCE_MS) {
+                // Coalesce rapid Wi-Fi <-> 5G flaps instead of starving in-flight beacon recovery.
+                client.onNetworkTransportChanged(isCellular)
+                return false
+            }
+            lastNetworkTriggerMs = nowElapsedMs
+            client.onNetworkTransportChanged(isCellular)
+            shouldFetch = transportChanged || lastFailed || (activeCatalog.movies.isEmpty() && activeCatalog.experiences.isEmpty())
+            shouldForce = transportChanged
+        }
+        return if (shouldFetch) requestFetch(force = shouldForce) else false
+    }
+
+    /**
+     * Triggered on foreground resume (parity with iOS `scenePhase == .active`).
+     */
+    fun onForegroundResume(nowElapsedMs: Long = System.nanoTime() / 1_000_000L): Boolean {
+        val shouldFetch = synchronized(stateLock) {
+            if (activeClient == null || inFlight) {
+                false
+            } else {
+                val needsRecovery = lastFailed || (activeCatalog.movies.isEmpty() && activeCatalog.experiences.isEmpty())
+                if (needsRecovery) {
+                    lastNetworkTriggerMs = nowElapsedMs
+                }
+                needsRecovery
+            }
+        }
+        return if (shouldFetch) requestFetch(force = false) else false
+    }
+
     fun onCleared() {
         val snap = synchronized(stateLock) {
             epochCounter.incrementAndGet()
@@ -101,7 +153,7 @@ class CompanionCatalogCoordinator(
             statusText = DEFAULT_UNPAIRED_STATUS
             snapshotLocked(hideHint = false)
         }
-        onStateChanged(snap)
+        uiExecutor.execute { onStateChanged(snap) }
     }
 
     fun requestFetch(force: Boolean = false): Boolean {
@@ -119,7 +171,7 @@ class CompanionCatalogCoordinator(
             statusText = "Companion: Connecting to ${cfg.displayEndpointLabel(null)}..."
             connectingSnap = snapshotLocked(hideHint = false)
         }
-        onStateChanged(connectingSnap)
+        uiExecutor.execute { onStateChanged(connectingSnap) }
 
         val task = Runnable {
             try {
@@ -191,7 +243,7 @@ class CompanionCatalogCoordinator(
                 }
             }
             if (failSnap != null) {
-                onStateChanged(failSnap)
+                uiExecutor.execute { onStateChanged(failSnap) }
             }
             return false
         }

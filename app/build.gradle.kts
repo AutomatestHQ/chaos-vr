@@ -82,6 +82,7 @@ android {
 val copyRemotePlayShaders = tasks.register<Copy>("copyRemotePlayShaders") {
     from(rootProject.file("native/shaders/sgsr_v1_oes_4k.frag"))
     from(rootProject.file("native/shaders/panini_180_arena.frag"))
+    from(rootProject.file("native/shaders/ou3d_dibr_framefill_vsr.frag"))
     into(layout.buildDirectory.dir("generated/shaders/shaders"))
 }
 
