@@ -2,18 +2,19 @@
 """Quest 3 (72Hz/90Hz/120Hz) & ROG RTX 3060 VR Vestibular 12-Principles Governor (DMP-CVR-E1).
 
 Clean-room implementation (0 copied lines, +0 dependencies) governing spatial diegetic UI panels,
-wrist quick-wheels, and Justice League Green Lantern / Voxel Emerald (#3C8527 / #4ADE32) HUDs:
+wrist quick-wheels, and Voxel Emerald (#3C8527 / #4ADE32) spatial HUDs:
   - Refresh-invariant closed-form analytic spring solver across 72Hz, 90Hz, and 120Hz (zero Euler drift).
   - Vestibular safety firewall: locks world horizon (forbids world-camera bounce/roll), enforces
     vergence-accommodation comfort depth [0.45m, 2.50m], stereo disparity <= 1.5 deg, flash <= 3.0 Hz,
-    Solid Drawing receding darkening <= 30%, and ROG RTX 3060 <= 4,740 MiB VRAM ceiling.
-  - Dual-axis arc wrist-throw planner (independent vertical ease-out + horizontal damped curve)
-    and 6-slot radial quick-wheel stagger (40-65ms).
+    Solid Drawing receding darkening <= 30%, <= 6 radial quick-wheel stagger slots, and
+    ROG RTX 3060 <= 4,740 MiB VRAM ceiling.
+  - Dual-axis arc wrist-throw planner (fast x ease-out, gentle y curve) with reduced-motion snap.
 """
 
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -26,7 +27,23 @@ MAX_STEREO_DISPARITY_DEG = 1.5
 MAX_FLASH_HZ = 3.0
 MIN_COMFORT_DEPTH_M = 0.45
 MAX_COMFORT_DEPTH_M = 2.50
+MAX_INITIAL_VELOCITY_M_S = 100.0
 SUPPORTED_REFRESH_HZ = (72, 90, 120)
+KNOWN_CONTRACT_KEYS = frozenset(
+    {
+        "refresh_hz",
+        "world_horizon_locked",
+        "panel_depth_m",
+        "stereo_disparity_deg",
+        "flash_hz",
+        "receding_darkening_ratio",
+        "estimated_vram_mib",
+        "radial_wheel_stagger_slots",
+        "palette_hex",
+    }
+)
+_HEX6_RE = re.compile(r"^[0-9A-F]{6}$")
+_HEX8_RE = re.compile(r"^[0-9A-F]{8}$")
 
 
 @dataclass(frozen=True)
@@ -39,10 +56,23 @@ class VrSpatialMotionVerdict:
 def _as_finite_float(value: Any, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{name} must be a finite real number")
-    out = float(value)
+    try:
+        out = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} overflows float range") from exc
     if not math.isfinite(out):
         raise ValueError(f"{name} must be a finite real number")
     return out
+
+
+def _try_finite_float(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        out = float(value)
+    except OverflowError:
+        return None
+    return out if math.isfinite(out) else None
 
 
 def _as_strict_int(value: Any, name: str) -> int:
@@ -51,11 +81,27 @@ def _as_strict_int(value: Any, name: str) -> int:
     return value
 
 
-def _normalize_hex_token(raw: str) -> str:
+def _as_xy_pair(point: Any, name: str) -> tuple[float, float]:
+    if isinstance(point, (str, bytes, bytearray)) or not isinstance(point, Sequence) or len(point) != 2:
+        raise ValueError(f"{name} must be a 2-element numeric sequence")
+    return (_as_finite_float(point[0], f"{name}[0]"), _as_finite_float(point[1], f"{name}[1]"))
+
+
+def _normalize_hex_token(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
     token = raw.strip().upper()
-    if len(token) == 9 and token.startswith("#") and all(ch in "0123456789ABCDEF" for ch in token[1:]):
-        return token[:7]
-    return token
+    if token.startswith("#"):
+        body = token[1:]
+    elif token.startswith("0X"):
+        body = token[2:]
+    else:
+        body = token
+    if _HEX8_RE.fullmatch(body):
+        return "#" + body[:6]
+    if _HEX6_RE.fullmatch(body):
+        return "#" + body
+    return None
 
 
 def solve_refresh_invariant_vr_spring(
@@ -76,6 +122,8 @@ def solve_refresh_invariant_vr_spring(
     if not (0.0 <= b <= 0.25):
         raise ValueError("VR spatial UI bounce must not exceed 0.25 to protect vestibular comfort")
     v0 = _as_finite_float(initial_velocity_m_s, "initial_velocity_m_s")
+    if abs(v0) > MAX_INITIAL_VELOCITY_M_S:
+        raise ValueError(f"initial_velocity_m_s magnitude must be <= {MAX_INITIAL_VELOCITY_M_S}")
 
     omega = (2.0 * math.pi) / dur
     zeta = max(0.35, 1.0 - b)
@@ -92,6 +140,8 @@ def solve_refresh_invariant_vr_spring(
             c1 = x0
             c2 = (v0 + zeta * omega * x0) / omega_d
             disp = 1.0 + env * (c1 * math.cos(omega_d * t) + c2 * math.sin(omega_d * t))
+        if not math.isfinite(disp):
+            raise ValueError("Spring evaluation produced non-finite displacement")
         samples.append(round(disp, 6))
     return tuple(samples)
 
@@ -109,12 +159,8 @@ def plan_wrist_throw_arc(
         raise ValueError("steps must be >= 2")
     if not isinstance(vestibular_reduced_motion, bool):
         raise ValueError("vestibular_reduced_motion must be a bool")
-    if len(start_xy_m) != 2 or len(target_xy_m) != 2:
-        raise ValueError("start_xy_m and target_xy_m must be 2D coordinate pairs")
-    sx = _as_finite_float(start_xy_m[0], "start_xy_m[0]")
-    sy = _as_finite_float(start_xy_m[1], "start_xy_m[1]")
-    tx = _as_finite_float(target_xy_m[0], "target_xy_m[0]")
-    ty = _as_finite_float(target_xy_m[1], "target_xy_m[1]")
+    sx, sy = _as_xy_pair(start_xy_m, "start_xy_m")
+    tx, ty = _as_xy_pair(target_xy_m, "target_xy_m")
 
     if vestibular_reduced_motion:
         return [(tx, ty)]
@@ -128,7 +174,11 @@ def plan_wrist_throw_arc(
 
 
 def audit_vr_vestibular_and_vram_contract(spec: Mapping[str, Any]) -> VrSpatialMotionVerdict:
-    """Enforce Quest 3 vestibular comfort, Solid Drawing depth, Emerald palette, and ROG VRAM bounds."""
+    """Enforce Quest 3 vestibular comfort, Solid Drawing depth, Emerald palette, and ROG VRAM bounds.
+
+    Fails closed on empty specs, unknown/misspelled keys, missing explicit world_horizon_locked=True,
+    non-finite or overflowing numeric fields, invalid hex tokens, and forbidden legacy blue.
+    """
     if not isinstance(spec, Mapping):
         raise ValueError("spec must be a mapping")
 
@@ -137,50 +187,50 @@ def audit_vr_vestibular_and_vram_contract(spec: Mapping[str, Any]) -> VrSpatialM
         raise ValueError("Unsupported refresh_hz")
     frame_budget_ms = round(1000.0 / float(refresh_hz), 2)
 
+    if not spec:
+        return VrSpatialMotionVerdict(
+            safe=False,
+            frame_budget_ms=frame_budget_ms,
+            violations=("EMPTY_CONTRACT_SPEC",),
+        )
+
     violations: list[str] = []
-    if spec.get("world_horizon_locked", True) is not True:
+    for unknown_key in sorted(str(k) for k in spec.keys() if k not in KNOWN_CONTRACT_KEYS):
+        violations.append(f"UNKNOWN_CONTRACT_KEY:{unknown_key}")
+
+    if spec.get("world_horizon_locked") is not True:
         violations.append("VESTIBULAR_HORIZON_BOUNCE_FORBIDDEN")
 
-    raw_depth = spec.get("panel_depth_m", 1.1)
-    if isinstance(raw_depth, bool) or not isinstance(raw_depth, (int, float)) or not math.isfinite(float(raw_depth)):
+    depth_m = _try_finite_float(spec.get("panel_depth_m", 1.1))
+    if depth_m is None:
         violations.append("VERGENCE_DEPTH_OUT_OF_ZONE:invalid")
-    else:
-        depth_m = float(raw_depth)
-        if not (MIN_COMFORT_DEPTH_M <= depth_m <= MAX_COMFORT_DEPTH_M):
-            violations.append(f"VERGENCE_DEPTH_OUT_OF_ZONE:{depth_m:.2f}m")
+    elif not (MIN_COMFORT_DEPTH_M <= depth_m <= MAX_COMFORT_DEPTH_M):
+        violations.append(f"VERGENCE_DEPTH_OUT_OF_ZONE:{depth_m:.2f}m")
 
-    raw_disp = spec.get("stereo_disparity_deg", 0.8)
-    if isinstance(raw_disp, bool) or not isinstance(raw_disp, (int, float)) or not math.isfinite(float(raw_disp)):
+    disparity = _try_finite_float(spec.get("stereo_disparity_deg", 0.8))
+    if disparity is None:
         violations.append("STEREO_DISPARITY_EXCEEDED:invalid")
-    else:
-        disparity = float(raw_disp)
-        if disparity < 0.0 or disparity > MAX_STEREO_DISPARITY_DEG:
-            violations.append(f"STEREO_DISPARITY_EXCEEDED:{disparity:.2f}deg")
+    elif disparity < 0.0 or disparity > MAX_STEREO_DISPARITY_DEG:
+        violations.append(f"STEREO_DISPARITY_EXCEEDED:{disparity:.2f}deg")
 
-    raw_flash = spec.get("flash_hz", 0.0)
-    if isinstance(raw_flash, bool) or not isinstance(raw_flash, (int, float)) or not math.isfinite(float(raw_flash)):
+    flash_hz = _try_finite_float(spec.get("flash_hz", 0.0))
+    if flash_hz is None:
         violations.append("PHOTOSENSITIVE_FLASH_EXCEEDED:invalid")
-    else:
-        flash_hz = float(raw_flash)
-        if flash_hz < 0.0 or flash_hz > MAX_FLASH_HZ:
-            violations.append(f"PHOTOSENSITIVE_FLASH_EXCEEDED:{flash_hz:.2f}Hz")
+    elif flash_hz < 0.0 or flash_hz > MAX_FLASH_HZ:
+        violations.append(f"PHOTOSENSITIVE_FLASH_EXCEEDED:{flash_hz:.2f}Hz")
 
-    raw_dark = spec.get("receding_darkening_ratio", 0.20)
-    if isinstance(raw_dark, bool) or not isinstance(raw_dark, (int, float)) or not math.isfinite(float(raw_dark)):
+    darkening = _try_finite_float(spec.get("receding_darkening_ratio", 0.20))
+    if darkening is None:
         violations.append("SOLID_DRAWING_DARKENING_OVER_30PCT:invalid")
-    else:
-        darkening = float(raw_dark)
-        if darkening < 0.0 or darkening > 0.30:
-            violations.append(f"SOLID_DRAWING_DARKENING_OVER_30PCT:{darkening:.2f}")
+    elif darkening < 0.0 or darkening > 0.30:
+        violations.append(f"SOLID_DRAWING_DARKENING_OVER_30PCT:{darkening:.2f}")
 
-    raw_vram = spec.get("estimated_vram_mib", 3200)
-    if isinstance(raw_vram, bool) or not isinstance(raw_vram, (int, float)) or not math.isfinite(float(raw_vram)):
+    vram_mib = _try_finite_float(spec.get("estimated_vram_mib", 3200))
+    if vram_mib is None:
         violations.append(f"ROG_VRAM_CEILING_EXCEEDED:invalid>{ROG_VRAM_BUDGET_MIB}")
-    else:
-        vram_mib = float(raw_vram)
-        if vram_mib < 0.0 or vram_mib > ROG_VRAM_BUDGET_MIB:
-            vram_label = str(int(vram_mib)) if vram_mib.is_integer() else f"{vram_mib:.1f}"
-            violations.append(f"ROG_VRAM_CEILING_EXCEEDED:{vram_label}>{ROG_VRAM_BUDGET_MIB}")
+    elif vram_mib < 0.0 or vram_mib > ROG_VRAM_BUDGET_MIB:
+        vram_label = str(int(vram_mib)) if vram_mib.is_integer() else f"{vram_mib:.1f}"
+        violations.append(f"ROG_VRAM_CEILING_EXCEEDED:{vram_label}>{ROG_VRAM_BUDGET_MIB}")
 
     raw_slots = spec.get("radial_wheel_stagger_slots", 6)
     if isinstance(raw_slots, bool) or not isinstance(raw_slots, int):
@@ -189,12 +239,21 @@ def audit_vr_vestibular_and_vram_contract(spec: Mapping[str, Any]) -> VrSpatialM
         violations.append(f"RADIAL_STAGGER_SLOTS_EXCEED_6:{raw_slots}")
 
     raw_palette = spec.get("palette_hex", (VR_EMERALD_PRIMARY, VR_EMERALD_BRIGHT))
-    if isinstance(raw_palette, (str, bytes)) or not isinstance(raw_palette, Sequence):
-        violations.append("FORBIDDEN_LEGACY_BLUE_HEX")
+    if isinstance(raw_palette, (str, bytes, bytearray)) or not isinstance(raw_palette, Sequence) or not raw_palette:
+        violations.append("INVALID_PALETTE_HEX")
     else:
         forbidden = FORBIDDEN_LEGACY_BLUE.upper()
-        palette = [_normalize_hex_token(str(c)) for c in raw_palette]
-        if forbidden in palette:
+        normalized_palette: list[str] = []
+        has_invalid = False
+        for entry in raw_palette:
+            norm = _normalize_hex_token(entry)
+            if norm is None:
+                has_invalid = True
+            else:
+                normalized_palette.append(norm)
+        if has_invalid:
+            violations.append("INVALID_PALETTE_HEX")
+        if forbidden in normalized_palette:
             violations.append("FORBIDDEN_LEGACY_BLUE_HEX")
 
     return VrSpatialMotionVerdict(
