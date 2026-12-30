@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: MIT
+version: 1
+bundleID: org.automatest.chaosvr
+product: ChaosVRApp
+infoPath: Support/Info.xtool.plist
+iconPath: ChaosVR/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-1024x1024.png

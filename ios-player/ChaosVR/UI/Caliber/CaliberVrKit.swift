@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
+import Foundation
 import SwiftUI
+#if canImport(UIKit)
 import UIKit
+#endif
 
 /// Caliber Design System v2.1 tokens and ProMotion 120Hz configuration for Chaos VR iOS/iPadOS.
 public enum CaliberVrTokens {
@@ -62,7 +65,11 @@ public enum CaliberVrMotion {
     ]
 
     public static var reduceMotionEnabled: Bool {
-        UIAccessibility.isReduceMotionEnabled
+        #if canImport(UIKit)
+        return UIAccessibility.isReduceMotionEnabled
+        #else
+        return false
+        #endif
     }
 
     /// [11] ConfirmPulse: crisp 120Hz ProMotion spring matching Kotlin/Baker k = 520, safe scale floor (0.96).
@@ -353,18 +360,31 @@ public struct CaliberSegmentedSwitch: View {
         self.options = options; self._selection = selection; self.state = state
     }
     public var body: some View {
-        HStack {
+        let dark = (colorScheme == .dark)
+        let activeFill = Color(caliberHex: CaliberVrTokens.accentHex(darkTheme: dark))
+        let activeFg = Color(caliberHex: dark ? "#0F172A" : "#FFFFFF")
+        let inactiveFg = Color(caliberHex: dark ? "#FFFFFF" : "#0F172A")
+        HStack(spacing: 4) {
             ForEach(options.indices, id: \.self) { idx in
+                let selected = (idx == selection)
                 Button(action: { selection = idx }) {
                     Text(options[idx])
+                        .font(.subheadline.weight(selected ? .semibold : .regular))
+                        .padding(.horizontal, 10)
                         .frame(minWidth: CaliberVrTokens.iosMinHitTargetPt, minHeight: CaliberVrTokens.iosMinHitTargetPt)
+                        .foregroundStyle(selected ? activeFg : inactiveFg)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(selected ? activeFill : Color.clear)
+                        )
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
         .padding(4)
-        .caliberStateChrome(.segmentedSwitch, state: state, darkTheme: colorScheme == .dark, cornerRadius: 12)
+        .caliberStateChrome(.segmentedSwitch, state: state, darkTheme: dark, cornerRadius: 12)
     }
 }
 

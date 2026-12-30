@@ -114,6 +114,23 @@ class CrossPlatformPersistenceAndVrParityE2ETest(unittest.TestCase):
         self.assertIn("maxWcagFlashHz: Double = 3.0", safety_swift)
         self.assertIn("maxAcousticDba: Double = 82.0", safety_swift)
 
+        # #113: Native xtool SwiftPM iOS package, @main entrypoint & zero-macro Info.xtool.plist
+        pkg_swift = (ROOT / "ios-player/Package.swift").read_text(encoding="utf-8")
+        self.assertIn('.library(\n            name: "ChaosVRApp"', pkg_swift)
+        self.assertNotIn(".executable(", pkg_swift)
+        xtool_yml = (ROOT / "ios-player/xtool.yml").read_text(encoding="utf-8")
+        self.assertIn("bundleID: org.automatest.chaosvr", xtool_yml)
+        self.assertIn("product: ChaosVRApp", xtool_yml)
+        app_swift = (ROOT / "ios-player/Sources/ChaosVRApp/ChaosVRApp.swift").read_text(encoding="utf-8")
+        self.assertIn("@main", app_swift)
+        self.assertIn("struct ChaosVRApp: App", app_swift)
+        plist_raw = (ROOT / "ios-player/Support/Info.xtool.plist").read_text(encoding="utf-8")
+        self.assertIn("<string>iphoneos</string>", plist_raw)
+        self.assertNotIn("$(", plist_raw)
+        self.assertNotIn("NSMicrophoneUsageDescription", plist_raw)
+        self.assertNotIn("NSCameraUsageDescription", plist_raw)
+        self.assertNotIn("NSUserTrackingUsageDescription", plist_raw)
+
     def test_ou3d_shader_symmetry_highp_uv_and_title_case_brand(self) -> None:
         shader = (ROOT / "native/shaders/ou3d_dibr_framefill_vsr.frag").read_text(encoding="utf-8")
         self.assertIn("#version 320 es", shader)

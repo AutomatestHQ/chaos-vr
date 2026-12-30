@@ -22,7 +22,7 @@ public final class CompanionReconnectController: ObservableObject {
 
     @Published public private(set) var activeConfig: CompanionPairingConfig?
     @Published public private(set) var activeTransport: CompanionNetworkTransport = .offline
-    @Published public private(set) var statusText: String = "Companion: Not paired — tap PAIR"
+    @Published public private(set) var statusText: String = "Companion: Not paired. Tap Pair Companion."
     @Published public private(set) var preferTunnel: Bool = false
 
     private let store: CompanionPairingStore
@@ -72,7 +72,7 @@ public final class CompanionReconnectController: ObservableObject {
         guard phase == .active else { return }
         if store.isManuallyUnpaired {
             activeConfig = nil
-            statusText = "Companion: Not paired — tap PAIR"
+            statusText = "Companion: Not paired. Tap Pair Companion."
             return
         }
         if activeConfig == nil {
@@ -102,21 +102,25 @@ public final class CompanionReconnectController: ObservableObject {
         }
     }
 
-    public func updatePairedConfig(_ config: CompanionPairingConfig) {
-        guard store.savePairing(config) else { return }
+    @discardableResult
+    public func updatePairedConfig(_ config: CompanionPairingConfig) -> Bool {
+        guard store.savePairing(config) else { return false }
         activeConfig = config
         preferTunnel = (activeTransport == .cellular && config.tunnelUrl != nil)
         if activeTransport != .offline {
             lastReconnectAt = .distantPast
             triggerReconnectIfAllowed(config: config, transport: activeTransport, now: Date())
+        } else {
+            statusText = "Companion: Paired (Offline) • \(config.host):\(config.port)"
         }
+        return true
     }
 
     public func unpair() {
         store.clearPairing(manual: true)
         activeConfig = nil
         preferTunnel = false
-        statusText = "Companion: Not paired — tap PAIR"
+        statusText = "Companion: Not paired. Tap Pair Companion."
     }
 
     private func triggerReconnectIfAllowed(
