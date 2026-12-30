@@ -1,0 +1,97 @@
+# SPDX-License-Identifier: MIT
+version: 2
+updates:
+  # Android / Kotlin multi-module Gradle build (root, gradle/libs.versions.toml, app/, core-*)
+  - package-ecosystem: "gradle"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "UTC"
+    open-pull-requests-limit: 5
+    groups:
+      gradle-dependencies:
+        patterns:
+          - "*"
+    commit-message:
+      prefix: "chore(deps-gradle)"
+    labels:
+      - "dependencies"
+      - "gradle"
+
+  # GitHub Actions workflows (SHA-pinned action updates)
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "UTC"
+    open-pull-requests-limit: 5
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+    commit-message:
+      prefix: "chore(ci)"
+    labels:
+      - "dependencies"
+      - "github-actions"
+
+  # Native iOS 17+ SwiftPM / xtool player
+  - package-ecosystem: "swift"
+    directory: "/ios-player"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "UTC"
+    open-pull-requests-limit: 5
+    groups:
+      swift-dependencies:
+        patterns:
+          - "*"
+    commit-message:
+      prefix: "chore(deps-swift)"
+    labels:
+      - "dependencies"
+      - "swift"
+
+  # SHAFT Engine Android E2E test harness (Maven)
+  - package-ecosystem: "maven"
+    directory: "/e2e-shaft"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "UTC"
+    open-pull-requests-limit: 5
+    groups:
+      maven-dependencies:
+        patterns:
+          - "*"
+    commit-message:
+      prefix: "chore(deps-maven)"
+    labels:
+      - "dependencies"
+      - "maven"
+
+  # ROG Workstation Companion Baker (Python)
+  - package-ecosystem: "pip"
+    directory: "/tools/rog-baker"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "UTC"
+    open-pull-requests-limit: 5
+    groups:
+      python-dependencies:
+        patterns:
+          - "*"
+    commit-message:
+      prefix: "chore(deps-python)"
+    labels:
+      - "dependencies"
+      - "python"

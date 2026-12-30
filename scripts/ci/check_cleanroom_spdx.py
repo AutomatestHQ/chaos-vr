@@ -10,20 +10,28 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-SKIP_DIRS = frozenset({
-    ".git", ".gradle", "build", "build-host", "dist", ".cxx", "__pycache__",
-    "target", "allure-report", "allure-results", "execution-summary", "performanceReport",
+ALWAYS_SKIP_DIRS = frozenset({".git", ".gradle", ".cxx", "__pycache__"})
+ROOT_BUILD_SKIP_DIRS = frozenset({
+    "build", "build-host", "build-codeql-cpp", "dist", "target",
+    "allure-report", "allure-results", "execution-summary", "performanceReport",
 })
+MODULE_BUILD_SKIP_DIRS = frozenset({
+    "build", "target", "allure-report", "allure-results", "execution-summary", "performanceReport",
+})
+SKIP_DIRS = ALWAYS_SKIP_DIRS | ROOT_BUILD_SKIP_DIRS
 SKIP_GEN_FILES = frozenset({"e2e-shaft/generate_allure_report.sh"})
+SPDX_MIT_RE = re.compile(r"(?:^|#|//|<!--|/\*|\*)\s*SPDX-License-Identifier:\s*MIT(?:\s*$|\s*\*/|\s*-->)", re.MULTILINE)
+SPDX_BSD3_RE = re.compile(r"(?:^|#|//|<!--|/\*|\*)\s*SPDX-License-Identifier:\s*BSD-3-Clause(?:\s*$|\s*\*/|\s*-->)", re.MULTILINE)
 
 SPDX_EXTS = frozenset({
-    ".kt", ".java", ".h", ".hpp", ".cpp", ".c",
+    ".kt", ".java", ".swift", ".h", ".hpp", ".cpp", ".c",
     ".glsl", ".vert", ".frag", ".comp", ".py", ".sh", ".xml", ".kts",
 })
 SGSR_BSD_PREFIX = "native/shaders/sgsr_"
 
 BANNED_BINARY_EXTS = frozenset({
-    ".tflite", ".litertlm", ".onnx", ".pt", ".pth", ".safetensors", ".gguf", ".so", ".cvrmc",
+    ".tflite", ".litertlm", ".onnx", ".pt", ".pth", ".safetensors", ".gguf",
+    ".mlmodel", ".mlpackage", ".so", ".cvrmc",
 })
 AUDITED_WRAPPER_JAR = "gradle/wrapper/gradle-wrapper.jar"
 # Pinned after Gradle 8.11.1 wrapper generation
@@ -43,6 +51,7 @@ ALLOW_TERM_FILES = frozenset({
     "scripts/ci/check_lgpl_ffmpeg_audit.py",
     "tests/test_ci_gates.py",
     "tests/test_lgpl_audit.py",
+    "tests/test_security_supply_chain_governance.py",
 })
 # Clean-room BYOA path-validator & host launcher files (0 Mojang assets/bytes committed).
 # Exempts ONLY the Mojang/Minecraft text-token rule; GPL, blocking-GL, binary & SPDX checks stay enforced.
@@ -57,6 +66,19 @@ ALLOW_BYOA_REF_FILES = frozenset({
 })
 
 
+def _should_skip(rel_parts: tuple[str, ...]) -> bool:
+    dirs = rel_parts[:-1]
+    if not dirs:
+        return False
+    if any(part in ALWAYS_SKIP_DIRS for part in dirs):
+        return True
+    if dirs[0] in ROOT_BUILD_SKIP_DIRS:
+        return True
+    if len(dirs) >= 2 and dirs[1] in MODULE_BUILD_SKIP_DIRS and dirs[0] not in ("scripts", "docs", "tests"):
+        return True
+    return False
+
+
 def _sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -68,10 +90,13 @@ def audit_repo(root: Path, expected_wrapper_sha256: str = PINNED_WRAPPER_JAR_SHA
         if not path.is_file():
             continue
         rel_parts = path.relative_to(root).parts
-        if any(part in SKIP_DIRS for part in rel_parts):
+        if _should_skip(rel_parts):
             continue
         rel = path.relative_to(root).as_posix()
         if rel in SKIP_GEN_FILES:
+            continue
+        if path.is_symlink():
+            findings.append(f"{rel}: symlink rejected in clean-room SPDX gate")
             continue
 
         # 1. Binary ML weights & opaque .so files
@@ -100,12 +125,12 @@ def audit_repo(root: Path, expected_wrapper_sha256: str = PINNED_WRAPPER_JAR_SHA
                 continue
             head = "\n".join(text.splitlines()[:6])
             if rel.startswith(SGSR_BSD_PREFIX):
-                if "SPDX-License-Identifier: BSD-3-Clause" not in head:
+                if not SPDX_BSD3_RE.search(head):
                     findings.append(f"{rel}: missing SPDX-License-Identifier: BSD-3-Clause header")
                 if "Qualcomm Innovation Center" not in head:
                     findings.append(f"{rel}: missing Qualcomm Innovation Center attribution")
             else:
-                if "SPDX-License-Identifier: MIT" not in head:
+                if not SPDX_MIT_RE.search(head):
                     findings.append(f"{rel}: missing SPDX-License-Identifier: MIT header")
 
             # 4. Forbidden flags, blocking GL calls, and IP strings

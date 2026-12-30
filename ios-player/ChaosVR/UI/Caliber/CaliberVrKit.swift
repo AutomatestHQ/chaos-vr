@@ -23,6 +23,9 @@ public enum CaliberVrTokens {
     public static let deepNavyRailHex = "#00335C"
     public static let emeraldLightHex = "#3C8527"
     public static let emeraldDarkHex = "#4ADE32"
+    public static let primaryCtaFillHex = emeraldLightHex
+    public static let primaryCtaTextHex = "#FFFFFF"
+    public static let minWcagAaTextContrast: Double = 4.5
     public static let garnetErrorHex = "#C4162A"
 
     /// House default hit-target floor (48.0pt >= 44.0pt Apple HIG minimum).
@@ -46,6 +49,31 @@ public enum CaliberVrTokens {
     public static func concentricOuterRadius(innerRadius: CGFloat, padding: CGFloat) -> CGFloat {
         max(0, innerRadius) + max(0, padding)
     }
+
+    public static func relativeLuminance(_ hex: String) -> Double? {
+        let cleaned = hex.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "#"))
+        guard cleaned.count == 6, let rgb = UInt64(cleaned, radix: 16) else { return nil }
+        func channel(_ shift: UInt64) -> Double {
+            let srgb = Double((rgb >> shift) & 0xFF) / 255.0
+            return srgb <= 0.03928 ? (srgb / 12.92) : pow((srgb + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+    }
+
+    public static func contrastRatio(_ hexA: String, _ hexB: String) -> Double? {
+        guard let l1 = relativeLuminance(hexA), let l2 = relativeLuminance(hexB) else { return nil }
+        return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
+    }
+
+    /// Caliber v2.1 primary CTA contrast guard: #FFFFFF on #3C8527 (4.59:1), never #4ADE32 on #3C8527.
+    public static func isValidPrimaryCtaContrast(backgroundHex: String, foregroundHex: String) -> Bool {
+        let bg = backgroundHex.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let fg = foregroundHex.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if bg == emeraldLightHex && fg == emeraldDarkHex { return false }
+        guard let ratio = contrastRatio(bg, fg) else { return false }
+        return ratio >= minWcagAaTextContrast
+    }
 }
 
 /// All 10 Caliber v2.1 motion & UX laws ([11]..[20]) adapted for 120Hz ProMotion SwiftUI.
@@ -64,6 +92,12 @@ public enum CaliberVrMotion {
         "DohertyFlowBudget",
     ]
 
+    public static let reducedMotionMs = 0
+    public static let confirmPulseDurationMsValue = 220
+    public static let opticalIconSwapDurationMsValue = 180
+    public static let confirmPulsePressedScale: CGFloat = 0.96
+    public static let opticalIconSwapMinScale: CGFloat = 0.88
+
     public static var reduceMotionEnabled: Bool {
         #if canImport(UIKit)
         return UIAccessibility.isReduceMotionEnabled
@@ -72,19 +106,40 @@ public enum CaliberVrMotion {
         #endif
     }
 
-    /// [11] ConfirmPulse: crisp 120Hz ProMotion spring matching Kotlin/Baker k = 520, safe scale floor (0.96).
+    /// [11] ConfirmPulse: crisp 120Hz ProMotion spring matching Kotlin/Baker k = 520, 220ms settle, safe scale floor (0.96).
     public static func confirmPulseAnimation(reduceMotion: Bool? = nil) -> Animation? {
         (reduceMotion ?? reduceMotionEnabled) ? nil : .spring(response: 0.276, dampingFraction: 0.72)
     }
 
+    /// [11] ConfirmPulse perceptual duration (220ms normal, 0ms under Reduce Motion).
+    public static func confirmPulseDurationMs(reduceMotion: Bool? = nil) -> Int {
+        (reduceMotion ?? reduceMotionEnabled) ? reducedMotionMs : confirmPulseDurationMsValue
+    }
+
+    /// [11] ConfirmPulse pressed scale (0.96 normal, 1.0 under Reduce Motion).
+    public static func confirmPulseScale(pressed: Bool, reduceMotion: Bool? = nil) -> CGFloat {
+        (pressed && !(reduceMotion ?? reduceMotionEnabled)) ? confirmPulsePressedScale : 1.0
+    }
+
     /// [12] SharedElementMorph: world-card transition duration (0ms under Reduce Motion).
     public static func sharedElementDurationMs(reduceMotion: Bool? = nil) -> Int {
-        (reduceMotion ?? reduceMotionEnabled) ? 0 : 300
+        (reduceMotion ?? reduceMotionEnabled) ? reducedMotionMs : 300
     }
 
     /// [13] OpticalIconSwap: 180ms optical transition (0ms under Reduce Motion).
     public static func opticalIconSwapDurationMs(reduceMotion: Bool? = nil) -> Int {
-        (reduceMotion ?? reduceMotionEnabled) ? 0 : 180
+        (reduceMotion ?? reduceMotionEnabled) ? reducedMotionMs : opticalIconSwapDurationMsValue
+    }
+
+    /// [13] OpticalIconSwap animation (180ms easeInOut, nil under Reduce Motion).
+    public static func opticalIconSwapAnimation(reduceMotion: Bool? = nil) -> Animation? {
+        let ms = opticalIconSwapDurationMs(reduceMotion: reduceMotion)
+        return ms > 0 ? .easeInOut(duration: Double(ms) / 1000.0) : nil
+    }
+
+    /// [13] OpticalIconSwap non-zero scale floor (0.88 normal, 1.0 under Reduce Motion).
+    public static func opticalIconSwapScale(swapping: Bool, reduceMotion: Bool? = nil) -> CGFloat {
+        (swapping && !(reduceMotion ?? reduceMotionEnabled)) ? opticalIconSwapMinScale : 1.0
     }
 
     /// [14] RubberBandBoundary: overflow-safe d' = sign(d) * r / (1 + r / |d|), r = c * R.
@@ -226,6 +281,36 @@ private extension Color {
     }
 }
 
+private struct CaliberStateChromeModifier: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var accessibilityReduceMotion
+    let kind: CaliberComponentKind
+    let state: CaliberComponentState
+    let darkTheme: Bool
+    let cornerRadius: CGFloat
+    let overrideFillHex: String?
+    let overrideTextHex: String?
+
+    @MainActor
+    func body(content: Content) -> some View {
+        let reduceMotion = accessibilityReduceMotion || CaliberVrMotion.reduceMotionEnabled
+        let style = kind.stateStyle(for: state, darkTheme: darkTheme, reduceMotion: reduceMotion)
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let strokeWidth = style.focusRingPt > 0 ? style.focusRingPt : 1.0
+        let fillHex = overrideFillHex ?? style.containerHex
+        let textHex = overrideTextHex ?? style.contentHex
+        let animation: Animation? = style.motionMs > 0
+            ? .easeInOut(duration: Double(style.motionMs) / 1000.0)
+            : nil
+        return content
+            .foregroundStyle(Color(caliberHex: textHex))
+            .background(shape.fill(Color(caliberHex: fillHex)))
+            .overlay(shape.stroke(Color(caliberHex: style.borderHex), lineWidth: strokeWidth))
+            .opacity(style.opacity)
+            .disabled(state == .disabled || state == .loading)
+            .animation(animation, value: state)
+    }
+}
+
 public extension View {
     /// Applies shared-element geometry morphing with 48pt minimum hit target guard.
     func caliberMatchedWorldCard(id: String, in namespace: Namespace.ID) -> some View {
@@ -239,21 +324,20 @@ public extension View {
         _ kind: CaliberComponentKind,
         state: CaliberComponentState,
         darkTheme: Bool,
-        cornerRadius: CGFloat = 12
+        cornerRadius: CGFloat = 12,
+        overrideFillHex: String? = nil,
+        overrideTextHex: String? = nil
     ) -> some View {
-        let style = kind.stateStyle(for: state, darkTheme: darkTheme)
-        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        let strokeWidth = style.focusRingPt > 0 ? style.focusRingPt : 1.0
-        let animation: Animation? = style.motionMs > 0
-            ? .easeInOut(duration: Double(style.motionMs) / 1000.0)
-            : nil
-        return self
-            .foregroundStyle(Color(caliberHex: style.contentHex))
-            .background(shape.fill(Color(caliberHex: style.containerHex)))
-            .overlay(shape.stroke(Color(caliberHex: style.borderHex), lineWidth: strokeWidth))
-            .opacity(style.opacity)
-            .disabled(state == .disabled || state == .loading)
-            .animation(animation, value: state)
+        modifier(
+            CaliberStateChromeModifier(
+                kind: kind,
+                state: state,
+                darkTheme: darkTheme,
+                cornerRadius: cornerRadius,
+                overrideFillHex: overrideFillHex,
+                overrideTextHex: overrideTextHex
+            )
+        )
     }
 }
 
@@ -272,21 +356,116 @@ public struct CaliberSquircleBadge: View {
 
 public struct CaliberActionButton: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var accessibilityReduceMotion
+    @State private var isPulsing: Bool = false
+    @State private var pulseTask: Task<Void, Never>?
     public let title: String
     public let state: CaliberComponentState
+    public let isPrimaryCta: Bool
     public let action: () -> Void
-    public init(title: String, state: CaliberComponentState = .default, action: @escaping () -> Void) {
-        self.title = title; self.state = state; self.action = action
+    public init(
+        title: String,
+        state: CaliberComponentState = .default,
+        isPrimaryCta: Bool = false,
+        action: @escaping () -> Void
+    ) {
+        self.title = title
+        self.state = state
+        self.isPrimaryCta = isPrimaryCta
+        self.action = action
     }
     public var body: some View {
-        Button(action: action) {
+        let reduceMotion = accessibilityReduceMotion || CaliberVrMotion.reduceMotionEnabled
+        let pulseAnim = CaliberVrMotion.confirmPulseAnimation(reduceMotion: reduceMotion)
+        let usePrimaryFill = isPrimaryCta && state != .error && state != .disabled
+        Button(action: {
+            pulseTask?.cancel()
+            if !reduceMotion {
+                isPulsing = true
+                let resetDelayNs = UInt64(CaliberVrMotion.confirmPulseDurationMs(reduceMotion: false)) * 500_000
+                pulseTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: resetDelayNs)
+                    guard !Task.isCancelled else { return }
+                    isPulsing = false
+                }
+            } else {
+                isPulsing = false
+            }
+            action()
+        }) {
             Text(title)
+                .font(.subheadline.weight(.semibold))
                 .padding(.horizontal, 16)
                 .frame(minWidth: CaliberVrTokens.iosMinHitTargetPt, minHeight: CaliberVrTokens.iosMinHitTargetPt)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .caliberStateChrome(.actionButton, state: state, darkTheme: colorScheme == .dark, cornerRadius: 12)
+        .caliberStateChrome(
+            .actionButton,
+            state: state,
+            darkTheme: colorScheme == .dark,
+            cornerRadius: 12,
+            overrideFillHex: usePrimaryFill ? CaliberVrTokens.primaryCtaFillHex : nil,
+            overrideTextHex: usePrimaryFill ? CaliberVrTokens.primaryCtaTextHex : nil
+        )
+        .scaleEffect(CaliberVrMotion.confirmPulseScale(pressed: isPulsing, reduceMotion: reduceMotion))
+        .animation(pulseAnim, value: isPulsing)
+        .onDisappear {
+            pulseTask?.cancel()
+            pulseTask = nil
+            isPulsing = false
+        }
+    }
+}
+
+/// Explicit 48pt x 48pt Caliber v2.1 dismiss button (SC 1.4.11 #64748B border, ✕ glyph, ConfirmPulse).
+public struct CaliberCloseButton: View {
+    @Environment(\.accessibilityReduceMotion) private var accessibilityReduceMotion
+    @State private var isPulsing: Bool = false
+    @State private var pulseTask: Task<Void, Never>?
+    public let accessibilityLabelText: String
+    public let action: () -> Void
+
+    public init(accessibilityLabelText: String = "Close", action: @escaping () -> Void) {
+        self.accessibilityLabelText = accessibilityLabelText
+        self.action = action
+    }
+
+    public var body: some View {
+        let reduceMotion = accessibilityReduceMotion || CaliberVrMotion.reduceMotionEnabled
+        let shape = RoundedRectangle(cornerRadius: 24, style: .continuous)
+        Button(action: {
+            pulseTask?.cancel()
+            if !reduceMotion {
+                isPulsing = true
+                let resetDelayNs = UInt64(CaliberVrMotion.confirmPulseDurationMs(reduceMotion: false)) * 500_000
+                pulseTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: resetDelayNs)
+                    guard !Task.isCancelled else { return }
+                    isPulsing = false
+                }
+            } else {
+                isPulsing = false
+            }
+            action()
+        }) {
+            Text("✕")
+                .font(.headline.weight(.bold))
+                .foregroundStyle(Color(caliberHex: CaliberVrTokens.primaryCtaTextHex))
+                .frame(minWidth: CaliberVrTokens.iosMinHitTargetPt, minHeight: CaliberVrTokens.iosMinHitTargetPt)
+                .background(shape.fill(Color(caliberHex: CaliberVrTokens.darkBgL0Hex)))
+                .overlay(shape.stroke(Color(caliberHex: CaliberVrTokens.borderInteractiveHex), lineWidth: 1.5))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .scaleEffect(CaliberVrMotion.confirmPulseScale(pressed: isPulsing, reduceMotion: reduceMotion))
+        .animation(CaliberVrMotion.confirmPulseAnimation(reduceMotion: reduceMotion), value: isPulsing)
+        .accessibilityLabel(accessibilityLabelText)
+        .onDisappear {
+            pulseTask?.cancel()
+            pulseTask = nil
+            isPulsing = false
+        }
     }
 }
 

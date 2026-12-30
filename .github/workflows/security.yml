@@ -1,0 +1,156 @@
+# SPDX-License-Identifier: MIT
+name: Security & CodeQL SAST
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  codeql-sast:
+    name: CodeQL SAST (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - language: actions
+            build-mode: none
+          - language: python
+            build-mode: none
+          - language: cpp
+            build-mode: manual
+          - language: java-kotlin
+            build-mode: manual
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Temurin JDK 21 for Kotlin/Java analysis
+        if: matrix.language == 'java-kotlin'
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Preinstall Android SDK 35, NDK 27.2 & CMake 3.22.1 before CodeQL tracer
+        if: matrix.language == 'java-kotlin'
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [[ -z "${SDK_ROOT}" ]]; then
+            echo "ERROR: ANDROID_HOME / ANDROID_SDK_ROOT is not set" >&2
+            exit 1
+          fi
+          yes | "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;27.2.12479018" \
+            "cmake;3.22.1"
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
+          queries: +security-extended
+
+      - name: Build native C++20 engine under CodeQL tracer
+        if: matrix.language == 'cpp'
+        run: |
+          cmake -S native -B build-codeql-cpp -DCHAOSVR_BUILD_TESTS=ON
+          cmake --build build-codeql-cpp -j4
+
+      - name: Compile Android Kotlin & Java modules under CodeQL tracer
+        if: matrix.language == 'java-kotlin'
+        run: >-
+          ./gradlew --no-daemon
+          -Pkotlin.compiler.execution.strategy=in-process
+          -Dkotlin.compiler.execution.strategy=in-process
+          compileDebugKotlin compileDebugJavaWithJavac
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+        with:
+          category: "/language:${{ matrix.language }}"
+          upload: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+
+  codeql-swift:
+    name: CodeQL SAST (swift)
+    runs-on: macos-15
+    timeout-minutes: 25
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Initialize CodeQL (Swift)
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+        with:
+          languages: swift
+          build-mode: manual
+          queries: +security-extended
+
+      - name: Build SwiftPM ios-player under CodeQL tracer
+        run: |
+          cd ios-player
+          swift build
+
+      - name: Perform CodeQL Analysis (Swift)
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+        with:
+          category: "/language:swift"
+          upload: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+
+  supply-chain-and-spdx-gates:
+    name: Supply-Chain, SPDX, LGPL FFmpeg & Zero-Blob Gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Run Supply-Chain, Clean-Room SPDX, LGPL FFmpeg & COPPA Gates
+        run: |
+          python3 scripts/ci/check_supply_chain_governance.py
+          python3 scripts/ci/check_cleanroom_spdx.py
+          python3 scripts/ci/check_lgpl_ffmpeg_audit.py
+          python3 scripts/ci/check_coppa_zero_egress.py
+          python3 scripts/ci/check_brand_palette.py
+          python3 scripts/ci/check_ios_xtool_package.py
+          python3 scripts/ci/verify_cas_manifest.py
+          python3 -m unittest tests/test_ci_gates.py tests/test_lgpl_audit.py tests/test_security_supply_chain_governance.py -v
