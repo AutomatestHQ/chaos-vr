@@ -707,6 +707,7 @@ public enum CaliberHapticCue: String, Equatable, Sendable {
 }
 
 public enum CaliberAsyncActionTokens {
+    public static let reducedMotionMs: Int = 0
     public static let pressScale: CGFloat = 0.97
     public static let opticalIconSwapMs: Int = 180
     public static let confirmPulseMs: Int = 220
@@ -723,11 +724,11 @@ public enum CaliberAsyncActionTokens {
     }
 
     public static func opticalSwapDurationMs(reduceMotion: Bool) -> Int {
-        reduceMotion ? CaliberVrMotion.reducedMotionMs : opticalIconSwapMs
+        reduceMotion ? reducedMotionMs : opticalIconSwapMs
     }
 
     public static func confirmPulseDurationMs(reduceMotion: Bool) -> Int {
-        reduceMotion ? CaliberVrMotion.reducedMotionMs : confirmPulseMs
+        reduceMotion ? reducedMotionMs : confirmPulseMs
     }
 
     public static func formatRelativeAge(lastSeen: Date?, now: Date = Date()) -> String {
