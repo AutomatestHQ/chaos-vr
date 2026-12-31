@@ -585,6 +585,201 @@ class UniversalMediaE2EMatrixTest(unittest.TestCase):
                 srv.shutdown()
                 relay.shutdown()
 
+    def test_pdca2_137_tunnel_sync_single_eye_thumb_cache_and_release_attestation(self) -> None:
+        """Issue #137 PDCA-2 E2E: stale tunnel state + symlink attack -> 0600 atomic sync -> live thumb cache + release gate."""
+        has_ffmpeg = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
+        if not has_ffmpeg:
+            if os.environ.get("REQUIRE_FFMPEG") == "1":
+                self.fail("REQUIRE_FFMPEG=1 set but ffmpeg/ffprobe not found on PATH")
+            self.skipTest("ffmpeg and ffprobe are required for live thumbnail generation E2E")
+
+        media_transcoder.clear_probe_cache()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cert_dir = root / "companion-tls"
+            cert_dir.mkdir(mode=0o700)
+            movies_dir = root / "movies"
+            exp_dir = root / "experiences"
+            thumbs_dir = root / "thumbs"
+            movies_dir.mkdir()
+            exp_dir.mkdir()
+            thumbs_dir.mkdir()
+
+            # Asymmetric Half-SBS frame (left half red, right half blue) so single-eye crop is provably left-eye only.
+            sample_video = movies_dir / "journey_137.hsbs.mkv"
+            proc = subprocess.run(
+                [
+                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "color=c=blue:s=640x360:r=10:d=0.4,drawbox=x=0:y=0:w=320:h=360:c=red:t=fill",
+                    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.4",
+                    "-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8", "-b:v", "200k",
+                    "-c:a", "aac", "-ac", "2", "-b:a", "96k",
+                    str(sample_video),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"ffmpeg fixture failed: {proc.stderr}")
+
+            # 1. Simulate stale previous-day cloudflared-tunnel.json, then atomic 0600 sync with live URL & PID.
+            state_path = cert_dir / companion_server.TUNNEL_STATE_FILENAME
+            state_path.write_text(
+                json.dumps(
+                    {
+                        "tunnel_url": "https://localhost:18443",
+                        "mode": "quick",
+                        "ready": True,
+                        "updated_utc": "2025-01-01T00:00:00Z",
+                        "pid": 999999,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(state_path, 0o600)
+
+            # Symlink target must be rejected fail-closed (O_NOFOLLOW) on POSIX.
+            if os.name == "posix":
+                victim = root / "victim.json"
+                victim.write_text("untouched", encoding="utf-8")
+                symlink_dir = root / "symlink-tls"
+                symlink_dir.mkdir(mode=0o700)
+                os.symlink(victim, symlink_dir / companion_server.TUNNEL_STATE_FILENAME)
+                with self.assertRaises(OSError):
+                    companion_server.write_tunnel_state(
+                        symlink_dir,
+                        "https://localhost:18444",
+                        "quick",
+                        pid=os.getpid(),
+                    )
+                self.assertEqual(victim.read_text(encoding="utf-8"), "untouched")
+
+            cert_path, _key_path, spki_pin = companion_server.ensure_pinned_tls_cert(cert_dir, san_ips=["127.0.0.1"])
+            srv = companion_server.CompanionServer(
+                movies_dir, exp_dir, host="127.0.0.1", port=0, cert_dir=cert_dir, thumbs_dir=thumbs_dir
+            )
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                live_url = f"https://127.0.0.1:{srv.port}"
+                written = companion_server.write_tunnel_state(
+                    cert_dir, live_url, "adopted", ready=True, pid=os.getpid()
+                )
+                self.assertEqual(written, state_path)
+                if os.name == "posix":
+                    self.assertEqual(os.stat(state_path).st_mode & 0o777, 0o600)
+                synced = companion_server.read_tunnel_state(cert_dir)
+                self.assertEqual(synced.get("tunnel_url"), live_url)
+                self.assertEqual(synced.get("pid"), os.getpid())
+                self.assertTrue(synced.get("ready"))
+
+                # 2. Live TLS 1.3 probe -> catalog + single-eye 16:9 JPEG thumbnail + provable disk cache hit.
+                ctx = ssl.create_default_context(cafile=str(cert_path))
+                ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+                nonce = secrets.token_hex(16)
+                cat_req = urllib.request.Request(
+                    f"{live_url}/api/v1/catalog",
+                    headers={"X-ChaosVR-Token": srv.token, "X-ChaosVR-Nonce": nonce},
+                )
+                with urllib.request.urlopen(cat_req, context=ctx, timeout=10) as resp:
+                    self.assertEqual(resp.status, 200)
+                    expected_proof = companion_server.compute_server_proof(
+                        srv.token, spki_pin, nonce, "/api/v1/catalog"
+                    )
+                    self.assertEqual(resp.headers.get("X-ChaosVR-Server-Proof"), expected_proof)
+                    cat = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(len(cat["movies"]), 1)
+                thumb_path = cat["movies"][0]["thumb_path"]
+                self.assertTrue(thumb_path.startswith("/api/v1/thumb/"))
+
+                thumb_nonce_1 = secrets.token_hex(16)
+                thumb_req_1 = urllib.request.Request(
+                    f"{live_url}{thumb_path}",
+                    headers={"X-ChaosVR-Token": srv.token, "X-ChaosVR-Nonce": thumb_nonce_1},
+                )
+                with urllib.request.urlopen(thumb_req_1, context=ctx, timeout=15) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.headers.get("Content-Type"), "image/jpeg")
+                    self.assertEqual(
+                        resp.headers.get("X-ChaosVR-Server-Proof"),
+                        companion_server.compute_server_proof(srv.token, spki_pin, thumb_nonce_1, thumb_path),
+                    )
+                    jpeg_first = resp.read()
+                self.assertTrue(jpeg_first.startswith(b"\xff\xd8\xff"), "Thumbnail must be valid JPEG")
+
+                cached_files = sorted(thumbs_dir.glob("*.jpg"))
+                self.assertEqual(len(cached_files), 1, f"Expected 1 cached thumbnail in {thumbs_dir}")
+                cache_st_before = cached_files[0].stat()
+
+                # Verify single-eye 16:9 JPEG geometry (480x270) and left-eye-only red crop via ffprobe/ffmpeg.
+                probe = subprocess.run(
+                    [
+                        "ffprobe", "-v", "error", "-select_streams", "v:0",
+                        "-show_entries", "stream=width,height", "-of", "json",
+                        str(cached_files[0]),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+                self.assertEqual(probe.returncode, 0, probe.stderr)
+                dims = json.loads(probe.stdout)["streams"][0]
+                self.assertEqual((int(dims["width"]), int(dims["height"])), (480, 270))
+                rgb = subprocess.run(
+                    [
+                        "ffmpeg", "-v", "error", "-i", str(cached_files[0]),
+                        "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+                    ],
+                    capture_output=True,
+                    timeout=10,
+                    check=False,
+                )
+                self.assertEqual(rgb.returncode, 0)
+                # Sample right side of cropped single-eye output: must be red (left eye), NOT blue (right eye).
+                px_off = ((135 * 480) + 400) * 3
+                r_val, _g_val, b_val = rgb.stdout[px_off], rgb.stdout[px_off + 1], rgb.stdout[px_off + 2]
+                self.assertGreater(r_val, 150, f"Expected single-eye left crop (red), got RGB=({r_val},{_g_val},{b_val})")
+                self.assertLess(b_val, 80, f"Right-eye blue leaked into single-eye crop: RGB=({r_val},{_g_val},{b_val})")
+
+                # Second request with fresh nonce MUST hit disk cache without invoking ffmpeg or rewriting file.
+                thumb_nonce_2 = secrets.token_hex(16)
+                thumb_req_2 = urllib.request.Request(
+                    f"{live_url}{thumb_path}",
+                    headers={"X-ChaosVR-Token": srv.token, "X-ChaosVR-Nonce": thumb_nonce_2},
+                )
+                with mock.patch.object(
+                    companion_server.subprocess, "run", side_effect=AssertionError("ffmpeg must not run on cache hit")
+                ):
+                    with urllib.request.urlopen(thumb_req_2, context=ctx, timeout=10) as resp:
+                        self.assertEqual(resp.status, 200)
+                        self.assertEqual(
+                            resp.headers.get("X-ChaosVR-Server-Proof"),
+                            companion_server.compute_server_proof(srv.token, spki_pin, thumb_nonce_2, thumb_path),
+                        )
+                        jpeg_cached = resp.read()
+                self.assertEqual(jpeg_first, jpeg_cached)
+                cache_st_after = cached_files[0].stat()
+                self.assertEqual(cache_st_before.st_ino, cache_st_after.st_ino)
+                self.assertEqual(cache_st_before.st_mtime_ns, cache_st_after.st_mtime_ns)
+            finally:
+                srv.shutdown()
+                th.join(timeout=5)
+
+        # 3. Verify release-android-apk.yml CalVer APK + SHA-256 + SBOM steps and AudioSink offload return guard.
+        repo_root = Path(__file__).resolve().parents[1]
+        release_wf = (repo_root / ".github/workflows/release-android-apk.yml").read_text(encoding="utf-8")
+        self.assertRegex(release_wf, r"sha256sum.*SHA256SUMS")
+        self.assertRegex(release_wf, r"cyclonedx|sbom\.cdx\.json")
+        hrtf_processor = (
+            repo_root / "app/src/main/java/org/automatest/chaosvr/media/HrtfAcousticAudioProcessor.kt"
+        ).read_text(encoding="utf-8")
+        self.assertRegex(
+            hrtf_processor,
+            r"override fun getFormatOffloadSupport\(format: Format\): AudioOffloadSupport\s*=\s*AudioOffloadSupport\.DEFAULT_UNSUPPORTED",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
