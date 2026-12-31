@@ -232,16 +232,6 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Cache SwiftPM build artifacts
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ios-player/.build
-            ~/Library/Caches/org.swift.swiftpm
-          key: ${{ runner.os }}-swiftpm-${{ hashFiles('ios-player/Package.swift', 'ios-player/Package.resolved') }}
-          restore-keys: |
-            ${{ runner.os }}-swiftpm-
-
       - name: Install SHA-256-pinned xtool v1.27.0 (zero Apple secrets)
         run: |
           set -euo pipefail
