@@ -294,11 +294,23 @@ class CaliberAsyncActionButtonView(
 
         labelView = makeActionLabel(idleLabel).apply {
             setTextColor(Color.parseColor(CaliberAsyncAction.QUIET_TEXT_HEX))
+            addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+                if (v.width > 0 && v.height > 0) {
+                    v.pivotX = v.width / 2f
+                    v.pivotY = v.height / 2f
+                }
+            }
         }
         spinnerView = ProgressBar(context, null, android.R.attr.progressBarStyleSmall).apply {
             isIndeterminate = true
             indeterminateTintList = ColorStateList.valueOf(Color.parseColor(CaliberAsyncAction.SUCCESS_ACCENT_HEX))
             visibility = GONE
+            addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+                if (v.width > 0 && v.height > 0) {
+                    v.pivotX = v.width / 2f
+                    v.pivotY = v.height / 2f
+                }
+            }
         }
         addView(labelView, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER))
         addView(spinnerView, LayoutParams(spinnerSizePx, spinnerSizePx, Gravity.CENTER))
@@ -367,6 +379,9 @@ class CaliberAsyncActionButtonView(
 
         when (snapshot.phase) {
             CaliberAsyncActionPhase.IDLE -> {
+                animate().cancel()
+                scaleX = 1f
+                scaleY = 1f
                 labelView.animate().cancel()
                 spinnerView.animate().cancel()
                 isEnabled = true
@@ -381,6 +396,11 @@ class CaliberAsyncActionButtonView(
                 background = pillBg(CaliberAsyncAction.QUIET_FILL_HEX, CaliberAsyncAction.QUIET_BORDER_HEX, 1f)
             }
             CaliberAsyncActionPhase.LOADING -> {
+                animate().cancel()
+                touchDownActive = false
+                isPressed = false
+                scaleX = 1f
+                scaleY = 1f
                 isEnabled = false
                 alpha = 0.92f
                 background = pillBg(CaliberAsyncAction.QUIET_ACTIVE_FILL_HEX, CaliberAsyncAction.QUIET_BORDER_HEX, 1f)
@@ -406,6 +426,9 @@ class CaliberAsyncActionButtonView(
                 }
             }
             CaliberAsyncActionPhase.ERROR -> {
+                animate().cancel()
+                scaleX = 1f
+                scaleY = 1f
                 labelView.animate().cancel()
                 spinnerView.animate().cancel()
                 isEnabled = true
@@ -488,7 +511,7 @@ class CaliberAsyncActionButtonView(
         showView.animate().cancel()
         hideView.visibility = GONE
         showView.visibility = VISIBLE
-        ensureCenterPivot(showView)
+        showView.resetPivot()
         if (durationMs <= 0) {
             showView.scaleX = 1f
             showView.scaleY = 1f

@@ -364,13 +364,30 @@ public struct CaliberPressScaleButtonStyle: ButtonStyle {
         self.reduceMotion = reduceMotion
     }
 
-    @MainActor
     public func makeBody(configuration: Configuration) -> some View {
-        let targetScale = (configuration.isPressed && !reduceMotion) ? pressedScale : 1.0
-        let anim: Animation? = reduceMotion ? nil : CaliberVrMotion.confirmPulseAnimation(reduceMotion: false)
-        return configuration.label
-            .scaleEffect(targetScale, anchor: .center)
-            .animation(anim, value: configuration.isPressed)
+        PressScaleBody(
+            label: configuration.label,
+            isPressed: configuration.isPressed,
+            pressedScale: pressedScale,
+            reduceMotion: reduceMotion
+        )
+    }
+
+    private struct PressScaleBody<Label: View>: View {
+        @Environment(\.accessibilityReduceMotion) private var envReduceMotion
+        let label: Label
+        let isPressed: Bool
+        let pressedScale: CGFloat
+        let reduceMotion: Bool
+
+        var body: some View {
+            let effectiveReduceMotion = reduceMotion || envReduceMotion || CaliberVrMotion.reduceMotionEnabled
+            let targetScale = (isPressed && !effectiveReduceMotion) ? pressedScale : 1.0
+            let anim: Animation? = effectiveReduceMotion ? nil : CaliberVrMotion.confirmPulseAnimation(reduceMotion: false)
+            label
+                .scaleEffect(targetScale, anchor: .center)
+                .animation(anim, value: isPressed)
+        }
     }
 }
 
@@ -981,6 +998,11 @@ public struct CaliberRefreshButton: View {
 
                 if controller.phase == .loading {
                     ProgressView()
+                        .controlSize(.small)
+                        .frame(
+                            width: CaliberAsyncActionTokens.spinnerSizePt,
+                            height: CaliberAsyncActionTokens.spinnerSizePt
+                        )
                         .tint(Color(caliberHex: CaliberVrTokens.emeraldDarkHex))
                         .accessibilityLabel("Syncing")
                         .transition(enterTransition)

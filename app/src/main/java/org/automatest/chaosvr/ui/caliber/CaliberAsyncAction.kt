@@ -59,7 +59,7 @@ data class CaliberOpticalAlignmentDelta(
     fun isWithinTolerance(toleranceDp: Float = CaliberAsyncAction.OPTICAL_ALIGNMENT_TOLERANCE_DP): Boolean =
         deltaXDp.isFinite() && deltaYDp.isFinite() &&
             toleranceDp.isFinite() && toleranceDp >= 0f &&
-            deltaXDp <= toleranceDp && deltaYDp <= toleranceDp
+            abs(deltaXDp) <= toleranceDp && abs(deltaYDp) <= toleranceDp
 }
 
 /**
