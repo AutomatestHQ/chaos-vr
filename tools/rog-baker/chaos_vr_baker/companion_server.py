@@ -143,7 +143,8 @@ def _is_live_cloudflared_pid(pid: int, local_port: int) -> bool:
     try:
         stat_txt = (proc_dir / "stat").read_text(encoding="utf-8", errors="ignore")
         rparen = stat_txt.rfind(") ")
-        if rparen >= 0 and stat_txt[rparen + 2 : rparen + 3] == "Z":
+        proc_state = stat_txt[rparen + 2 : rparen + 3] if rparen >= 0 else ""
+        if proc_state in ("", "Z", "X"):
             return False
     except OSError:
         return False
@@ -188,6 +189,7 @@ def compute_server_proof(token: str, spki_sha256: str, nonce: str, request_path:
     return hmac.new(token.encode("utf-8"), msg, hashlib.sha256).hexdigest()
 
 
+# Python 3.12 omits os.replace from os.supports_dir_fd while supporting src_dir_fd/dst_dir_fd.
 _SUPPORTS_DIR_FD = (
     os.name == "posix"
     and os.open in os.supports_dir_fd
@@ -202,8 +204,13 @@ def _open_cert_dir_nofollow(cert_dir: Path, *, create: bool) -> tuple[Path, int]
     if raw_cdir.is_symlink():
         raise OSError(errno.ELOOP, "Refusing symlink cert_dir", str(raw_cdir))
     if create:
-        raw_cdir.mkdir(parents=True, exist_ok=True)
-    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        raw_cdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     dir_fd = os.open(str(raw_cdir), flags)
     return raw_cdir, dir_fd
 
@@ -678,6 +685,12 @@ class CloudflaredTunnelManager:
                     self._proc = proc
                     already_stopped = False
             if already_stopped:
+                close_stdout = getattr(proc.stdout, "close", None)
+                if callable(close_stdout):
+                    try:
+                        close_stdout()
+                    except OSError:
+                        pass
                 self._terminate_proc(proc)
                 return
             announced_in_proc = False

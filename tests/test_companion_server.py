@@ -1085,7 +1085,8 @@ class CompanionServerTest(unittest.TestCase):
             if hasattr(os, "O_NOFOLLOW"):
                 self.assertTrue(tmp_flags & os.O_NOFOLLOW)
             self.assertEqual(tmp_mode, 0o600)
-            self.assertEqual(stat.S_IMODE(os.lstat(state_path).st_mode), 0o600)
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(os.lstat(state_path).st_mode), 0o600)
 
             # 4. Simulated crash during fsync or os.replace leaves prior valid JSON intact & no .tmp files.
             prior_bytes = state_path.read_bytes()
@@ -1093,14 +1094,16 @@ class CompanionServerTest(unittest.TestCase):
                 with self.assertRaises(OSError):
                     write_tunnel_state(cert_dir, "https://crash-vr.trycloudflare.com", "quick", ready=True, pid=4444)
             self.assertEqual(state_path.read_bytes(), prior_bytes)
-            self.assertEqual(stat.S_IMODE(os.lstat(state_path).st_mode), 0o600)
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(os.lstat(state_path).st_mode), 0o600)
             self.assertEqual(list(cert_dir.glob("*.tmp")), [])
 
             with mock.patch("chaos_vr_baker.companion_server.os.replace", side_effect=OSError(errno.ENOSPC, "simulated rename crash")):
                 with self.assertRaises(OSError):
                     write_tunnel_state(cert_dir, "https://crash2-vr.trycloudflare.com", "quick", ready=True, pid=5555)
             self.assertEqual(state_path.read_bytes(), prior_bytes)
-            self.assertEqual(stat.S_IMODE(os.lstat(state_path).st_mode), 0o600)
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(os.lstat(state_path).st_mode), 0o600)
             self.assertEqual(list(cert_dir.glob("*.tmp")), [])
 
             # 5. Supervisor handles OSError during state write without crashing silently or corrupting JSON.
@@ -1147,10 +1150,11 @@ class CompanionServerTest(unittest.TestCase):
             cert_dir.mkdir(mode=0o700)
 
             # 1. _open_cert_dir_nofollow opens raw path directly without calling Path.resolve().
-            with mock.patch.object(Path, "resolve", side_effect=AssertionError("must not call resolve()")):
-                opened_path, dir_fd = _open_cert_dir_nofollow(cert_dir, create=False)
-                os.close(dir_fd)
-            self.assertEqual(opened_path, cert_dir)
+            if _SUPPORTS_DIR_FD:
+                with mock.patch.object(Path, "resolve", side_effect=AssertionError("must not call resolve()")):
+                    opened_path, dir_fd = _open_cert_dir_nofollow(cert_dir, create=False)
+                    os.close(dir_fd)
+                self.assertEqual(opened_path, cert_dir)
 
             # 2. POSIX-only FIFO refusal (O_NONBLOCK prevents hang) on read and EINVAL on write.
             if os.name == "posix" and hasattr(os, "mkfifo"):
@@ -1176,7 +1180,7 @@ class CompanionServerTest(unittest.TestCase):
                  mock.patch("chaos_vr_baker.companion_server.os.close", side_effect=_track_close):
                 with self.assertRaises(OSError):
                     write_tunnel_state(cert_dir, "https://fdleak-vr.trycloudflare.com", "quick", ready=True, pid=2222)
-            self.assertGreaterEqual(len(closed_fds), 2)  # temp fd + dir_fd both closed
+            self.assertGreaterEqual(len(closed_fds), 2 if _SUPPORTS_DIR_FD else 1)  # temp fd (+ dir_fd when supported) closed
             self.assertEqual(list(cert_dir.glob("*.tmp")), [])
 
             # 4. Non-dir_fd (Windows fallback) path writes atomically and reads back cleanly.
