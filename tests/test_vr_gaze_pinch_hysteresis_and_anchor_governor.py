@@ -92,6 +92,67 @@ class TestVrGazePinchHysteresisGovernor(unittest.TestCase):
         with self.assertRaises(ValueError):
             vr.evaluate_gaze_pinch_hysteresis(float("nan"), was_engaged=True, gaze_ray_deg_delta_on_release=0.0)
 
+    def test_boundaries_deadband_bool_rejection_and_rgba_hex_variants(self) -> None:
+        # Engage deadband + exact threshold + release freeze window boundaries
+        self.assertFalse(vr.evaluate_gaze_pinch_hysteresis(0.77, was_engaged=False, gaze_ray_deg_delta_on_release=0.0)["engaged"])
+        self.assertTrue(vr.evaluate_gaze_pinch_hysteresis(0.78, was_engaged=False, gaze_ray_deg_delta_on_release=0.0)["engaged"])
+        self.assertTrue(vr.evaluate_gaze_pinch_hysteresis(0.42, was_engaged=True, gaze_ray_deg_delta_on_release=0.0)["engaged"])
+        rel_edge = vr.evaluate_gaze_pinch_hysteresis(0.41, was_engaged=True, gaze_ray_deg_delta_on_release=-2.5)
+        self.assertTrue(rel_edge["freeze_target_anchor"])
+        rel_over = vr.evaluate_gaze_pinch_hysteresis(0.41, was_engaged=True, gaze_ray_deg_delta_on_release=-2.6)
+        self.assertFalse(rel_over["freeze_target_anchor"])
+
+        # Reject bools and invalid thresholds
+        with self.assertRaises(ValueError):
+            vr.evaluate_gaze_pinch_hysteresis(True, was_engaged=False, gaze_ray_deg_delta_on_release=0.0)
+        with self.assertRaises(ValueError):
+            vr.evaluate_gaze_pinch_hysteresis(0.5, was_engaged=1, gaze_ray_deg_delta_on_release=0.0)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            vr.evaluate_gaze_pinch_hysteresis(0.5, was_engaged=False, gaze_ray_deg_delta_on_release=0.0, engage_threshold=0.4, release_threshold=0.5)
+
+        # NaN/bool VRAM, float refresh_hz, RGBA legacy blue, malformed hex
+        bad_types = vr.audit_spatial_hud_anchor_and_comfort(
+            depth_m=True,  # type: ignore[arg-type]
+            world_horizon_pitch_drift_deg=False,  # type: ignore[arg-type]
+            refresh_hz=90.0,  # type: ignore[arg-type]
+            settle_ms=False,  # type: ignore[arg-type]
+            rog_vram_mib=float("nan"),  # type: ignore[arg-type]
+            accent_hex="#" + "005596FF",
+        )
+        self.assertFalse(bad_types["ok"])
+        self.assertEqual(bad_types["settle_frames"], 0)
+        self.assertIn("VERGENCE_DEPTH_OUTSIDE_COMFORT_BAND", bad_types["violations"])
+        self.assertIn("WORLD_HORIZON_ANCHOR_DRIFT_EXCEEDED", bad_types["violations"])
+        self.assertIn("UNSUPPORTED_QUEST_REFRESH_RATE", bad_types["violations"])
+        self.assertIn("ROG_SHARED_VRAM_4740MIB_CAP_EXCEEDED", bad_types["violations"])
+        self.assertIn("VR_SETTLE_BUDGET_EXCEEDED", bad_types["violations"])
+        self.assertIn("LEGACY_FORBIDDEN_BLUE_HEX", bad_types["violations"])
+
+        # Exact boundary passes at 72Hz & 120Hz and Voxel Emerald palette
+        edge_72 = vr.audit_spatial_hud_anchor_and_comfort(
+            depth_m=0.45,
+            world_horizon_pitch_drift_deg=-0.5,
+            refresh_hz=72,
+            settle_ms=120.0,
+            rog_vram_mib=4740,
+            accent_hex="#4ADE32",
+            reduced_motion=True,
+        )
+        self.assertTrue(edge_72["ok"])
+        self.assertEqual(edge_72["settle_frames"], 9)
+        self.assertEqual(edge_72["voxel_emerald_palette"], ("#3C8527", "#4ADE32"))
+
+        bad_hex = vr.audit_spatial_hud_anchor_and_comfort(
+            depth_m=2.50,
+            world_horizon_pitch_drift_deg=0.5,
+            refresh_hz=120,
+            settle_ms=360.0,
+            rog_vram_mib=0,
+            accent_hex="not-a-hex",
+        )
+        self.assertIn("INVALID_ACCENT_HEX", bad_hex["violations"])
+        self.assertEqual(bad_hex["settle_frames"], 44)
+
 
 if __name__ == "__main__":
     unittest.main()
