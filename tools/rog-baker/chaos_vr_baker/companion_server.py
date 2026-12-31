@@ -2,6 +2,7 @@
 """Pinned TLSv1.3 LAN companion media server for Chaos VR."""
 from __future__ import annotations
 
+import errno
 import hashlib
 import hmac
 import ipaddress
@@ -13,6 +14,7 @@ import secrets
 import shutil
 import socket
 import ssl
+import stat
 import subprocess
 import threading
 import time
@@ -141,10 +143,11 @@ def _is_live_cloudflared_pid(pid: int, local_port: int) -> bool:
     try:
         stat_txt = (proc_dir / "stat").read_text(encoding="utf-8", errors="ignore")
         rparen = stat_txt.rfind(") ")
-        if rparen >= 0 and stat_txt[rparen + 2 : rparen + 3] == "Z":
+        proc_state = stat_txt[rparen + 2 : rparen + 3] if rparen >= 0 else ""
+        if proc_state in ("", "Z", "X"):
             return False
     except OSError:
-        pass
+        return False
     argv = [part.decode("utf-8", errors="ignore") for part in raw.split(b"\x00") if part]
     if not argv or Path(argv[0]).name.lower() != "cloudflared":
         return False
@@ -186,15 +189,90 @@ def compute_server_proof(token: str, spki_sha256: str, nonce: str, request_path:
     return hmac.new(token.encode("utf-8"), msg, hashlib.sha256).hexdigest()
 
 
+# Python 3.12 omits os.replace from os.supports_dir_fd while supporting src_dir_fd/dst_dir_fd.
+_SUPPORTS_DIR_FD = (
+    os.name == "posix"
+    and os.open in os.supports_dir_fd
+    and os.rename in os.supports_dir_fd
+    and os.unlink in os.supports_dir_fd
+    and os.lstat in os.supports_dir_fd
+)
+
+
+def _open_cert_dir_nofollow(cert_dir: Path, *, create: bool) -> tuple[Path, int]:
+    raw_cdir = cert_dir.expanduser()
+    if raw_cdir.is_symlink():
+        raise OSError(errno.ELOOP, "Refusing symlink cert_dir", str(raw_cdir))
+    if create:
+        raw_cdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    dir_fd = os.open(str(raw_cdir), flags)
+    return raw_cdir, dir_fd
+
+
 def read_tunnel_state(cert_dir: Path = DEFAULT_CERT_DIR) -> dict[str, object]:
-    path = cert_dir.expanduser().resolve() / TUNNEL_STATE_FILENAME
-    if not path.is_file():
-        return {}
+    dir_fd: int | None = None
+    fd: int | None = None
+    read_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        if _SUPPORTS_DIR_FD:
+            _cdir, dir_fd = _open_cert_dir_nofollow(cert_dir, create=False)
+            fd = os.open(TUNNEL_STATE_FILENAME, read_flags, dir_fd=dir_fd)
+        else:
+            raw_cdir = cert_dir.expanduser()
+            if raw_cdir.is_symlink():
+                return {}
+            path = raw_cdir / TUNNEL_STATE_FILENAME
+            if path.is_symlink():
+                return {}
+            fd = os.open(str(path), read_flags)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return {}
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = None
+            data = json.load(fh)
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if dir_fd is not None:
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
+
+
+def _write_temp_fd_fsync(fd: int, raw: bytes) -> None:
+    fd_owned = True
+    try:
+        fh = os.fdopen(fd, "wb")
+        fd_owned = False
+        with fh:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fh.fileno(), 0o600)
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
+    finally:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def write_tunnel_state(
@@ -206,10 +284,6 @@ def write_tunnel_state(
     last_event: str = "",
     pid: int | None = None,
 ) -> Path:
-    cdir = cert_dir.expanduser().resolve()
-    cdir.mkdir(parents=True, exist_ok=True)
-    os.chmod(cdir, 0o700)
-    path = cdir / TUNNEL_STATE_FILENAME
     eff_ready = bool(tunnel_url) if ready is None else bool(ready)
     payload: dict[str, object] = {
         "tunnel_url": tunnel_url,
@@ -218,21 +292,65 @@ def write_tunnel_state(
         "last_event": redact_tunnel_output(last_event) if last_event else "",
         "updated_utc": datetime.now(tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
-    if pid is not None and pid > 1:
+    if pid is not None and not isinstance(pid, bool) and pid > 1:
         payload["pid"] = int(pid)
     raw = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
-    tmp_path = cdir / f".{TUNNEL_STATE_FILENAME}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
-    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    tmp_name = f".{TUNNEL_STATE_FILENAME}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    tmp_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+
+    if _SUPPORTS_DIR_FD:
+        cdir, dir_fd = _open_cert_dir_nofollow(cert_dir, create=True)
+        try:
+            if hasattr(os, "fchmod"):
+                os.fchmod(dir_fd, 0o700)
+            path = cdir / TUNNEL_STATE_FILENAME
+            try:
+                target_st = os.lstat(TUNNEL_STATE_FILENAME, dir_fd=dir_fd)
+            except FileNotFoundError:
+                target_st = None
+            if target_st is not None and not stat.S_ISREG(target_st.st_mode):
+                err = errno.ELOOP if stat.S_ISLNK(target_st.st_mode) else errno.EINVAL
+                raise OSError(err, "Refusing non-regular tunnel state target", str(path))
+            fd = os.open(tmp_name, tmp_flags, 0o600, dir_fd=dir_fd)
+            try:
+                _write_temp_fd_fsync(fd, raw)
+                os.replace(tmp_name, TUNNEL_STATE_FILENAME, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                os.fsync(dir_fd)
+            except BaseException:
+                try:
+                    os.unlink(tmp_name, dir_fd=dir_fd)
+                except OSError:
+                    pass
+                raise
+            return path
+        finally:
+            os.close(dir_fd)
+
+    raw_cdir = cert_dir.expanduser()
+    if raw_cdir.is_symlink():
+        raise OSError(errno.ELOOP, "Refusing symlink cert_dir", str(raw_cdir))
+    raw_cdir.mkdir(parents=True, exist_ok=True)
+    if hasattr(os, "chmod"):
+        try:
+            os.chmod(raw_cdir, 0o700)
+        except OSError:
+            pass
+    path = raw_cdir / TUNNEL_STATE_FILENAME
     try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(raw)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.chmod(tmp_path, 0o600)
+        target_st = os.lstat(path)
+    except FileNotFoundError:
+        target_st = None
+    if target_st is not None and not stat.S_ISREG(target_st.st_mode):
+        err = errno.ELOOP if stat.S_ISLNK(target_st.st_mode) else errno.EINVAL
+        raise OSError(err, "Refusing non-regular tunnel state target", str(path))
+    tmp_path = raw_cdir / tmp_name
+    fd = os.open(str(tmp_path), tmp_flags, 0o600)
+    try:
+        _write_temp_fd_fsync(fd, raw)
         os.replace(str(tmp_path), str(path))
     except BaseException:
         try:
-            tmp_path.unlink()
+            os.unlink(str(tmp_path))
         except OSError:
             pass
         raise
@@ -303,9 +421,11 @@ class CloudflaredTunnelManager:
             self._beacon_publisher = publisher
 
     def _notify_beacon(self, url: str, *, force: bool = False) -> None:
-        if not url:
+        if not url or self._stop_event.is_set():
             return
         with self._lock:
+            if self._stop_event.is_set():
+                return
             publisher = self._beacon_publisher
             enabled = self.beacon_enabled
         if enabled and publisher is not None:
@@ -326,6 +446,32 @@ class CloudflaredTunnelManager:
             return list(self._output_ring)
 
     def diagnostics(self) -> dict[str, object]:
+        with self._lock:
+            adopted = self._adopted_tunnel
+            adopted_pid = self._adopted_pid
+        if adopted and adopted_pid is not None and not _is_live_cloudflared_pid(adopted_pid, self.local_port):
+            stale_ev = f"adopted cloudflared tunnel pid={adopted_pid} exited"
+            with self._lock:
+                if self._adopted_tunnel and self._adopted_pid == adopted_pid:
+                    self._adopted_tunnel = False
+                    self._adopted_pid = None
+                    self.tunnel_url = ""
+                    self.mode = "error"
+                    self._ready_event.clear()
+                    self._last_event = stale_ev
+                    self._output_ring.append(stale_ev)
+                    try:
+                        write_tunnel_state(
+                            self.cert_dir,
+                            "",
+                            "error",
+                            ready=False,
+                            last_event=stale_ev,
+                        )
+                    except OSError as exc:
+                        err_ev = redact_tunnel_output(f"tunnel state write failed: {exc}")
+                        self._last_event = err_ev
+                        self._output_ring.append(err_ev)
         with self._lock:
             url = self.tunnel_url
             mode = self.mode
@@ -371,7 +517,7 @@ class CloudflaredTunnelManager:
         saved_url = str(saved.get("tunnel_url", "")).strip()
         saved_pid = saved.get("pid")
         saved_mode = str(saved.get("mode", "")).strip()
-        if saved_mode != "quick" or not saved_url or not isinstance(saved_pid, int):
+        if saved_mode != "quick" or not saved_url or isinstance(saved_pid, bool) or not isinstance(saved_pid, int):
             return ""
         if not _TRYCLOUDFLARE_URL_RE.fullmatch(saved_url):
             return ""
@@ -379,6 +525,20 @@ class CloudflaredTunnelManager:
             return ""
         ev = f"adopted live cloudflared tunnel pid={saved_pid}"
         with self._lock:
+            try:
+                write_tunnel_state(
+                    self.cert_dir,
+                    saved_url,
+                    "quick",
+                    ready=True,
+                    last_event=ev,
+                    pid=saved_pid,
+                )
+            except OSError as exc:
+                err_ev = redact_tunnel_output(f"tunnel state write failed: {exc}")
+                self._last_event = err_ev
+                self._output_ring.append(err_ev)
+                return ""
             self.mode = "quick"
             self.tunnel_url = saved_url
             self._adopted_tunnel = True
@@ -398,19 +558,29 @@ class CloudflaredTunnelManager:
         if mode == "static":
             ev = "static public url active"
             with self._lock:
+                try:
+                    write_tunnel_state(
+                        self.cert_dir,
+                        self.named_tunnel_url,
+                        "static",
+                        ready=True,
+                        last_event=ev,
+                    )
+                except OSError as exc:
+                    err_ev = redact_tunnel_output(f"tunnel state write failed: {exc}")
+                    self.mode = "error"
+                    self.tunnel_url = ""
+                    self._adopted_tunnel = False
+                    self._adopted_pid = None
+                    self._last_event = err_ev
+                    self._output_ring.append(err_ev)
+                    return ""
                 self.mode = "static"
                 self.tunnel_url = self.named_tunnel_url
                 self._adopted_tunnel = False
                 self._adopted_pid = None
                 self._last_event = ev
                 self._output_ring.append(ev)
-                write_tunnel_state(
-                    self.cert_dir,
-                    self.tunnel_url,
-                    "static",
-                    ready=True,
-                    last_event=ev,
-                )
                 self._ready_event.set()
             self._notify_beacon(self.tunnel_url, force=True)
             return self.tunnel_url
@@ -420,20 +590,48 @@ class CloudflaredTunnelManager:
                 self._notify_beacon(adopted_url, force=True)
                 return adopted_url
         with self._lock:
-            self.mode = mode
             self._adopted_tunnel = False
             self._adopted_pid = None
+            if mode == "quick":
+                try:
+                    write_tunnel_state(
+                        self.cert_dir,
+                        "",
+                        mode,
+                        ready=False,
+                        last_event="quick tunnel starting",
+                    )
+                except OSError as exc:
+                    err_ev = redact_tunnel_output(f"tunnel state write failed: {exc}")
+                    self.mode = "error"
+                    self.tunnel_url = ""
+                    self._last_event = err_ev
+                    self._output_ring.append(err_ev)
+                    return ""
+                self.mode = mode
+                self.tunnel_url = ""
+                self._last_event = "quick tunnel starting"
+            else:
+                self.mode = mode
         if mode == "named" and self.named_tunnel_url:
             with self._lock:
+                try:
+                    write_tunnel_state(
+                        self.cert_dir,
+                        self.named_tunnel_url,
+                        mode,
+                        ready=False,
+                        last_event="named tunnel starting",
+                    )
+                except OSError as exc:
+                    err_ev = redact_tunnel_output(f"tunnel state write failed: {exc}")
+                    self.mode = "error"
+                    self.tunnel_url = ""
+                    self._last_event = err_ev
+                    self._output_ring.append(err_ev)
+                    return ""
                 self.tunnel_url = self.named_tunnel_url
                 self._last_event = "named tunnel starting"
-                write_tunnel_state(
-                    self.cert_dir,
-                    self.tunnel_url,
-                    mode,
-                    ready=False,
-                    last_event="named tunnel starting",
-                )
             self._notify_beacon(self.named_tunnel_url, force=True)
         threading.Thread(
             target=self._supervise,
@@ -487,57 +685,86 @@ class CloudflaredTunnelManager:
                     self._proc = proc
                     already_stopped = False
             if already_stopped:
+                close_stdout = getattr(proc.stdout, "close", None)
+                if callable(close_stdout):
+                    try:
+                        close_stdout()
+                    except OSError:
+                        pass
                 self._terminate_proc(proc)
                 return
             announced_in_proc = False
-            if proc.stdout is not None:
-                for line in proc.stdout:
-                    if self._stop_event.is_set():
-                        break
-                    redacted = self.record_output_line(line)
-                    if mode == "quick":
-                        m = _TRYCLOUDFLARE_URL_RE.search(line)
-                        if m:
-                            found = m.group(0)
+            try:
+                if proc.stdout is not None:
+                    for line in proc.stdout:
+                        if self._stop_event.is_set():
+                            break
+                        redacted = self.record_output_line(line)
+                        if mode == "quick":
+                            m = _TRYCLOUDFLARE_URL_RE.search(line)
+                            if m:
+                                found = m.group(0)
+                                should_notify = False
+                                with self._lock:
+                                    if self._stop_event.is_set():
+                                        break
+                                    changed = found != self.tunnel_url
+                                    if changed or not announced_in_proc:
+                                        try:
+                                            write_tunnel_state(
+                                                self.cert_dir,
+                                                found,
+                                                mode,
+                                                ready=True,
+                                                last_event=redacted,
+                                                pid=proc.pid,
+                                            )
+                                        except OSError as exc:
+                                            err_ev = redact_tunnel_output(f"tunnel state write failed: {exc}")
+                                            self._last_event = err_ev
+                                            self._output_ring.append(err_ev)
+                                        else:
+                                            self.tunnel_url = found
+                                            self._ready_event.set()
+                                            should_notify = True
+                                            announced_in_proc = True
+                                if should_notify:
+                                    self._notify_beacon(found, force=True)
+                        elif mode == "named" and "registered tunnel connection" in redacted.lower():
+                            named_url = ""
                             should_notify = False
                             with self._lock:
                                 if self._stop_event.is_set():
                                     break
-                                changed = found != self.tunnel_url
-                                self.tunnel_url = found
-                                if changed or not announced_in_proc:
+                                cand_url = self.tunnel_url
+                                try:
                                     write_tunnel_state(
                                         self.cert_dir,
-                                        found,
+                                        cand_url,
                                         mode,
-                                        ready=True,
+                                        ready=bool(cand_url),
                                         last_event=redacted,
                                         pid=proc.pid,
                                     )
-                                    should_notify = True
-                                    announced_in_proc = True
-                                self._ready_event.set()
+                                except OSError as exc:
+                                    err_ev = redact_tunnel_output(f"tunnel state write failed: {exc}")
+                                    self._last_event = err_ev
+                                    self._output_ring.append(err_ev)
+                                else:
+                                    named_url = cand_url
+                                    self._ready_event.set()
+                                    should_notify = bool(named_url)
                             if should_notify:
-                                self._notify_beacon(found, force=True)
-                    elif mode == "named" and "registered tunnel connection" in redacted.lower():
-                        named_url = ""
-                        with self._lock:
-                            if self._stop_event.is_set():
-                                break
-                            named_url = self.tunnel_url
-                            write_tunnel_state(
-                                self.cert_dir,
-                                named_url,
-                                mode,
-                                ready=bool(named_url),
-                                last_event=redacted,
-                                pid=proc.pid,
-                            )
-                            self._ready_event.set()
-                        if named_url:
-                            self._notify_beacon(named_url, force=True)
-                    if self._stop_event.is_set():
-                        break
+                                self._notify_beacon(named_url, force=True)
+                        if self._stop_event.is_set():
+                            break
+            finally:
+                close_stdout = getattr(proc.stdout, "close", None)
+                if callable(close_stdout):
+                    try:
+                        close_stdout()
+                    except OSError:
+                        pass
             rc = proc.wait()
             with self._lock:
                 if self._proc is proc:
