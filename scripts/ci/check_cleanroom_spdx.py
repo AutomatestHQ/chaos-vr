@@ -34,8 +34,8 @@ BANNED_BINARY_EXTS = frozenset({
     ".mlmodel", ".mlpackage", ".so", ".cvrmc",
 })
 AUDITED_WRAPPER_JAR = "gradle/wrapper/gradle-wrapper.jar"
-# Pinned after Gradle 8.11.1 wrapper generation
-PINNED_WRAPPER_JAR_SHA256 = "2db75c40782f5e8ba1fc278a5574bab070adccb2d21ca5a6e5ed840888448046"
+# Pinned after Gradle 9.9.4 wrapper generation (verified against services.gradle.org)
+PINNED_WRAPPER_JAR_SHA256 = "621008afc4f5d59357fcf06ffa644dd5aade5e091bdc363742710445f73cdaf8"
 
 FORBIDDEN_CODE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("GPL/nonfree FFmpeg flag", re.compile(r"--enable-(?:gpl|nonfree)\b")),

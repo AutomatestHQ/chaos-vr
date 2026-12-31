@@ -71,6 +71,12 @@ updates:
       maven-dependencies:
         patterns:
           - "*"
+    ignore:
+      # Apache Surefire 3.6+/3.7.0 dropped surefire-testng; keep plugin and provider on 3.5.x for SHAFT TestNG.
+      - dependency-name: "org.apache.maven.plugins:maven-surefire-plugin"
+        versions: [">= 3.6.0"]
+      - dependency-name: "org.apache.maven.surefire:surefire-testng"
+        versions: [">= 3.6.0"]
     commit-message:
       prefix: "chore(deps-maven)"
     labels:

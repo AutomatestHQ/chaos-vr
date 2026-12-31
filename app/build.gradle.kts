@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 plugins {
     alias(libs.plugins.android.application)
-    alias(libs.plugins.kotlin.android)
 }
 
 android {
@@ -67,10 +66,6 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    kotlinOptions {
-        jvmTarget = "17"
-    }
-
     externalNativeBuild {
         cmake {
             path = file("../native/CMakeLists.txt")
@@ -84,12 +79,6 @@ android {
         }
     }
 
-    sourceSets {
-        getByName("main") {
-            assets.srcDir(layout.buildDirectory.dir("generated/shaders"))
-        }
-    }
-
     lint {
         abortOnError = true
         warningsAsErrors = false
@@ -97,15 +86,47 @@ android {
     }
 }
 
-val copyRemotePlayShaders = tasks.register<Copy>("copyRemotePlayShaders") {
-    from(rootProject.file("native/shaders/sgsr_v1_oes_4k.frag"))
-    from(rootProject.file("native/shaders/panini_180_arena.frag"))
-    from(rootProject.file("native/shaders/ou3d_dibr_framefill_vsr.frag"))
-    into(layout.buildDirectory.dir("generated/shaders/shaders"))
+kotlin {
+    compilerOptions {
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+    }
 }
 
-tasks.named("preBuild") {
-    dependsOn(copyRemotePlayShaders)
+abstract class CopyRemotePlayShadersTask : DefaultTask() {
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.NAME_ONLY)
+    abstract val shaderFiles: ConfigurableFileCollection
+
+    @get:OutputDirectory
+    abstract val outputDir: DirectoryProperty
+
+    @TaskAction
+    fun copyShaders() {
+        val dest = outputDir.get().asFile.resolve("shaders")
+        dest.deleteRecursively()
+        dest.mkdirs()
+        shaderFiles.files.forEach { src ->
+            src.copyTo(dest.resolve(src.name), overwrite = true)
+        }
+    }
+}
+
+androidComponents {
+    onVariants { variant ->
+        val variantCap = variant.name.replaceFirstChar { it.uppercaseChar() }
+        val copyShadersTask = tasks.register<CopyRemotePlayShadersTask>("copy${variantCap}RemotePlayShaders") {
+            shaderFiles.from(
+                rootProject.file("native/shaders/sgsr_v1_oes_4k.frag"),
+                rootProject.file("native/shaders/panini_180_arena.frag"),
+                rootProject.file("native/shaders/ou3d_dibr_framefill_vsr.frag"),
+            )
+            outputDir.set(layout.buildDirectory.dir("generated/shaders/${variant.name}"))
+        }
+        variant.sources.assets?.addGeneratedSourceDirectory(
+            copyShadersTask,
+            CopyRemotePlayShadersTask::outputDir,
+        )
+    }
 }
 
 dependencies {
