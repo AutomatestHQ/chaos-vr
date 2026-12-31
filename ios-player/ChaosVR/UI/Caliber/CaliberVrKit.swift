@@ -690,3 +690,331 @@ public struct CaliberEmptyErrorState: View {
         .caliberStateChrome(.emptyErrorState, state: state, darkTheme: colorScheme == .dark, cornerRadius: 16)
     }
 }
+
+/// 4-phase CaliberAsyncAction lifecycle parity for iOS Refresh / Sync / Retry controls (#124).
+public enum CaliberAsyncActionPhase: String, Equatable, Sendable {
+    case idle
+    case loading
+    case success
+    case error
+}
+
+public enum CaliberHapticCue: String, Equatable, Sendable {
+    case none
+    case tap
+    case confirm
+    case reject
+}
+
+public enum CaliberAsyncActionTokens {
+    public static let reducedMotionMs: Int = 0
+    public static let pressScale: CGFloat = 0.97
+    public static let opticalIconSwapMs: Int = 180
+    public static let confirmPulseMs: Int = 220
+    public static let settledSuccessResetMs: Int = 1_200
+    public static let fixedMinWidthPt: CGFloat = 108.0
+    public static let quietMinHeightPt: CGFloat = CaliberVrTokens.iosMinHitTargetPt
+    public static let defaultIdleLabel = "Refresh"
+    public static let loadingLabel = "Syncing"
+    public static let successLabel = "✓ Updated"
+    public static let retryLabel = "Retry"
+
+    public static func pressScale(reduceMotion: Bool) -> CGFloat {
+        reduceMotion ? 1.0 : pressScale
+    }
+
+    public static func opticalSwapDurationMs(reduceMotion: Bool) -> Int {
+        reduceMotion ? reducedMotionMs : opticalIconSwapMs
+    }
+
+    public static func confirmPulseDurationMs(reduceMotion: Bool) -> Int {
+        reduceMotion ? reducedMotionMs : confirmPulseMs
+    }
+
+    public static func formatRelativeAge(lastSeen: Date?, now: Date = Date()) -> String {
+        guard let lastSeen else { return "Never synced" }
+        let seconds = max(0, Int(now.timeIntervalSince(lastSeen)))
+        if seconds < 5 { return "Just now" }
+        if seconds < 60 { return "\(seconds)s ago" }
+        if seconds < 3_600 { return "\(seconds / 60)m ago" }
+        if seconds < 86_400 { return "\(seconds / 3_600)h ago" }
+        return "\(seconds / 86_400)d ago"
+    }
+
+    public static func formatCompanionFreshness(
+        isPaired: Bool,
+        isOnline: Bool,
+        lastSeen: Date?,
+        now: Date = Date()
+    ) -> String {
+        guard isPaired else { return "Not paired" }
+        let age = formatRelativeAge(lastSeen: lastSeen, now: now)
+        if isOnline, lastSeen != nil { return "Synced · \(age)" }
+        if !isOnline, lastSeen != nil { return "Offline · \(age)" }
+        return isOnline ? "Connected" : "Offline · Not synced"
+    }
+
+    public static func redactErrorReason(_ raw: String?) -> String {
+        guard let raw, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return "Sync failed - tap Retry"
+        }
+        let cleaned = replacingMatches(
+            in: raw,
+            pattern: "[\\r\\n\\t\\u{0000}-\\u{001F}\\u{007F}\\u{200E}\\u{200F}\\u{202A}-\\u{202E}\\u{2066}-\\u{2069}]+",
+            with: " "
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return "Sync failed - tap Retry" }
+        let low = cleaned.lowercased()
+        if low.contains("timeout") || low.contains("timed out") {
+            return "Companion timed out - tap Retry"
+        }
+        if low.contains("ssl") || low.contains("spki") || low.contains("pin mismatch") || low.contains("certificate") {
+            return "Companion security pin mismatch - tap Retry"
+        }
+        if low.contains("offline") || low.contains("unreachable") || low.contains("network") {
+            return "Companion unreachable - tap Retry"
+        }
+        var safe = cleaned
+        safe = replacingMatches(in: safe, pattern: "[a-zA-Z][a-zA-Z0-9+.\\-]*://\\S+", with: "[redacted]")
+        safe = replacingMatches(in: safe, pattern: "(?i)\\bBearer\\s+\\S+", with: "Bearer [redacted]")
+        safe = replacingMatches(
+            in: safe,
+            pattern: "(?i)[\"']?(token|pin|spki|secret|password|passwd|key|auth|authorization|cookie)[\"']?\\s*(?:[:=]|%3D)\\s*[\"']?[^\\s\"',;&}]+[\"']?",
+            with: "[redacted]"
+        )
+        safe = replacingMatches(in: safe, pattern: "\\b[0-9a-fA-F]{32,}\\b", with: "[redacted]")
+        safe = replacingMatches(in: safe, pattern: "\\b(?:\\d{1,3}\\.){3}\\d{1,3}(?::\\d+)?\\b", with: "[host]")
+        safe = replacingMatches(in: safe, pattern: "\\[?(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}\\]?(?::\\d+)?", with: "[host]")
+        safe = replacingMatches(in: safe, pattern: "(?:/[^\\s/:,;'\"\\\\]+){2,}", with: "[path]")
+        safe = replacingMatches(in: safe, pattern: "[A-Za-z]:\\\\[^\\s,;'\"\\\\]+(?:\\\\[^\\s,;'\"\\\\]+)*", with: "[path]")
+        let trimmed = String(safe.trimmingCharacters(in: .whitespacesAndNewlines).prefix(72))
+        if trimmed.isEmpty || trimmed == "[redacted]" {
+            return "Sync failed - tap Retry"
+        }
+        return trimmed.lowercased().contains("retry") ? trimmed : "\(trimmed) - tap Retry"
+    }
+
+    private static func replacingMatches(in text: String, pattern: String, with template: String) -> String {
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return text }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: template)
+    }
+}
+
+@MainActor
+public final class CaliberAsyncActionController: ObservableObject {
+    @Published public private(set) var phase: CaliberAsyncActionPhase = .idle
+    @Published public private(set) var errorMessage: String? = nil
+    @Published public private(set) var lastUpdatedAt: Date? = nil
+    @Published public private(set) var lastHapticCue: CaliberHapticCue = .none
+
+    public let idleLabel: String
+    private var generation: UInt64 = 0
+    private nonisolated(unsafe) var resetTask: Task<Void, Never>?
+    private var disposed: Bool = false
+
+    public init(idleLabel: String = CaliberAsyncActionTokens.defaultIdleLabel) {
+        self.idleLabel = idleLabel
+    }
+
+    deinit {
+        resetTask?.cancel()
+        resetTask = nil
+    }
+
+    public var isInFlight: Bool { phase == .loading }
+
+    public var currentLabel: String {
+        switch phase {
+        case .idle: return idleLabel
+        case .loading: return CaliberAsyncActionTokens.loadingLabel
+        case .success: return CaliberAsyncActionTokens.successLabel
+        case .error: return CaliberAsyncActionTokens.retryLabel
+        }
+    }
+
+    @discardableResult
+    public func beginAction() -> Bool {
+        guard !disposed, phase != .loading else { return false }
+        generation &+= 1
+        resetTask?.cancel()
+        resetTask = nil
+        phase = .loading
+        errorMessage = nil
+        lastHapticCue = .tap
+        emitPlatformHaptic(.tap)
+        return true
+    }
+
+    @discardableResult
+    public func completeSuccess(now: Date = Date(), autoReset: Bool = true) -> Bool {
+        guard !disposed else { return false }
+        generation &+= 1
+        let settledGen = generation
+        resetTask?.cancel()
+        phase = .success
+        errorMessage = nil
+        lastUpdatedAt = now
+        lastHapticCue = .confirm
+        emitPlatformHaptic(.confirm)
+        if autoReset {
+            let delayNs = UInt64(CaliberAsyncActionTokens.settledSuccessResetMs) * 1_000_000
+            resetTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: delayNs)
+                guard !Task.isCancelled, let self else { return }
+                guard !self.disposed, self.generation == settledGen, self.phase == .success else { return }
+                self.phase = .idle
+                self.lastHapticCue = .none
+            }
+        }
+        return true
+    }
+
+    @discardableResult
+    public func completeError(_ rawReason: String?) -> Bool {
+        guard !disposed else { return false }
+        generation &+= 1
+        resetTask?.cancel()
+        resetTask = nil
+        phase = .error
+        errorMessage = CaliberAsyncActionTokens.redactErrorReason(rawReason)
+        lastHapticCue = .reject
+        emitPlatformHaptic(.reject)
+        return true
+    }
+
+    public func resetToIdle(clearLastUpdated: Bool = false) {
+        guard !disposed else { return }
+        generation &+= 1
+        resetTask?.cancel()
+        resetTask = nil
+        phase = .idle
+        errorMessage = nil
+        lastHapticCue = .none
+        if clearLastUpdated {
+            lastUpdatedAt = nil
+        }
+    }
+
+    public func dispose() {
+        disposed = true
+        generation &+= 1
+        resetTask?.cancel()
+        resetTask = nil
+        phase = .idle
+        errorMessage = nil
+        lastHapticCue = .none
+    }
+
+    private func emitPlatformHaptic(_ cue: CaliberHapticCue) {
+        #if canImport(UIKit) && os(iOS)
+        switch cue {
+        case .none:
+            break
+        case .tap:
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        case .confirm:
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+        case .reject:
+            UINotificationFeedbackGenerator().notificationOccurred(.error)
+        }
+        #else
+        _ = cue
+        #endif
+    }
+}
+
+/// Quiet K03 secondary 48pt refresh button with fixed min-width (CLS=0), Voxel Emerald spinner,
+/// OpticalIconSwap 180ms, ConfirmPulse 220ms "✓ Updated", and 0ms reduced motion.
+public struct CaliberRefreshButton: View {
+    @Environment(\.accessibilityReduceMotion) private var accessibilityReduceMotion
+    @ObservedObject private var controller: CaliberAsyncActionController
+    @State private var isPressedScale: Bool = false
+    @State private var pressTask: Task<Void, Never>?
+    private let action: () -> Void
+
+    public init(controller: CaliberAsyncActionController, action: @escaping () -> Void) {
+        self.controller = controller
+        self.action = action
+    }
+
+    public var body: some View {
+        let reduceMotion = accessibilityReduceMotion || CaliberVrMotion.reduceMotionEnabled
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let fillHex: String = {
+            switch controller.phase {
+            case .idle: return CaliberVrTokens.darkSurfaceL1Hex
+            case .loading, .success: return CaliberVrTokens.darkSurfaceL2Hex
+            case .error: return CaliberVrTokens.garnetErrorHex
+            }
+        }()
+        let borderHex: String = {
+            switch controller.phase {
+            case .success: return CaliberVrTokens.emeraldDarkHex
+            case .error: return CaliberVrTokens.primaryCtaTextHex
+            case .idle, .loading: return CaliberVrTokens.borderInteractiveHex
+            }
+        }()
+        let textHex: String = (controller.phase == .success)
+            ? CaliberVrTokens.emeraldDarkHex
+            : CaliberVrTokens.primaryCtaTextHex
+        let swapMs = CaliberAsyncActionTokens.opticalSwapDurationMs(reduceMotion: reduceMotion)
+        let swapAnim: Animation? = swapMs > 0 ? .easeInOut(duration: Double(swapMs) / 1000.0) : nil
+
+        Button(action: {
+            pressTask?.cancel()
+            if !reduceMotion {
+                isPressedScale = true
+                let resetNs = UInt64(CaliberAsyncActionTokens.confirmPulseDurationMs(reduceMotion: false)) * 500_000
+                pressTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: resetNs)
+                    guard !Task.isCancelled else { return }
+                    isPressedScale = false
+                }
+            }
+            action()
+        }) {
+            ZStack {
+                if controller.phase == .loading {
+                    ProgressView()
+                        .tint(Color(caliberHex: CaliberVrTokens.emeraldDarkHex))
+                        .accessibilityLabel("Syncing")
+                } else {
+                    Text(controller.currentLabel)
+                        .font(.subheadline.weight(.semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(Color(caliberHex: textHex))
+                }
+            }
+            .padding(.horizontal, 12)
+            .frame(
+                minWidth: CaliberAsyncActionTokens.fixedMinWidthPt,
+                minHeight: CaliberAsyncActionTokens.quietMinHeightPt
+            )
+            .background(shape.fill(Color(caliberHex: fillHex)))
+            .overlay(shape.stroke(Color(caliberHex: borderHex), lineWidth: controller.phase == .idle ? 1.0 : 1.5))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(controller.isInFlight)
+        .scaleEffect(isPressedScale ? CaliberAsyncActionTokens.pressScale(reduceMotion: reduceMotion) : 1.0)
+        .animation(swapAnim, value: controller.phase)
+        .animation(CaliberVrMotion.confirmPulseAnimation(reduceMotion: reduceMotion), value: isPressedScale)
+        .onChange(of: controller.phase) { _, newPhase in
+            guard newPhase == .success, !reduceMotion else { return }
+            pressTask?.cancel()
+            isPressedScale = true
+            let resetNs = UInt64(CaliberAsyncActionTokens.confirmPulseDurationMs(reduceMotion: false)) * 500_000
+            pressTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: resetNs)
+                guard !Task.isCancelled else { return }
+                isPressedScale = false
+            }
+        }
+        .onDisappear {
+            pressTask?.cancel()
+            pressTask = nil
+            isPressedScale = false
+        }
+    }
+}

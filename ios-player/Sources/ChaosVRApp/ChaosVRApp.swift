@@ -68,6 +68,8 @@ public struct ChaosVRRootView: View {
     @State private var selectedAudioPreset: Int = 1
     @State private var isSwappingAudioIcon: Bool = false
     @State private var swapIconTask: Task<Void, Never>?
+    @StateObject private var refreshAction = CaliberAsyncActionController(idleLabel: "Refresh")
+    @State private var refreshTask: Task<Void, Never>?
 
     private let audioPresets = ["Stereo", "HRTF 5.1", "Cinema"]
     private let audioPresetGlyphs = ["speaker.wave.2", "headphones", "film"]
@@ -94,7 +96,16 @@ public struct ChaosVRRootView: View {
                     }
                     .padding(16)
                 }
+                .refreshable {
+                    await performCompanionRefresh()
+                }
+                .tint(Color(vrHex: CaliberVrTokens.emeraldDarkHex))
                 .background(Color(vrHex: CaliberVrTokens.darkBgL0Hex).ignoresSafeArea())
+                .onDisappear {
+                    refreshTask?.cancel()
+                    refreshTask = nil
+                    refreshAction.resetToIdle()
+                }
                 .navigationTitle("Chaos VR")
                 #if os(iOS)
                 .navigationBarTitleDisplayMode(.inline)
@@ -161,10 +172,38 @@ public struct ChaosVRRootView: View {
                         state: reconnectController.activeTransport == .offline ? .empty : .default
                     )
                 }
-                CaliberStatusIndicator(
-                    text: reconnectController.statusText,
-                    state: reconnectController.activeConfig == nil ? .empty : .default
-                )
+                HStack(alignment: .center, spacing: 10) {
+                    if reconnectController.lastSeenAt != nil {
+                        TimelineView(.periodic(from: .now, by: 1)) { context in
+                            CaliberStatusIndicator(
+                                text: "\(reconnectController.statusText) · \(CaliberAsyncActionTokens.formatCompanionFreshness(isPaired: reconnectController.activeConfig != nil, isOnline: reconnectController.activeTransport != .offline, lastSeen: reconnectController.lastSeenAt, now: context.date))",
+                                state: reconnectController.activeConfig == nil ? .empty : .default
+                            )
+                        }
+                    } else {
+                        CaliberStatusIndicator(
+                            text: "\(reconnectController.statusText) · \(CaliberAsyncActionTokens.formatCompanionFreshness(isPaired: reconnectController.activeConfig != nil, isOnline: reconnectController.activeTransport != .offline, lastSeen: nil))",
+                            state: reconnectController.activeConfig == nil ? .empty : .default
+                        )
+                    }
+                    Spacer(minLength: 4)
+                    CaliberRefreshButton(controller: refreshAction) {
+                        triggerCompanionRefreshFromButton()
+                    }
+                }
+                if let errMsg = refreshAction.errorMessage, refreshAction.phase == .error {
+                    HStack(alignment: .center, spacing: 8) {
+                        CaliberToastBanner(message: errMsg, state: .error)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                triggerCompanionRefreshFromButton()
+                            }
+                            .accessibilityAddTraits(.isButton)
+                        CaliberCloseButton(accessibilityLabelText: "Dismiss sync error") {
+                            refreshAction.resetToIdle()
+                        }
+                    }
+                }
             }
         }
     }
@@ -354,8 +393,41 @@ public struct ChaosVRRootView: View {
         pairingFeedback = "Paired with \(config.host):\(config.port) (SPKI pinned, Keychain stored)."
     }
 
+    private func triggerCompanionRefreshFromButton() {
+        refreshTask?.cancel()
+        refreshTask = Task { @MainActor in
+            await performCompanionRefresh()
+        }
+    }
+
+    private func performCompanionRefresh() async {
+        guard refreshAction.beginAction() else { return }
+        guard reconnectController.activeConfig != nil else {
+            refreshAction.completeError("Pair Companion first - tap Retry")
+            return
+        }
+        let outcome = await reconnectController.refreshCompanionOutcome()
+        guard !Task.isCancelled, reconnectController.activeConfig != nil else {
+            refreshAction.resetToIdle()
+            return
+        }
+        switch outcome {
+        case .refreshed:
+            refreshAction.completeSuccess()
+        case .coalesced, .cancelled:
+            refreshAction.resetToIdle()
+        case .unpaired:
+            refreshAction.completeError("Pair Companion first - tap Retry")
+        case .offline:
+            refreshAction.completeError("Companion offline")
+        }
+    }
+
     private func clearCompanionPairing() {
+        refreshTask?.cancel()
+        refreshTask = nil
         reconnectController.unpair()
+        refreshAction.resetToIdle(clearLastUpdated: true)
         pairingError = false
         showPairingFeedbackBanner = true
         pairingFeedback = "Companion unpaired. Credentials cleared from Keychain."

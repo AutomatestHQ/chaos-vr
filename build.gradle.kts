@@ -39,6 +39,8 @@ val jacocoExcludes = listOf(
     "org/automatest/chaosvr/ui/ConsolePanelView*.class",
     "org/automatest/chaosvr/ui/CaliberFloatingExitToastView*.class",
     "org/automatest/chaosvr/ui/CaliberDiagnosticsSheetView*.class",
+    "org/automatest/chaosvr/ui/CaliberPullToRefreshScrollView*.class",
+    "org/automatest/chaosvr/ui/CaliberAsyncActionButtonView*.class",
     "org/automatest/chaosvr/media/CompanionReconnectReceiver*.class",
 )
 

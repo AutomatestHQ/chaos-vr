@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 package org.automatest.chaosvr
 
+import org.automatest.chaosvr.copilot.ChaosEnvelopeV3
 import org.automatest.chaosvr.copilot.CommandReceipt
 import org.automatest.chaosvr.copilot.DadCopilotCommandRouter
+import org.automatest.chaosvr.copilot.SealedEnvelopeV3
 import org.automatest.chaosvr.depth.DepthRuntimeController
 import org.automatest.chaosvr.gl.StereoWorldScene
 import org.automatest.chaosvr.media.CardooInputRouter
@@ -143,6 +145,9 @@ class ChaosVrSessionController {
     var cinemaPlaying: Boolean = false
         private set
     @Volatile
+    var dadCopilotPaused: Boolean = false
+        private set
+    @Volatile
     var cinemaChannels: Int = 0
         private set
     var selectedBuildVoxelKind: VoxelKind? = null
@@ -182,6 +187,7 @@ class ChaosVrSessionController {
         autoWalkEnabled = false
         remotePlayActive = false
         parentDrawerOpen = false
+        dadCopilotPaused = false
         closeDiegeticMenu()
         touchShield.lock()
     }
@@ -201,6 +207,7 @@ class ChaosVrSessionController {
             preRestWorld = activeWorld
         }
         autoWalkEnabled = false
+        cinemaPlaying = false
         closeDiegeticMenu()
         remotePlayActive = false
         restTimer.parentTriggerRest()
@@ -281,10 +288,52 @@ class ChaosVrSessionController {
                     }
                 }
                 "safety.trigger_rest" -> triggerRestBreak()
-                "safety.end_session" -> restTimer.parentEndSession()
+                "safety.end_session" -> {
+                    autoWalkEnabled = false
+                    cinemaPlaying = false
+                    remotePlayActive = false
+                    parentDrawerOpen = false
+                    closeDiegeticMenu()
+                    restTimer.parentEndSession()
+                }
+                "media.transport" -> when (arg) {
+                    "pause" -> {
+                        dadCopilotPaused = true
+                        cinemaPlaying = false
+                    }
+                    "play" -> {
+                        if (restTimer.mode != org.automatest.chaosvr.safety.RestMode.ACTIVE || !isVrMode) {
+                            return CommandReceipt.Rejected(command, "REST_OR_NON_VR_LOCKED")
+                        }
+                        dadCopilotPaused = false
+                        if (cinemaNowPlaying != null || cinemaActiveMediaKey != null) {
+                            cinemaPlaying = true
+                        }
+                    }
+                    "stop" -> {
+                        dadCopilotPaused = false
+                        cinemaPlaying = false
+                    }
+                }
             }
         }
         return receipt
+    }
+
+    /**
+     * Authenticates and decrypts a sealed ChaosEnvelopeV3 parent command (ECDSA-P256 + HKDF-SHA256 +
+     * AES-256-GCM + monotonic anti-replay) and dispatches it through DadCopilotCommandRouter.
+     * Throws SecurityException (fail-closed) on tampered signature or replayed sequence.
+     */
+    fun handleSealedParentCommand(
+        envelope: SealedEnvelopeV3,
+        channel: ChaosEnvelopeV3,
+    ): CommandReceipt {
+        val raw = channel.open(envelope).toString(Charsets.UTF_8).trim()
+        val sep = raw.indexOf('|')
+        val command = if (sep >= 0) raw.substring(0, sep).trim() else raw
+        val arg = if (sep >= 0) raw.substring(sep + 1).trim() else ""
+        return handleParentCommand(command, arg)
     }
 
     fun evaluateWidevine(protected: Boolean, hasEglExt: Boolean) =
@@ -818,7 +867,7 @@ class ChaosVrSessionController {
 
     fun updateCinemaPlayback(playing: Boolean, title: String?, channels: Int) {
         val wasPlaying = cinemaPlaying
-        cinemaPlaying = playing
+        cinemaPlaying = playing && !dadCopilotPaused && restTimer.mode == org.automatest.chaosvr.safety.RestMode.ACTIVE
         cinemaNowPlaying = title
         cinemaChannels = channels
         if (playing || wasPlaying || activePillar != ChaosPillar.LOOK) {
@@ -833,6 +882,7 @@ class ChaosVrSessionController {
     fun recoverFromPlaybackError(): Boolean {
         autoWalkEnabled = false
         remotePlayActive = false
+        dadCopilotPaused = false
         val wasVr = isVrMode
         cinemaPlaying = false
         closeDiegeticMenu()

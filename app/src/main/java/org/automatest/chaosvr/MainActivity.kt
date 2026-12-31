@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 package org.automatest.chaosvr
 
+import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.ActivityManager
 import android.app.Dialog
@@ -90,6 +91,8 @@ import org.automatest.chaosvr.ui.ParentDrawerView
 import org.automatest.chaosvr.ui.RestSanctuaryOverlay
 import org.automatest.chaosvr.ui.SafeRetroAudioEngine
 import org.automatest.chaosvr.ui.TouchShieldRingView
+import org.automatest.chaosvr.ui.caliber.CaliberAsyncAction
+import org.automatest.chaosvr.ui.caliber.CaliberAsyncActionController
 import org.automatest.chaosvr.worlds.BastionSlot
 import org.automatest.chaosvr.worlds.VoxelSandboxGrid
 import java.io.File
@@ -189,6 +192,51 @@ class MainActivity : Activity() {
     private var cachedLocalExperiences: List<LocalMovieItem> = emptyList()
     @Volatile private var companionClient: CompanionLanClient? = null
     private var companionStatusText: String = CompanionCatalogCoordinator.DEFAULT_UNPAIRED_STATUS
+    private var companionWasInFlight: Boolean = false
+    private var companionRefreshResetRunnable: Runnable? = null
+    private var localRefreshResetRunnable: Runnable? = null
+    private val companionRefreshAction: CaliberAsyncActionController by lazy {
+        CaliberAsyncActionController(
+            idleLabel = CaliberAsyncAction.DEFAULT_IDLE_LABEL,
+            reduceMotionProvider = { !ValueAnimator.areAnimatorsEnabled() },
+            scheduleReset = { delayMs, task ->
+                companionRefreshResetRunnable?.let { handler.removeCallbacks(it) }
+                companionRefreshResetRunnable = task
+                handler.postDelayed(task, delayMs)
+            },
+            cancelPendingResets = {
+                companionRefreshResetRunnable?.let { handler.removeCallbacks(it) }
+                companionRefreshResetRunnable = null
+            },
+            uiExecutor = Executor { runnable -> runOnUiThread(runnable) },
+            onStateChanged = { snap ->
+                if (!isFinishing && !isDestroyed && ::hubOverlay.isInitialized) {
+                    hubOverlay.updateCompanionRefreshAction(snap)
+                }
+            },
+        )
+    }
+    private val localLibraryRefreshAction: CaliberAsyncActionController by lazy {
+        CaliberAsyncActionController(
+            idleLabel = "RESCAN",
+            reduceMotionProvider = { !ValueAnimator.areAnimatorsEnabled() },
+            scheduleReset = { delayMs, task ->
+                localRefreshResetRunnable?.let { handler.removeCallbacks(it) }
+                localRefreshResetRunnable = task
+                handler.postDelayed(task, delayMs)
+            },
+            cancelPendingResets = {
+                localRefreshResetRunnable?.let { handler.removeCallbacks(it) }
+                localRefreshResetRunnable = null
+            },
+            uiExecutor = Executor { runnable -> runOnUiThread(runnable) },
+            onStateChanged = { snap ->
+                if (!isFinishing && !isDestroyed && ::hubOverlay.isInitialized) {
+                    hubOverlay.updateLocalRefreshAction(snap)
+                }
+            },
+        )
+    }
     private val companionCatalogCoordinator: CompanionCatalogCoordinator by lazy {
         CompanionCatalogCoordinator(
             ioExecutor = catalogPool,
@@ -204,6 +252,24 @@ class MainActivity : Activity() {
                 companionClient = companionCatalogCoordinator.activeClient
                 companionStatusText = snap.statusText
                 session.setCompanionState(snap.config, snap.catalog)
+                val wasLoading = companionWasInFlight
+                companionWasInFlight = snap.inFlight
+                when {
+                    snap.inFlight -> companionRefreshAction.syncExternalLoading()
+                    snap.lastFailed -> {
+                        companionRefreshAction.completeError(snap.errorReason)
+                        if (::hubOverlay.isInitialized) {
+                            hubOverlay.showHint(
+                                snap.errorReason ?: CaliberAsyncAction.redactErrorReason(null),
+                                onRetry = ::refreshOrPairCompanion,
+                            )
+                        }
+                    }
+                    (wasLoading || companionRefreshAction.isInFlight()) && snap.config != null -> {
+                        companionRefreshAction.completeSuccess(snap.lastSeenEpochMs ?: System.currentTimeMillis())
+                    }
+                    snap.config == null -> companionRefreshAction.resetToIdle(clearLastUpdated = true)
+                }
                 if (session.diegeticMenuOpen) syncDeckStateToRenderer()
                 if (snap.hideHint && ::hubOverlay.isInitialized) {
                     hubOverlay.hideHint()
@@ -362,6 +428,9 @@ class MainActivity : Activity() {
                 }
             }
             syncOverlays()
+            if (!session.isVrMode && ::hubOverlay.isInitialized && companionClient != null) {
+                hubOverlay.updateCompanionStatusText(formatCompanionStatusWithFreshness())
+            }
             handler.postDelayed(this, 1000L)
         }
     }
@@ -623,6 +692,12 @@ class MainActivity : Activity() {
                 enterVrModeForActivePillar()
             },
             onRefreshCompanion = ::refreshOrPairCompanion,
+            onPullRefreshCompanion = {
+                if (companionClient != null) {
+                    refreshOrPairCompanion()
+                }
+            },
+            onRefreshLocalLibraries = { refreshLocalLibraries(userInitiated = true) },
             onConnectCompanion = { showCompanionPairingDialog() },
             onStreamMovie = { remote ->
                 session.selectPillar(ChaosPillar.CINEMA)
@@ -947,6 +1022,8 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         handler.removeCallbacks(clearColdCrashCounterRunnable)
         handler.removeCallbacks(hideExitToastRunnable)
+        companionRefreshAction.dispose()
+        localLibraryRefreshAction.dispose()
         unregisterPredictiveBackCallback()
         unregisterNetworkSwitchCallback()
         activeCompanionDialog?.dismiss()
@@ -2614,10 +2691,63 @@ class MainActivity : Activity() {
 
     private fun refreshOrPairCompanion() {
         if (companionClient != null) {
-            companionCatalogCoordinator.onManualRefresh()
+            if (!companionRefreshAction.beginAction()) {
+                return
+            }
+            if (!companionCatalogCoordinator.onManualRefresh(force = false) && !companionCatalogCoordinator.inFlight) {
+                companionRefreshAction.resetToIdle()
+            }
         } else {
             showCompanionPairingDialog()
         }
+    }
+
+    internal fun applyDadCopilotCommand(command: String, arg: String): org.automatest.chaosvr.copilot.CommandReceipt {
+        val receipt = session.handleParentCommand(command, arg)
+        applyDadCopilotSideEffects(command, arg, receipt)
+        return receipt
+    }
+
+    internal fun applySealedDadCopilotCommand(
+        envelope: org.automatest.chaosvr.copilot.SealedEnvelopeV3,
+        channel: org.automatest.chaosvr.copilot.ChaosEnvelopeV3,
+    ): org.automatest.chaosvr.copilot.CommandReceipt {
+        val receipt = session.handleSealedParentCommand(envelope, channel)
+        val cmd = when (receipt) {
+            is org.automatest.chaosvr.copilot.CommandReceipt.Accepted -> receipt.command
+            is org.automatest.chaosvr.copilot.CommandReceipt.Rejected -> receipt.command
+        }
+        val arg = when (receipt) {
+            is org.automatest.chaosvr.copilot.CommandReceipt.Accepted -> receipt.detail.substringAfter('=', "")
+            is org.automatest.chaosvr.copilot.CommandReceipt.Rejected -> ""
+        }
+        applyDadCopilotSideEffects(cmd, arg, receipt)
+        return receipt
+    }
+
+    private fun applyDadCopilotSideEffects(
+        command: String,
+        arg: String,
+        receipt: org.automatest.chaosvr.copilot.CommandReceipt,
+    ) {
+        if (receipt !is org.automatest.chaosvr.copilot.CommandReceipt.Accepted) return
+        if (::moviePlayer.isInitialized) {
+            when (command) {
+                "media.transport" -> when (arg) {
+                    "pause", "stop" -> if (moviePlayer.isPlaying()) moviePlayer.togglePlayPause()
+                    "play" -> if (!moviePlayer.isPlaying() && session.cinemaPlaying) moviePlayer.togglePlayPause()
+                }
+                "safety.trigger_rest", "safety.end_session" -> {
+                    if (moviePlayer.isPlaying()) moviePlayer.togglePlayPause()
+                }
+            }
+        }
+        if ((command == "safety.trigger_rest" || command == "safety.end_session" || command == "world.switch") &&
+            ::renderer.isInitialized
+        ) {
+            renderer.requestWorldSwitch(session.activeWorld)
+        }
+        syncOverlays()
     }
 
     private fun showCompanionPairingDialog() {
@@ -2751,9 +2881,53 @@ class MainActivity : Activity() {
 
     private fun experiencesDir(): File = File(getExternalFilesDir(null) ?: filesDir, "Experiences")
 
-    private fun refreshLocalLibraries() {
-        cachedLocalMovies = CinemaLibraryManager.scanMoviesDir(moviesDir())
-        cachedLocalExperiences = CinemaLibraryManager.scanExperiencesDir(experiencesDir())
+    private fun refreshLocalLibraries(userInitiated: Boolean = false) {
+        if (!userInitiated) {
+            applyLocalLibraryScan(
+                movies = CinemaLibraryManager.scanMoviesDir(moviesDir()),
+                experiences = CinemaLibraryManager.scanExperiencesDir(experiencesDir()),
+            )
+            return
+        }
+        if (!localLibraryRefreshAction.beginAction()) return
+        val mDir = moviesDir()
+        val eDir = experiencesDir()
+        try {
+            ioPool.execute {
+                try {
+                    val scannedMovies = CinemaLibraryManager.scanMoviesDir(mDir)
+                    val scannedExps = CinemaLibraryManager.scanExperiencesDir(eDir)
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        applyLocalLibraryScan(scannedMovies, scannedExps)
+                        localLibraryRefreshAction.completeSuccess()
+                    }
+                } catch (err: Throwable) {
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        val reason = CaliberAsyncAction.redactErrorReason(err.javaClass.simpleName)
+                        localLibraryRefreshAction.completeError(reason)
+                        if (::hubOverlay.isInitialized) {
+                            hubOverlay.showHint(reason) { refreshLocalLibraries(userInitiated = true) }
+                        }
+                    }
+                }
+            }
+        } catch (err: RejectedExecutionException) {
+            val reason = CaliberAsyncAction.redactErrorReason(err.javaClass.simpleName)
+            localLibraryRefreshAction.completeError(reason)
+            if (!isFinishing && !isDestroyed && ::hubOverlay.isInitialized) {
+                hubOverlay.showHint(reason) { refreshLocalLibraries(userInitiated = true) }
+            }
+        }
+    }
+
+    private fun applyLocalLibraryScan(
+        movies: List<LocalMovieItem>,
+        experiences: List<LocalMovieItem>,
+    ) {
+        cachedLocalMovies = movies
+        cachedLocalExperiences = experiences
         session.updateLocalLibraries(cachedLocalMovies, cachedLocalExperiences)
         if (session.diegeticMenuOpen) syncDeckStateToRenderer()
         val localMovieNames = cachedLocalMovies.mapTo(HashSet()) { it.videoFile.name.lowercase() }
@@ -2766,6 +2940,24 @@ class MainActivity : Activity() {
         if (::hubOverlay.isInitialized) {
             syncHubData()
         }
+    }
+
+    private fun formatCompanionStatusWithFreshness(): String {
+        val paired = companionClient != null
+        if (!paired) return companionStatusText
+        val nowMs = System.currentTimeMillis()
+        val lastSeen = companionCatalogCoordinator.lastSeenEpochMs
+        if (companionCatalogCoordinator.lastFailed) {
+            val age = CaliberAsyncAction.formatRelativeAge(lastSeen, nowMs)
+            return "$companionStatusText • $age"
+        }
+        val freshness = CaliberAsyncAction.formatCompanionFreshness(
+            isPaired = true,
+            isOnline = !companionCatalogCoordinator.inFlight,
+            lastSeenEpochMs = lastSeen,
+            nowEpochMs = nowMs,
+        )
+        return "$companionStatusText • $freshness"
     }
 
     private fun startParentHold() {
@@ -2882,17 +3074,18 @@ class MainActivity : Activity() {
     private fun syncHubData() {
         val progressSnapshot = downloadProgress.toMap()
         val errorsSnapshot = downloadErrors.toMap()
+        val displayStatus = formatCompanionStatusWithFreshness()
         hubOverlay.updateExperiences(
             selectedId = session.activeExperienceId,
             localFiles = cachedLocalExperiences,
             remoteItems = session.companionCatalog.experiences,
-            connectedLabel = companionStatusText,
+            connectedLabel = displayStatus,
             companionClient = companionClient,
             downloadProgress = progressSnapshot,
             failedDownloads = errorsSnapshot,
         )
         hubOverlay.updateCinemaPanel(
-            statusText = companionStatusText,
+            statusText = displayStatus,
             remoteMovies = session.companionCatalog.movies,
             localMovies = cachedLocalMovies,
             stereoMode = session.cinemaStereoMode,

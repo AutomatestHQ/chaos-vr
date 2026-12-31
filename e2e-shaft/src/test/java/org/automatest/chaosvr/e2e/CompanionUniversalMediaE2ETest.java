@@ -78,14 +78,17 @@ public class CompanionUniversalMediaE2ETest {
                 exp_dir.mkdir(parents=True, exist_ok=True)
 
                 has_ffmpeg = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
+                if os.environ.get("REQUIRE_FFMPEG") == "1" and not has_ffmpeg:
+                    raise SystemExit("REQUIRE_FFMPEG=1 set but ffmpeg/ffprobe not found on PATH")
                 specs = [
-                    ("01_matrix.hsbs.mkv", 320, 180, 0),
-                    ("02_matrix.sbs.mkv", 640, 180, 0),
-                    ("03_matrix.hou.mp4", 320, 180, 0),
-                    ("04_matrix.over-under.mkv", 320, 360, 0),
-                    ("05_rotated90.mp4", 320, 180, 90),
+                    ("01_matrix.hsbs.mkv", 320, 180, 0, 2),
+                    ("02_matrix.sbs.mkv", 640, 180, 0, 2),
+                    ("03_matrix.hou.mp4", 320, 180, 0, 2),
+                    ("04_matrix.over-under.mkv", 320, 360, 0, 2),
+                    ("05_rotated90.mp4", 320, 180, 90, 2),
+                    ("06_surround51.hsbs.mkv", 320, 180, 0, 6),
                 ]
-                for name, w, h, rot in specs:
+                for name, w, h, rot, ac in specs:
                     out = movies_dir / name
                     if has_ffmpeg:
                         vcodec = "libvpx-vp9" if name.endswith(".mkv") else "mpeg4"
@@ -95,8 +98,11 @@ public class CompanionUniversalMediaE2ETest {
                             "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.3",
                             "-map", "0:v:0", "-map", "1:a:0",
                             "-c:v", vcodec, "-b:v", "180k",
-                            "-c:a", "aac", "-ac", "2", "-b:a", "96k",
                         ]
+                        if ac == 6:
+                            cmd += ["-af", "pan=5.1|FL=c0|FR=c0|FC=c0|LFE=c0|BL=c0|BR=c0", "-c:a", "aac", "-ac", "6", "-b:a", "192k"]
+                        else:
+                            cmd += ["-c:a", "aac", "-ac", str(ac), "-b:a", "96k"]
                         if vcodec == "libvpx-vp9":
                             cmd += ["-deadline", "realtime", "-cpu-used", "8"]
                         tmp_out = out.with_suffix(".unrot" + out.suffix) if rot else out
@@ -112,11 +118,13 @@ public class CompanionUniversalMediaE2ETest {
                     else:
                         out.write_bytes(b"SYNTHETIC-MEDIA-" + name.encode("utf-8") * 16)
 
-                # Real UTF-8 RTL Arabic SRT sidecar.
+                # Real UTF-8 RTL Arabic SRT sidecar + POSIX FIFO trap to prove O_NONBLOCK|O_NOFOLLOW never hangs.
                 (movies_dir / "01_matrix.hsbs.ar.srt").write_text(
                     "1\\n00:00:00,050 --> 00:00:00,300\\n\\u0645\\u0631\\u062d\\u0628\\u0627 \\u0641\\u064a \\u0627\\u0644\\u0633\\u064a\\u0646\\u0645\\u0627\\n",
                     encoding="utf-8",
                 )
+                if hasattr(os, "mkfifo"):
+                    os.mkfifo(movies_dir / "01_matrix.hsbs.de.srt")
 
                 # Real hanging subprocess probe for select-based subtitle timeout -> HTTP 504 + child reap.
                 (movies_dir / "timeout_probe.mkv").write_bytes(b"MKV-TIMEOUT-PROBE" * 16)
@@ -234,12 +242,15 @@ public class CompanionUniversalMediaE2ETest {
                 "02_matrix.sbs.mkv", "FULL_SBS",
                 "03_matrix.hou.mp4", "HALF_OU",
                 "04_matrix.over-under.mkv", "FULL_OU",
-                "05_rotated90.mp4"
+                "05_rotated90.mp4",
+                "06_surround51.hsbs.mkv"
         )) {
             Assert.assertTrue(body.contains(expected), "Catalog missing expected entry/tag: " + expected);
         }
+        Assert.assertFalse(body.contains("01_matrix.hsbs.de.srt"), "POSIX FIFO sidecar must be excluded from catalog");
         if (hasFfmpeg) {
             Assert.assertTrue(body.contains("\"rotation_deg\": 90"), "Rotated fixture must report rotation_deg=90");
+            Assert.assertTrue(body.contains("\"audio_channels\": 6"), "5.1 fixture must report audio_channels=6");
         }
 
         // Byte-range 206 direct stream + chunked remux fragmented MP4 boxes (ftyp + moof).
@@ -293,12 +304,16 @@ public class CompanionUniversalMediaE2ETest {
             travConn.disconnect();
         }
 
-        // Real hanging subprocess subtitle extraction hits select() timeout -> HTTP 504 Gateway Timeout.
+        // Real hanging subprocess subtitle extraction hits select() timeout -> HTTP 504 subtitle_timeout.
         HttpsURLConnection timeoutConn = openPinned(
                 "/api/v1/subtitle/movies/timeout_probe.mkv/0", true, nonce, null
         );
         try {
             Assert.assertEquals(timeoutConn.getResponseCode(), 504);
+            InputStream errStream = timeoutConn.getErrorStream();
+            Assert.assertNotNull(errStream, "HTTP 504 must return JSON error payload");
+            String errBody = new String(readAllBytes(errStream), StandardCharsets.UTF_8);
+            Assert.assertTrue(errBody.contains("subtitle_timeout"), "Expected subtitle_timeout body, got: " + errBody);
         } finally {
             timeoutConn.disconnect();
         }
