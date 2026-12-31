@@ -95,7 +95,7 @@ jobs:
           upload: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
 
   codeql-swift:
-    name: CodeQL SAST (swift)
+    name: CodeQL SAST (swift, macos-15)
     runs-on: macos-15
     timeout-minutes: 25
     permissions:
