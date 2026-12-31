@@ -2,12 +2,9 @@
 name: iOS Simulator Demo Capture
 
 on:
+  schedule:
+    - cron: "15 3 * * *"
   workflow_dispatch:
-  pull_request:
-    branches: [main]
-    paths:
-      - "ios-player/**"
-      - ".github/workflows/ios-simulator-demo.yml"
 
 permissions:
   contents: read

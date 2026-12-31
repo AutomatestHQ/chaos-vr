@@ -7,7 +7,7 @@ on:
   pull_request:
     branches: [main]
   schedule:
-    - cron: "0 6 * * 1"
+    - cron: "0 4 * * *"
   workflow_dispatch:
 
 permissions:
@@ -20,6 +20,7 @@ concurrency:
 jobs:
   codeql-sast:
     name: CodeQL SAST (${{ matrix.language }})
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -97,6 +98,7 @@ jobs:
 
   codeql-swift:
     name: CodeQL SAST (swift, macos-15)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: macos-15
     timeout-minutes: 25
     permissions:
@@ -129,6 +131,7 @@ jobs:
 
   supply-chain-and-spdx-gates:
     name: Supply-Chain, SPDX, LGPL FFmpeg & Zero-Blob Gates
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
