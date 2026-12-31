@@ -111,18 +111,19 @@ abstract class CopyRemotePlayShadersTask : DefaultTask() {
     }
 }
 
-val copyRemotePlayShaders = tasks.register<CopyRemotePlayShadersTask>("copyRemotePlayShaders") {
-    shaderFiles.from(
-        rootProject.file("native/shaders/sgsr_v1_oes_4k.frag"),
-        rootProject.file("native/shaders/panini_180_arena.frag"),
-        rootProject.file("native/shaders/ou3d_dibr_framefill_vsr.frag"),
-    )
-}
-
 androidComponents {
     onVariants { variant ->
+        val variantCap = variant.name.replaceFirstChar { it.uppercaseChar() }
+        val copyShadersTask = tasks.register<CopyRemotePlayShadersTask>("copy${variantCap}RemotePlayShaders") {
+            shaderFiles.from(
+                rootProject.file("native/shaders/sgsr_v1_oes_4k.frag"),
+                rootProject.file("native/shaders/panini_180_arena.frag"),
+                rootProject.file("native/shaders/ou3d_dibr_framefill_vsr.frag"),
+            )
+            outputDir.set(layout.buildDirectory.dir("generated/shaders/${variant.name}"))
+        }
         variant.sources.assets?.addGeneratedSourceDirectory(
-            copyRemotePlayShaders,
+            copyShadersTask,
             CopyRemotePlayShadersTask::outputDir,
         )
     }

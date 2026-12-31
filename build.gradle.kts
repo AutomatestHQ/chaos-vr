@@ -130,8 +130,13 @@ tasks.register("jacocoCoverageGate") {
             totalLineMissed += modLineMiss
             totalInstrCovered += modInstrCov
             totalInstrMissed += modInstrMiss
-            val linePct = if (modLineCov + modLineMiss > 0) 100.0 * modLineCov / (modLineCov + modLineMiss) else 100.0
-            val instrPct = if (modInstrCov + modInstrMiss > 0) 100.0 * modInstrCov / (modInstrCov + modInstrMiss) else 100.0
+            if (modLineCov + modLineMiss == 0L || modInstrCov + modInstrMiss == 0L) {
+                throw GradleException(
+                    "JaCoCo coverage gate FAILED for ${sp.path}: no measurable classes/lines found (0/0)"
+                )
+            }
+            val linePct = 100.0 * modLineCov / (modLineCov + modLineMiss)
+            val instrPct = 100.0 * modInstrCov / (modInstrCov + modInstrMiss)
             println(String.format("[JACOCO] %-15s LINE=%.2f%% (%d/%d)  INSTR=%.2f%% (%d/%d)",
                 sp.path, linePct, modLineCov, modLineCov + modLineMiss, instrPct, modInstrCov, modInstrCov + modInstrMiss))
         }
