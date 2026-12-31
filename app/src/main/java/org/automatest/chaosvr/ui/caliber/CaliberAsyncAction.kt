@@ -96,7 +96,10 @@ object CaliberAsyncAction {
     const val ERROR_BORDER_HEX: String = CaliberVrTokens.DARK_TEXT_PRIMARY // #FFFFFF (WCAG SC 1.4.11)
 
     private val URI_SCHEME_RE = Regex("""[a-zA-Z][a-zA-Z0-9+.\-]*://\S+""")
-    private val BEARER_RE = Regex("""(?i)\bBearer\s+\S+""")
+    private val AUTH_HEADER_SCHEME_RE = Regex(
+        """(?i)\b(?:authorization|proxy-authorization)\s*[:=]\s*(?:Bearer|Basic|Digest|Token)\s+\S+""",
+    )
+    private val AUTH_SCHEME_RE = Regex("""(?i)\b(Bearer|Basic|Digest|Token)\s+\S+""")
     private val SECRET_KV_RE = Regex(
         """(?i)(?:["']?(token|pin|spki|secret|password|passwd|key|auth|authorization|cookie)["']?\s*(?:[:=]|%3D)\s*["']?[^\s"',;&}]+["']?)""",
     )
@@ -215,7 +218,8 @@ object CaliberAsyncAction {
                 "Library scan error — tap Retry"
             else -> {
                 var safe = URI_SCHEME_RE.replace(cleaned, "[redacted]")
-                safe = BEARER_RE.replace(safe, "Bearer [redacted]")
+                safe = AUTH_HEADER_SCHEME_RE.replace(safe, "[redacted]")
+                safe = AUTH_SCHEME_RE.replace(safe) { match -> "${match.groupValues[1]} [redacted]" }
                 safe = SECRET_KV_RE.replace(safe, "[redacted]")
                 safe = HEX_SECRET_RE.replace(safe, "[redacted]")
                 safe = IPV4_RE.replace(safe, "[host]")

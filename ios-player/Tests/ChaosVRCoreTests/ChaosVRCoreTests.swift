@@ -179,16 +179,26 @@ final class ChaosVRCoreTests: XCTestCase {
             "Offline · 31m ago"
         )
 
-        // Error redacts secrets/URLs/Bearer/IPv6/paths/bidi and exposes 1-tap Retry
-        XCTAssertTrue(controller.completeError("chaosvr://192.168.1.5:8765 Bearer secretToken123456 {\"token\": \"abcd1234\"} /etc/shadow/file\u{202E}"))
+        // Error redacts secrets/URLs/Bearer/Basic/Digest/IPv6/paths/bidi and exposes 1-tap Retry
+        XCTAssertTrue(controller.completeError("chaosvr://192.168.1.5:8765 Bearer secretToken123456 Authorization: Basic dXNlcjpwYXNz Proxy-Authorization: Digest c2VjcmV0 {\"token\": \"abcd1234\"} /etc/shadow/file\u{202E}"))
         XCTAssertEqual(controller.phase, .error)
         XCTAssertEqual(controller.currentLabel, "Retry")
         XCTAssertEqual(controller.lastHapticCue, .reject)
         XCTAssertFalse(controller.errorMessage?.contains("secretToken123456") ?? true)
+        XCTAssertFalse(controller.errorMessage?.contains("dXNlcjpwYXNz") ?? true)
+        XCTAssertFalse(controller.errorMessage?.contains("c2VjcmV0") ?? true)
         XCTAssertFalse(controller.errorMessage?.contains("abcd1234") ?? true)
         XCTAssertFalse(controller.errorMessage?.contains("192.168.1.5") ?? true)
         XCTAssertFalse(controller.errorMessage?.contains("/etc/shadow") ?? true)
         XCTAssertFalse(controller.errorMessage?.contains("\u{202E}") ?? true)
+
+        let basicOnly = CaliberAsyncActionTokens.redactErrorReason("HTTP 401 Authorization: Basic YWRtaW46c3VwZXJzZWNyZXQ=")
+        XCTAssertFalse(basicOnly.contains("YWRtaW46c3VwZXJzZWNyZXQ="))
+        XCTAssertFalse(basicOnly.contains("Basic"))
+        XCTAssertTrue(basicOnly.contains("[redacted]"))
+        let standaloneBasic = CaliberAsyncActionTokens.redactErrorReason("Rejected Basic c29tZTpzZWNyZXQ= credential")
+        XCTAssertFalse(standaloneBasic.contains("c29tZTpzZWNyZXQ="))
+        XCTAssertTrue(standaloneBasic.contains("Basic [redacted]"))
 
         // Dispose prevents further mutations
         controller.dispose()

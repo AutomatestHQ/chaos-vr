@@ -181,10 +181,12 @@ class CaliberAsyncActionTest {
         val redactedUrl = CaliberAsyncAction.redactErrorReason("https://192.168.1.2:8765/x?token=abc")
         assertEquals("Sync failed — tap Retry", redactedUrl)
         val redactedMixed = CaliberAsyncAction.redactErrorReason(
-            "Auth fail chaosvr://10.0.0.5:8765 Bearer tok123456 \"token\":\"secret999\" C:\\Users\\admin\\k.pem /etc/shadow/file [fe80::1]:8443\u202E\nline2",
+            "Auth fail chaosvr://10.0.0.5:8765 Bearer tok123456 Authorization: Basic dXNlcjpwYXNz Proxy-Authorization: Digest c2VjcmV0 \"token\":\"secret999\" C:\\Users\\admin\\k.pem /etc/shadow/file [fe80::1]:8443\u202E\nline2",
         )
         assertFalse(redactedMixed.contains("secret999"))
         assertFalse(redactedMixed.contains("tok123456"))
+        assertFalse(redactedMixed.contains("dXNlcjpwYXNz"))
+        assertFalse(redactedMixed.contains("c2VjcmV0"))
         assertFalse(redactedMixed.contains("10.0.0.5"))
         assertFalse(redactedMixed.contains("fe80::1"))
         assertFalse(redactedMixed.contains("/etc/shadow"))
@@ -192,6 +194,13 @@ class CaliberAsyncActionTest {
         assertFalse(redactedMixed.contains("\u202E"))
         assertFalse(redactedMixed.contains("\n"))
         assertTrue(redactedMixed.endsWith("tap Retry"))
+        val redactedBasicOnly = CaliberAsyncAction.redactErrorReason("HTTP 401 Authorization: Basic YWRtaW46c3VwZXJzZWNyZXQ=")
+        assertFalse(redactedBasicOnly.contains("YWRtaW46c3VwZXJzZWNyZXQ="))
+        assertFalse(redactedBasicOnly.contains("Basic"))
+        assertTrue(redactedBasicOnly.contains("[redacted]"))
+        val redactedStandaloneBasic = CaliberAsyncAction.redactErrorReason("Rejected Basic c29tZTpzZWNyZXQ= credential")
+        assertFalse(redactedStandaloneBasic.contains("c29tZTpzZWNyZXQ="))
+        assertTrue(redactedStandaloneBasic.contains("Basic [redacted]"))
         assertEquals("Please retry now", CaliberAsyncAction.redactErrorReason("Please retry now"))
         assertEquals("Mapping error — tap Retry", CaliberAsyncAction.redactErrorReason("Mapping error"))
         assertEquals("Companion security pin mismatch — tap Retry", CaliberAsyncAction.redactErrorReason("SPKI error"))

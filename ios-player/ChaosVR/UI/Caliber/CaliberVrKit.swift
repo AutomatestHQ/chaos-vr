@@ -792,7 +792,8 @@ public enum CaliberAsyncActionTokens {
         }
         var safe = cleaned
         safe = replacingMatches(in: safe, pattern: "[a-zA-Z][a-zA-Z0-9+.\\-]*://\\S+", with: "[redacted]")
-        safe = replacingMatches(in: safe, pattern: "(?i)\\bBearer\\s+\\S+", with: "Bearer [redacted]")
+        safe = replacingMatches(in: safe, pattern: "(?i)\\b(?:authorization|proxy-authorization)\\s*[:=]\\s*(?:Bearer|Basic|Digest|Token)\\s+\\S+", with: "[redacted]")
+        safe = replacingMatches(in: safe, pattern: "(?i)\\b(Bearer|Basic|Digest|Token)\\s+\\S+", with: "$1 [redacted]")
         safe = replacingMatches(
             in: safe,
             pattern: "(?i)[\"']?(token|pin|spki|secret|password|passwd|key|auth|authorization|cookie)[\"']?\\s*(?:[:=]|%3D)\\s*[\"']?[^\\s\"',;&}]+[\"']?",
