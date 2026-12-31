@@ -201,6 +201,26 @@ class CaliberAsyncActionTest {
         val redactedStandaloneBasic = CaliberAsyncAction.redactErrorReason("Rejected Basic c29tZTpzZWNyZXQ= credential")
         assertFalse(redactedStandaloneBasic.contains("c29tZTpzZWNyZXQ="))
         assertTrue(redactedStandaloneBasic.contains("Basic [redacted]"))
+        val redactedDigest = CaliberAsyncAction.redactErrorReason(
+            "401 Authorization: Digest username=\"alice\", realm=\"api\", cnonce=\"deadbeef\", response=\"cafebabe\"",
+        )
+        assertFalse(redactedDigest.contains("alice"))
+        assertFalse(redactedDigest.contains("deadbeef"))
+        assertFalse(redactedDigest.contains("cafebabe"))
+        val redactedDelims = CaliberAsyncAction.redactErrorReason(
+            "Err Basic: YWRtaW46c3VwZXI= Bearer=tok98765 Basic\"c2VjcmV0Mg==\" Bearer\u00A0nbspSecret42",
+        )
+        assertFalse(redactedDelims.contains("YWRtaW46c3VwZXI="))
+        assertFalse(redactedDelims.contains("tok98765"))
+        assertFalse(redactedDelims.contains("c2VjcmV0Mg=="))
+        assertFalse(redactedDelims.contains("nbspSecret42"))
+        val redactedCookieAndQuoted = CaliberAsyncAction.redactErrorReason(
+            "Cookie: session=abc123; csrf=xyz789 {\"password\": \"my secret pass\", \"Authorization\": \"Basic YWRtaW46cGFzcw==\"}",
+        )
+        assertFalse(redactedCookieAndQuoted.contains("abc123"))
+        assertFalse(redactedCookieAndQuoted.contains("xyz789"))
+        assertFalse(redactedCookieAndQuoted.contains("secret pass"))
+        assertFalse(redactedCookieAndQuoted.contains("YWRtaW46cGFzcw=="))
         assertEquals("Please retry now", CaliberAsyncAction.redactErrorReason("Please retry now"))
         assertEquals("Mapping error — tap Retry", CaliberAsyncAction.redactErrorReason("Mapping error"))
         assertEquals("Companion security pin mismatch — tap Retry", CaliberAsyncAction.redactErrorReason("SPKI error"))

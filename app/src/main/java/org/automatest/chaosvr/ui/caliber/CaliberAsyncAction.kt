@@ -96,19 +96,29 @@ object CaliberAsyncAction {
     const val ERROR_BORDER_HEX: String = CaliberVrTokens.DARK_TEXT_PRIMARY // #FFFFFF (WCAG SC 1.4.11)
 
     private val URI_SCHEME_RE = Regex("""[a-zA-Z][a-zA-Z0-9+.\-]*://\S+""")
-    private val AUTH_HEADER_SCHEME_RE = Regex(
-        """(?i)\b(?:authorization|proxy-authorization)\s*[:=]\s*(?:Bearer|Basic|Digest|Token)\s+\S+""",
+    private val DIGEST_HEADER_RE = Regex(
+        """(?i)["']?\b(?:authorization|proxy-authorization)["']?\s*[:=]\s*["']?Digest\b[^;\r\n}\]]*(?:["'])?""",
     )
-    private val AUTH_SCHEME_RE = Regex("""(?i)\b(Bearer|Basic|Digest|Token)\s+\S+""")
+    private val AUTH_HEADER_SCHEME_RE = Regex(
+        """(?i)["']?\b(?:authorization|proxy-authorization)["']?\s*[:=]\s*["']?(?:Bearer|Basic|Digest|Token)(?:\s+|[:=]\s*|(?=["']))(?:"[^"]*"|'[^']*'|[^\s"',;&}]+)["']?""",
+    )
+    private val COOKIE_HEADER_RE = Regex(
+        """(?i)["']?\b(?:set-)?cookie["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\r\n}\]]+)""",
+    )
+    private val AUTH_SCHEME_RE = Regex(
+        """(?i)\b(Bearer|Basic|Digest|Token)(?:\s+|[:=]\s*|(?=["']))(?:"[^"]*"|'[^']*'|[^\s"',;&}]+)""",
+    )
     private val SECRET_KV_RE = Regex(
-        """(?i)(?:["']?(token|pin|spki|secret|password|passwd|key|auth|authorization|cookie)["']?\s*(?:[:=]|%3D)\s*["']?[^\s"',;&}]+["']?)""",
+        """(?i)(?:["']?(token|pin|spki|secret|password|passwd|key|auth|authorization|cookie|bearer|basic|digest)["']?\s*(?:[:=]|%3D)\s*(?:"[^"]*"|'[^']*'|[^\s"',;&}]+))""",
     )
     private val HEX_SECRET_RE = Regex("""\b[0-9a-fA-F]{32,}\b""")
     private val IPV4_RE = Regex("""\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b""")
     private val IPV6_RE = Regex("""\[?(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}\]?(?::\d+)?""")
     private val UNIX_PATH_RE = Regex("""(?:/[^\s/:,;'"\\]+){2,}""")
     private val WIN_PATH_RE = Regex("""[A-Za-z]:\\[^\s,;'"\\]+(?:\\[^\s,;'"\\]+)*""")
-    private val CONTROL_AND_BIDI_RE = Regex("""[\r\n\t\u0000-\u001F\u007F\u200E\u200F\u202A-\u202E\u2066-\u2069]+""")
+    private val CONTROL_AND_BIDI_RE = Regex(
+        """[\r\n\t\u0000-\u001F\u007F\u0085\u00A0\u1680\u2000-\u200A\u200E\u200F\u2028\u2029\u202A-\u202E\u202F\u205F\u2066-\u2069\u3000]+""",
+    )
 
     fun pressScaleFor(reduceMotion: Boolean): Float =
         if (reduceMotion) 1.0f else PRESS_SCALE
@@ -218,7 +228,9 @@ object CaliberAsyncAction {
                 "Library scan error — tap Retry"
             else -> {
                 var safe = URI_SCHEME_RE.replace(cleaned, "[redacted]")
+                safe = DIGEST_HEADER_RE.replace(safe, "[redacted]")
                 safe = AUTH_HEADER_SCHEME_RE.replace(safe, "[redacted]")
+                safe = COOKIE_HEADER_RE.replace(safe, "[redacted]")
                 safe = AUTH_SCHEME_RE.replace(safe) { match -> "${match.groupValues[1]} [redacted]" }
                 safe = SECRET_KV_RE.replace(safe, "[redacted]")
                 safe = HEX_SECRET_RE.replace(safe, "[redacted]")

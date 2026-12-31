@@ -776,7 +776,7 @@ public enum CaliberAsyncActionTokens {
         }
         let cleaned = replacingMatches(
             in: raw,
-            pattern: "[\\r\\n\\t\\u{0000}-\\u{001F}\\u{007F}\\u{200E}\\u{200F}\\u{202A}-\\u{202E}\\u{2066}-\\u{2069}]+",
+            pattern: "[\\r\\n\\t\\u{0000}-\\u{001F}\\u{007F}\\u{0085}\\u{00A0}\\u{1680}\\u{2000}-\\u{200A}\\u{200E}\\u{200F}\\u{2028}\\u{2029}\\u{202A}-\\u{202E}\\u{202F}\\u{205F}\\u{2066}-\\u{2069}\\u{3000}]+",
             with: " "
         ).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return "Sync failed - tap Retry" }
@@ -792,11 +792,13 @@ public enum CaliberAsyncActionTokens {
         }
         var safe = cleaned
         safe = replacingMatches(in: safe, pattern: "[a-zA-Z][a-zA-Z0-9+.\\-]*://\\S+", with: "[redacted]")
-        safe = replacingMatches(in: safe, pattern: "(?i)\\b(?:authorization|proxy-authorization)\\s*[:=]\\s*(?:Bearer|Basic|Digest|Token)\\s+\\S+", with: "[redacted]")
-        safe = replacingMatches(in: safe, pattern: "(?i)\\b(Bearer|Basic|Digest|Token)\\s+\\S+", with: "$1 [redacted]")
+        safe = replacingMatches(in: safe, pattern: "(?i)[\"']?\\b(?:authorization|proxy-authorization)[\"']?\\s*[:=]\\s*[\"']?Digest\\b[^;\\r\\n}\\]]*(?:[\"'])?", with: "[redacted]")
+        safe = replacingMatches(in: safe, pattern: "(?i)[\"']?\\b(?:authorization|proxy-authorization)[\"']?\\s*[:=]\\s*[\"']?(?:Bearer|Basic|Digest|Token)(?:\\s+|[:=]\\s*|(?=[\"']))(?:\"[^\"]*\"|'[^']*'|[^\\s\"',;&}]+)[\"']?", with: "[redacted]")
+        safe = replacingMatches(in: safe, pattern: "(?i)[\"']?\\b(?:set-)?cookie[\"']?\\s*[:=]\\s*(?:\"[^\"]*\"|'[^']*'|[^\\r\\n}\\]]+)", with: "[redacted]")
+        safe = replacingMatches(in: safe, pattern: "(?i)\\b(Bearer|Basic|Digest|Token)(?:\\s+|[:=]\\s*|(?=[\"']))(?:\"[^\"]*\"|'[^']*'|[^\\s\"',;&}]+)", with: "$1 [redacted]")
         safe = replacingMatches(
             in: safe,
-            pattern: "(?i)[\"']?(token|pin|spki|secret|password|passwd|key|auth|authorization|cookie)[\"']?\\s*(?:[:=]|%3D)\\s*[\"']?[^\\s\"',;&}]+[\"']?",
+            pattern: "(?i)[\"']?(token|pin|spki|secret|password|passwd|key|auth|authorization|cookie|bearer|basic|digest)[\"']?\\s*(?:[:=]|%3D)\\s*(?:\"[^\"]*\"|'[^']*'|[^\\s\"',;&}]+)",
             with: "[redacted]"
         )
         safe = replacingMatches(in: safe, pattern: "\\b[0-9a-fA-F]{32,}\\b", with: "[redacted]")
