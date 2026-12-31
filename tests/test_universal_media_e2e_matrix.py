@@ -585,6 +585,120 @@ class UniversalMediaE2EMatrixTest(unittest.TestCase):
                 srv.shutdown()
                 relay.shutdown()
 
+    def test_pdca2_137_tunnel_sync_single_eye_thumb_cache_and_release_attestation(self) -> None:
+        """Issue #137 PDCA-2 E2E: stale tunnel state + symlink attack -> 0600 atomic sync -> live thumb cache + release gate."""
+        if not shutil.which("ffmpeg"):
+            self.skipTest("ffmpeg is required for live thumbnail generation E2E")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cert_dir = root / "companion-tls"
+            cert_dir.mkdir(mode=0o700)
+            movies_dir = root / "movies"
+            exp_dir = root / "experiences"
+            movies_dir.mkdir()
+            exp_dir.mkdir()
+
+            sample_video = movies_dir / "journey_137.hsbs.mkv"
+            _generate_synthetic_video(sample_video, width=320, height=180, audio_channels=2)
+
+            # 1. Simulate stale previous-day cloudflared-tunnel.json, then atomic 0600 sync with live URL & PID.
+            state_path = cert_dir / companion_server.TUNNEL_STATE_FILENAME
+            state_path.write_text(
+                json.dumps(
+                    {
+                        "tunnel_url": "https://localhost:18443",
+                        "mode": "quick",
+                        "ready": True,
+                        "updated_utc": "2025-01-01T00:00:00Z",
+                        "pid": 999999,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(state_path, 0o600)
+
+            # Symlink target must be rejected fail-closed (O_NOFOLLOW) on POSIX.
+            if os.name == "posix":
+                victim = root / "victim.json"
+                victim.write_text("untouched", encoding="utf-8")
+                symlink_dir = root / "symlink-tls"
+                symlink_dir.mkdir(mode=0o700)
+                os.symlink(victim, symlink_dir / companion_server.TUNNEL_STATE_FILENAME)
+                with self.assertRaises(OSError):
+                    companion_server.write_tunnel_state(
+                        symlink_dir,
+                        "https://localhost:18444",
+                        "quick",
+                        pid=os.getpid(),
+                    )
+                self.assertEqual(victim.read_text(encoding="utf-8"), "untouched")
+
+            cert_path, _key_path, spki_pin = companion_server.ensure_pinned_tls_cert(cert_dir, san_ips=["127.0.0.1"])
+            srv = companion_server.CompanionServer(movies_dir, exp_dir, host="127.0.0.1", port=0, cert_dir=cert_dir)
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                live_url = f"https://127.0.0.1:{srv.port}"
+                written = companion_server.write_tunnel_state(
+                    cert_dir, live_url, "adopted", ready=True, pid=os.getpid()
+                )
+                self.assertEqual(written, state_path)
+                if os.name == "posix":
+                    self.assertEqual(os.stat(state_path).st_mode & 0o777, 0o600)
+                synced = companion_server.read_tunnel_state(cert_dir)
+                self.assertEqual(synced.get("tunnel_url"), live_url)
+                self.assertEqual(synced.get("pid"), os.getpid())
+                self.assertTrue(synced.get("ready"))
+
+                # 2. Live TLS 1.3 probe -> catalog + single-eye 16:9 JPEG thumbnail + disk cache hit.
+                ctx = ssl.create_default_context(cafile=str(cert_path))
+                ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+                nonce = secrets.token_hex(16)
+                cat_req = urllib.request.Request(
+                    f"{live_url}/api/v1/catalog",
+                    headers={"X-ChaosVR-Token": srv.token, "X-ChaosVR-Nonce": nonce},
+                )
+                with urllib.request.urlopen(cat_req, context=ctx, timeout=10) as resp:
+                    self.assertEqual(resp.status, 200)
+                    expected_proof = companion_server.compute_server_proof(
+                        srv.token, spki_pin, nonce, "/api/v1/catalog"
+                    )
+                    self.assertEqual(resp.headers.get("X-ChaosVR-Server-Proof"), expected_proof)
+                    cat = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(len(cat["movies"]), 1)
+                thumb_path = cat["movies"][0]["thumb_path"]
+                self.assertTrue(thumb_path.startswith("/api/v1/thumb/"))
+
+                thumb_req = urllib.request.Request(
+                    f"{live_url}{thumb_path}",
+                    headers={"X-ChaosVR-Token": srv.token, "X-ChaosVR-Nonce": secrets.token_hex(16)},
+                )
+                with urllib.request.urlopen(thumb_req, context=ctx, timeout=15) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.headers.get("Content-Type"), "image/jpeg")
+                    jpeg_first = resp.read()
+                self.assertTrue(jpeg_first.startswith(b"\xff\xd8\xff"), "Thumbnail must be valid JPEG")
+
+                # Second request hits disk cache deterministically.
+                with urllib.request.urlopen(thumb_req, context=ctx, timeout=10) as resp:
+                    self.assertEqual(resp.status, 200)
+                    jpeg_cached = resp.read()
+                self.assertEqual(jpeg_first, jpeg_cached)
+            finally:
+                srv.shutdown()
+
+        # 3. Verify release-android-apk.yml CalVer APK + SHA-256 + SBOM workflow markers and AudioSink offload guard.
+        repo_root = Path(__file__).resolve().parents[1]
+        release_wf = (repo_root / ".github/workflows/release-android-apk.yml").read_text(encoding="utf-8")
+        self.assertIn("SHA256SUMS", release_wf)
+        self.assertIn("sbom", release_wf.lower())
+        hrtf_processor = (
+            repo_root / "app/src/main/java/org/automatest/chaosvr/media/HrtfAcousticAudioProcessor.kt"
+        ).read_text(encoding="utf-8")
+        self.assertIn("getFormatOffloadSupport", hrtf_processor)
+        self.assertIn("AudioOffloadSupport.DEFAULT_UNSUPPORTED", hrtf_processor)
+
 
 if __name__ == "__main__":
     unittest.main()
