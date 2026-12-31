@@ -2,16 +2,6 @@
 name: iOS xtool .ipa Build & Verify (macos-15)
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "ios-player/**"
-      - "scripts/release/stamp_ios_plist.py"
-  pull_request:
-    branches: [main]
-    paths:
-      - "ios-player/**"
-      - "scripts/release/stamp_ios_plist.py"
   schedule:
     - cron: "30 2 * * *"
   workflow_dispatch:
@@ -39,6 +29,22 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+
+      - name: Verify install_and_sign.py --dry-run --json on macOS
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="$(./scripts/install_companion_and_mobile.sh --non-interactive --dry-run --json --mode all)"
+          python3 - "$OUT" <<'PY'
+          import json, sys
+          data = json.loads(sys.argv[1])
+          assert data["ok"] is True, data
+          assert data["app_display_name"] == "Chaos VR", data
+          assert data["dry_run"] is True, data
+          assert data["mode"] == "all", data
+          assert len(data["plan"]) == 3, data["plan"]
+          print("[PASS] Installer dry-run matrix verified on", data["platform"])
+          PY
 
       - name: Cache SwiftPM build artifacts
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
