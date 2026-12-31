@@ -2,6 +2,8 @@
 package org.automatest.chaosvr.ui.caliber
 
 import java.util.concurrent.Executor
+import kotlin.math.abs
+import kotlin.math.max
 
 /**
  * Haptic feedback cues mapped by CaliberAsyncAction to Android HapticFeedbackConstants
@@ -45,17 +47,39 @@ data class CaliberAsyncActionSnapshot(
             minHeightDp >= CaliberAsyncAction.QUIET_K03_MIN_HEIGHT_DP
 }
 
+data class CaliberPressTransition(
+    val targetScale: Float,
+    val durationMs: Long,
+)
+
+data class CaliberOpticalAlignmentDelta(
+    val deltaXDp: Float,
+    val deltaYDp: Float,
+) {
+    fun isWithinTolerance(toleranceDp: Float = CaliberAsyncAction.OPTICAL_ALIGNMENT_TOLERANCE_DP): Boolean =
+        deltaXDp.isFinite() && deltaYDp.isFinite() &&
+            toleranceDp.isFinite() && toleranceDp >= 0f &&
+            abs(deltaXDp) <= toleranceDp && abs(deltaYDp) <= toleranceDp
+}
+
 /**
  * Pure-JVM Caliber v2.1 interactive async action tokens, relative freshness formatters,
  * and fail-closed secret/URL/path redaction for error banners.
  */
 object CaliberAsyncAction {
     const val PRESS_SCALE: Float = 0.97f
+    const val MIN_ENTER_SCALE: Float = 0.92f
+    const val PRESS_SCALE_DOWN_MS: Long = 70L
+    const val PRESS_SCALE_UP_MS: Long = 90L
     const val OPTICAL_ICON_SWAP_MS: Int = CaliberVrMotion.OpticalIconSwap.DURATION_MS // 180ms
     const val CONFIRM_PULSE_MS: Int = CaliberVrMotion.ConfirmPulse.DURATION_MS // 220ms
     const val SETTLED_SUCCESS_RESET_MS: Long = 1_200L
     const val QUIET_K03_MIN_HEIGHT_DP: Float = CaliberVrMotion.FittsHitTargetGuard.ANDROID_MIN_DP // 48dp
     const val FIXED_MIN_WIDTH_DP: Float = 104f
+    const val OPTICAL_ALIGNMENT_TOLERANCE_DP: Float = 1.0f
+    const val SPINNER_SIZE_DP: Float = 18f
+    const val HORIZONTAL_PADDING_DP: Float = 12f
+    const val VERTICAL_PADDING_DP: Float = 8f
 
     const val DEFAULT_IDLE_LABEL: String = "REFRESH"
     const val LOADING_LABEL: String = "SYNCING"
@@ -85,6 +109,49 @@ object CaliberAsyncAction {
 
     fun pressScaleFor(reduceMotion: Boolean): Float =
         if (reduceMotion) 1.0f else PRESS_SCALE
+
+    fun enterStartScaleFor(reduceMotion: Boolean): Float =
+        if (reduceMotion) 1.0f else MIN_ENTER_SCALE
+
+    fun resolveTouchPressTransition(isDown: Boolean, reduceMotion: Boolean): CaliberPressTransition =
+        if (isDown) {
+            CaliberPressTransition(
+                targetScale = pressScaleFor(reduceMotion),
+                durationMs = if (reduceMotion) 0L else PRESS_SCALE_DOWN_MS,
+            )
+        } else {
+            CaliberPressTransition(
+                targetScale = 1.0f,
+                durationMs = if (reduceMotion) 0L else PRESS_SCALE_UP_MS,
+            )
+        }
+
+    fun sizerLabelsFor(idleLabel: String): List<String> =
+        listOf(idleLabel, LOADING_LABEL, SUCCESS_LABEL, RETRY_LABEL).distinct()
+
+    fun reserveSizerWidthPx(phaseWidthsPx: Iterable<Int>, horizontalPaddingPx: Int): Int {
+        val pad = max(0, horizontalPaddingPx)
+        val maxContent = phaseWidthsPx.maxOfOrNull { max(0, it) } ?: 0
+        return maxContent + (pad * 2)
+    }
+
+    fun computeOpticalCenterDeltaDp(
+        containerWidthDp: Float,
+        containerHeightDp: Float,
+        childLeftDp: Float,
+        childTopDp: Float,
+        childWidthDp: Float,
+        childHeightDp: Float,
+    ): CaliberOpticalAlignmentDelta {
+        val containerCenterX = containerWidthDp / 2f
+        val containerCenterY = containerHeightDp / 2f
+        val childCenterX = childLeftDp + childWidthDp / 2f
+        val childCenterY = childTopDp + childHeightDp / 2f
+        return CaliberOpticalAlignmentDelta(
+            deltaXDp = abs(containerCenterX - childCenterX),
+            deltaYDp = abs(containerCenterY - childCenterY),
+        )
+    }
 
     fun opticalSwapDurationMs(reduceMotion: Boolean): Int =
         if (reduceMotion) CaliberVrMotion.REDUCED_MOTION_MS else OPTICAL_ICON_SWAP_MS
