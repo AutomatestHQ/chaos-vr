@@ -8,6 +8,7 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
@@ -242,9 +243,10 @@ class CaliberPullToRefreshScrollView(
 }
 
 /**
- * Quiet K03 secondary 48dp CaliberAsyncAction control with fixed min-width (CLS=0),
- * 0.97 press scale + VIRTUAL_KEY/CONFIRM/REJECT haptics, OpticalIconSwap 180ms spinner,
- * ConfirmPulse 220ms "✓ Updated", and 0ms reduced-motion support.
+ * Quiet K03 secondary 48dp CaliberAsyncAction control with invisible max-label sizers (CLS=0 across
+ * fontScale 1.0..1.5), ACTION_DOWN/UP/CANCEL 0.97 press scale + VIRTUAL_KEY/CONFIRM/REJECT haptics,
+ * OpticalIconSwap 180ms spinner (MIN_ENTER_SCALE=0.92), ConfirmPulse 220ms "✓ Updated", and 0ms
+ * reduced-motion support.
  */
 class CaliberAsyncActionButtonView(
     context: Context,
@@ -253,47 +255,117 @@ class CaliberAsyncActionButtonView(
     private val onTrigger: () -> Unit,
 ) : FrameLayout(context) {
     private val density = context.resources.displayMetrics.density
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
     private val labelView: TextView
     private val spinnerView: ProgressBar
     private var lastPhase: CaliberAsyncActionPhase = CaliberAsyncActionPhase.IDLE
     private var lastHapticSeq: Long = -1L
+    private var touchDownActive: Boolean = false
 
     init {
         contentDescription = a11yId
         isClickable = true
         isFocusable = true
-        minimumWidth = (CaliberAsyncAction.FIXED_MIN_WIDTH_DP * density).toInt()
+        stateListAnimator = null
         minimumHeight = (CaliberAsyncAction.QUIET_K03_MIN_HEIGHT_DP * density).toInt()
-        val padH = (12f * density).toInt()
-        val padV = (8f * density).toInt()
+        val padH = (CaliberAsyncAction.HORIZONTAL_PADDING_DP * density).toInt()
+        val padV = (CaliberAsyncAction.VERTICAL_PADDING_DP * density).toInt()
         setPadding(padH, padV, padH, padV)
         background = pillBg(CaliberAsyncAction.QUIET_FILL_HEX, CaliberAsyncAction.QUIET_BORDER_HEX, 1f)
 
-        labelView = TextView(context).apply {
-            text = idleLabel
-            textSize = 12.5f
-            typeface = Typeface.DEFAULT_BOLD
-            isSingleLine = true
-            fontFeatureSettings = "tnum, zero"
-            gravity = Gravity.CENTER
+        // Invisible max-label sizers reserve the widest/tallest phase box so CLS === 0 at any fontScale.
+        for (phaseLabel in CaliberAsyncAction.sizerLabelsFor(idleLabel)) {
+            addView(
+                makeActionLabel(phaseLabel).apply {
+                    visibility = INVISIBLE
+                    importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+                },
+                LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER),
+            )
+        }
+        val spinnerSizePx = (CaliberAsyncAction.SPINNER_SIZE_DP * density).toInt()
+        addView(
+            View(context).apply {
+                visibility = INVISIBLE
+                importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+            },
+            LayoutParams(spinnerSizePx, spinnerSizePx, Gravity.CENTER),
+        )
+
+        labelView = makeActionLabel(idleLabel).apply {
             setTextColor(Color.parseColor(CaliberAsyncAction.QUIET_TEXT_HEX))
+            addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+                if (v.width > 0 && v.height > 0) {
+                    v.pivotX = v.width / 2f
+                    v.pivotY = v.height / 2f
+                }
+            }
         }
         spinnerView = ProgressBar(context, null, android.R.attr.progressBarStyleSmall).apply {
             isIndeterminate = true
             indeterminateTintList = ColorStateList.valueOf(Color.parseColor(CaliberAsyncAction.SUCCESS_ACCENT_HEX))
             visibility = GONE
+            addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+                if (v.width > 0 && v.height > 0) {
+                    v.pivotX = v.width / 2f
+                    v.pivotY = v.height / 2f
+                }
+            }
         }
         addView(labelView, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER))
-        addView(
-            spinnerView,
-            LayoutParams((18f * density).toInt(), (18f * density).toInt(), Gravity.CENTER),
-        )
+        addView(spinnerView, LayoutParams(spinnerSizePx, spinnerSizePx, Gravity.CENTER))
 
         setOnClickListener {
-            val reduceMotion = !ValueAnimator.areAnimatorsEnabled()
-            applyPressScale(CaliberAsyncAction.pressScaleFor(reduceMotion), reduceMotion)
             onTrigger()
         }
+        setOnTouchListener { view, event ->
+            val reduceMotion = !ValueAnimator.areAnimatorsEnabled()
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    if (!view.isEnabled) return@setOnTouchListener false
+                    touchDownActive = true
+                    view.isPressed = true
+                    applyPressScale(isDown = true, reduceMotion = reduceMotion)
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (touchDownActive && !isPointInsideWithSlop(event.x, event.y, view.width, view.height)) {
+                        touchDownActive = false
+                        view.isPressed = false
+                        applyPressScale(isDown = false, reduceMotion = reduceMotion)
+                    }
+                    touchDownActive
+                }
+                MotionEvent.ACTION_UP -> {
+                    val shouldClick = touchDownActive && view.isEnabled &&
+                        isPointInsideWithSlop(event.x, event.y, view.width, view.height)
+                    touchDownActive = false
+                    view.isPressed = false
+                    applyPressScale(isDown = false, reduceMotion = reduceMotion)
+                    if (shouldClick) {
+                        view.performClick()
+                    }
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    touchDownActive = false
+                    view.isPressed = false
+                    applyPressScale(isDown = false, reduceMotion = reduceMotion)
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
+    override fun performClick(): Boolean {
+        return super.performClick()
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        pivotX = w / 2f
+        pivotY = h / 2f
     }
 
     fun render(snapshot: CaliberAsyncActionSnapshot, emitHaptic: Boolean = true) {
@@ -307,6 +379,9 @@ class CaliberAsyncActionButtonView(
 
         when (snapshot.phase) {
             CaliberAsyncActionPhase.IDLE -> {
+                animate().cancel()
+                scaleX = 1f
+                scaleY = 1f
                 labelView.animate().cancel()
                 spinnerView.animate().cancel()
                 isEnabled = true
@@ -321,6 +396,11 @@ class CaliberAsyncActionButtonView(
                 background = pillBg(CaliberAsyncAction.QUIET_FILL_HEX, CaliberAsyncAction.QUIET_BORDER_HEX, 1f)
             }
             CaliberAsyncActionPhase.LOADING -> {
+                animate().cancel()
+                touchDownActive = false
+                isPressed = false
+                scaleX = 1f
+                scaleY = 1f
                 isEnabled = false
                 alpha = 0.92f
                 background = pillBg(CaliberAsyncAction.QUIET_ACTIVE_FILL_HEX, CaliberAsyncAction.QUIET_BORDER_HEX, 1f)
@@ -346,6 +426,9 @@ class CaliberAsyncActionButtonView(
                 }
             }
             CaliberAsyncActionPhase.ERROR -> {
+                animate().cancel()
+                scaleX = 1f
+                scaleY = 1f
                 labelView.animate().cancel()
                 spinnerView.animate().cancel()
                 isEnabled = true
@@ -386,21 +469,40 @@ class CaliberAsyncActionButtonView(
         }
     }
 
-    private fun applyPressScale(scale: Float, reduceMotion: Boolean) {
+    private fun makeActionLabel(textValue: String): TextView = TextView(context).apply {
+        text = textValue
+        textSize = 12.5f
+        typeface = Typeface.DEFAULT_BOLD
+        isSingleLine = true
+        ellipsize = TextUtils.TruncateAt.END
+        includeFontPadding = false
+        fontFeatureSettings = "tnum, zero"
+        gravity = Gravity.CENTER
+    }
+
+    private fun isPointInsideWithSlop(x: Float, y: Float, w: Int, h: Int): Boolean =
+        x >= -touchSlop && y >= -touchSlop && x <= w + touchSlop && y <= h + touchSlop
+
+    private fun ensureCenterPivot(target: View = this) {
+        if (target.width > 0 && target.height > 0) {
+            target.pivotX = target.width / 2f
+            target.pivotY = target.height / 2f
+        }
+    }
+
+    private fun applyPressScale(isDown: Boolean, reduceMotion: Boolean) {
+        val transition = CaliberAsyncAction.resolveTouchPressTransition(isDown = isDown, reduceMotion = reduceMotion)
+        ensureCenterPivot(this)
         animate().cancel()
-        if (reduceMotion || scale >= 1f) {
-            scaleX = 1f
-            scaleY = 1f
+        if (transition.durationMs <= 0L) {
+            scaleX = transition.targetScale
+            scaleY = transition.targetScale
             return
         }
         animate()
-            .scaleX(scale)
-            .scaleY(scale)
-            .setDuration(70L)
-            .withEndAction {
-                if (!isAttachedToWindow) return@withEndAction
-                animate().scaleX(1f).scaleY(1f).setDuration(90L).start()
-            }
+            .scaleX(transition.targetScale)
+            .scaleY(transition.targetScale)
+            .setDuration(transition.durationMs)
             .start()
     }
 
@@ -409,14 +511,16 @@ class CaliberAsyncActionButtonView(
         showView.animate().cancel()
         hideView.visibility = GONE
         showView.visibility = VISIBLE
+        showView.resetPivot()
         if (durationMs <= 0) {
             showView.scaleX = 1f
             showView.scaleY = 1f
             showView.alpha = 1f
             return
         }
-        showView.scaleX = 0.88f
-        showView.scaleY = 0.88f
+        val enterScale = CaliberAsyncAction.enterStartScaleFor(reduceMotion = false)
+        showView.scaleX = enterScale
+        showView.scaleY = enterScale
         showView.alpha = 0.72f
         showView.animate()
             .scaleX(1f)
@@ -427,6 +531,7 @@ class CaliberAsyncActionButtonView(
     }
 
     private fun playConfirmPulse(durationMs: Int, reduceMotion: Boolean) {
+        ensureCenterPivot(this)
         animate().cancel()
         if (reduceMotion || durationMs <= 0) {
             scaleX = 1f
@@ -452,7 +557,11 @@ class CaliberAsyncActionButtonView(
     }
 
     override fun onDetachedFromWindow() {
+        touchDownActive = false
+        isPressed = false
         animate().cancel()
+        scaleX = 1f
+        scaleY = 1f
         labelView.animate().cancel()
         spinnerView.animate().cancel()
         super.onDetachedFromWindow()

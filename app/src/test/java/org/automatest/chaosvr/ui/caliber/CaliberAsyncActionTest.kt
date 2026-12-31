@@ -305,6 +305,7 @@ class CaliberAsyncActionTest {
         val mainActivity = File(repoRoot, "app/src/main/java/org/automatest/chaosvr/MainActivity.kt").readText()
         val hubOverlay = File(repoRoot, "app/src/main/java/org/automatest/chaosvr/ui/KidHubOverlay.kt").readText()
         val ptrView = File(repoRoot, "app/src/main/java/org/automatest/chaosvr/ui/CaliberPullToRefreshView.kt").readText()
+        val caliberVrKit = File(repoRoot, "ios-player/ChaosVR/UI/Caliber/CaliberVrKit.swift").readText()
         val iosApp = File(repoRoot, "ios-player/Sources/ChaosVRApp/ChaosVRApp.swift").readText()
 
         assertTrue(mainActivity.contains("CaliberAsyncActionController"))
@@ -317,8 +318,197 @@ class CaliberAsyncActionTest {
         assertTrue(ptrView.contains("HapticFeedbackConstants.CONFIRM"))
         assertTrue(ptrView.contains("HapticFeedbackConstants.REJECT"))
         assertTrue(ptrView.contains("activePointerId"))
+        assertTrue(caliberVrKit.contains("CaliberPressScaleButtonStyle"))
         assertTrue(iosApp.contains(".refreshable"))
         assertTrue(iosApp.contains("CaliberRefreshButton"))
         assertTrue(iosApp.contains("TimelineView(.periodic"))
+    }
+
+    @Test
+    fun caliber131MotionPivotEnterScaleSizerClsZeroAndOpticalAlignmentContractsHold() {
+        // 1. Touch-down press scale (0.97f) / release (1.0f) and 0ms reduced motion
+        assertEquals(0.97f, CaliberAsyncAction.PRESS_SCALE, 0.0001f)
+        val downNormal = CaliberAsyncAction.resolveTouchPressTransition(isDown = true, reduceMotion = false)
+        val upNormal = CaliberAsyncAction.resolveTouchPressTransition(isDown = false, reduceMotion = false)
+        val downReduced = CaliberAsyncAction.resolveTouchPressTransition(isDown = true, reduceMotion = true)
+        val upReduced = CaliberAsyncAction.resolveTouchPressTransition(isDown = false, reduceMotion = true)
+        assertEquals(0.97f, downNormal.targetScale, 0.0001f)
+        assertEquals(70L, downNormal.durationMs)
+        assertEquals(1.0f, upNormal.targetScale, 0.0001f)
+        assertEquals(90L, upNormal.durationMs)
+        assertEquals(1.0f, downReduced.targetScale, 0.0001f)
+        assertEquals(0L, downReduced.durationMs)
+        assertEquals(1.0f, upReduced.targetScale, 0.0001f)
+        assertEquals(0L, upReduced.durationMs)
+
+        // 2. MIN_ENTER_SCALE == 0.92f (never 0.88f) and 1.0f under reduced motion
+        assertEquals(0.92f, CaliberAsyncAction.MIN_ENTER_SCALE, 0.0001f)
+        assertEquals(0.92f, CaliberAsyncAction.enterStartScaleFor(reduceMotion = false), 0.0001f)
+        assertEquals(1.0f, CaliberAsyncAction.enterStartScaleFor(reduceMotion = true), 0.0001f)
+
+        // 3. Pre-reserved sizer width yields 0px growth across IDLE -> LOADING -> SUCCESS -> ERROR -> IDLE
+        // at both fontScale 1.0 and 1.5 (including when scaled label exceeds legacy static 104dp).
+        val labelsDefault = CaliberAsyncAction.sizerLabelsFor(CaliberAsyncAction.DEFAULT_IDLE_LABEL)
+        assertEquals(listOf("REFRESH", "SYNCING", "✓ Updated", "RETRY"), labelsDefault)
+        val labelsCustom = CaliberAsyncAction.sizerLabelsFor("RESCAN")
+        assertEquals(listOf("RESCAN", "SYNCING", "✓ Updated", "RETRY"), labelsCustom)
+        val labelsDeduped = CaliberAsyncAction.sizerLabelsFor("RETRY")
+        assertEquals(listOf("RETRY", "SYNCING", "✓ Updated"), labelsDeduped)
+
+        val density = 2f
+        val padPx = (CaliberAsyncAction.HORIZONTAL_PADDING_DP * density).toInt()
+        val spinnerPx = (CaliberAsyncAction.SPINNER_SIZE_DP * density).toInt()
+        for (fontScale in listOf(1.0f, 1.5f)) {
+            val basePhaseWidths = mapOf(
+                CaliberAsyncActionPhase.IDLE to (64f * fontScale * density).toInt(),
+                CaliberAsyncActionPhase.LOADING to spinnerPx,
+                CaliberAsyncActionPhase.SUCCESS to (86f * fontScale * density).toInt(),
+                CaliberAsyncActionPhase.ERROR to (48f * fontScale * density).toInt(),
+            )
+            val reserved = CaliberAsyncAction.reserveSizerWidthPx(basePhaseWidths.values, padPx)
+            val sequence = listOf(
+                CaliberAsyncActionPhase.IDLE,
+                CaliberAsyncActionPhase.LOADING,
+                CaliberAsyncActionPhase.SUCCESS,
+                CaliberAsyncActionPhase.ERROR,
+                CaliberAsyncActionPhase.IDLE,
+            )
+            var previousWidth = reserved
+            for (phase in sequence) {
+                val contentW = basePhaseWidths.getValue(phase)
+                val renderedWidth = maxOf(reserved, contentW + padPx * 2)
+                assertEquals(
+                    "CLS > 0 detected for phase=$phase at fontScale=$fontScale",
+                    0,
+                    renderedWidth - previousWidth,
+                )
+                previousWidth = renderedWidth
+            }
+            if (fontScale == 1.5f) {
+                assertTrue(
+                    "Expected fontScale=1.5 sizer ($reserved px) to exceed static 104dp (${(104f * density).toInt()} px)",
+                    reserved > (104f * density).toInt(),
+                )
+            }
+        }
+
+        // 4. Optical alignment contract: <= 1dp horizontal/vertical center delta
+        val centeredLabel = CaliberAsyncAction.computeOpticalCenterDeltaDp(
+            containerWidthDp = 110f,
+            containerHeightDp = 48f,
+            childLeftDp = 12f,
+            childTopDp = 16f,
+            childWidthDp = 86f,
+            childHeightDp = 16f,
+        )
+        assertTrue(centeredLabel.isWithinTolerance())
+        assertEquals(0f, centeredLabel.deltaXDp, 0.0001f)
+        assertEquals(0f, centeredLabel.deltaYDp, 0.0001f)
+
+        val centeredSpinner = CaliberAsyncAction.computeOpticalCenterDeltaDp(
+            containerWidthDp = 110f,
+            containerHeightDp = 48f,
+            childLeftDp = 46f,
+            childTopDp = 15f,
+            childWidthDp = 18f,
+            childHeightDp = 18f,
+        )
+        assertTrue(centeredSpinner.isWithinTolerance())
+
+        val drifted = CaliberAsyncAction.computeOpticalCenterDeltaDp(
+            containerWidthDp = 110f,
+            containerHeightDp = 48f,
+            childLeftDp = 14f,
+            childTopDp = 16f,
+            childWidthDp = 86f,
+            childHeightDp = 16f,
+        )
+        assertFalse(drifted.isWithinTolerance())
+
+        // Direct delta tolerance checks reject NaN, negative tolerance, and signed outliers
+        assertTrue(CaliberOpticalAlignmentDelta(-0.75f, -1.0f).isWithinTolerance())
+        assertFalse(CaliberOpticalAlignmentDelta(-1.1f, 0f).isWithinTolerance())
+        assertFalse(CaliberOpticalAlignmentDelta(0f, -1.1f).isWithinTolerance())
+        assertFalse(CaliberOpticalAlignmentDelta(Float.NaN, 0f).isWithinTolerance())
+        assertFalse(CaliberOpticalAlignmentDelta(0f, 0f).isWithinTolerance(toleranceDp = -0.1f))
+
+        // 5. Contrast & palette guards
+        assertTrue(CaliberVrTokens.isValidPrimaryCtaContrast("#3C8527", "#FFFFFF"))
+        assertFalse(CaliberVrTokens.isValidPrimaryCtaContrast("#3C8527", "#4ADE32"))
+        assertEquals("#4ADE32", CaliberAsyncAction.SUCCESS_ACCENT_HEX)
+        assertEquals("#1E293B", CaliberAsyncAction.QUIET_ACTIVE_FILL_HEX)
+        assertEquals("#162033", CaliberAsyncAction.QUIET_FILL_HEX)
+        assertEquals("#64748B", CaliberAsyncAction.QUIET_BORDER_HEX)
+
+        // 6. Android & iOS view wiring assertions for #131
+        val repoRoot = listOf(File("."), File(".."))
+            .map { it.canonicalFile }
+            .first { File(it, "app/src/main/java/org/automatest/chaosvr/MainActivity.kt").isFile }
+        val ptrView = File(repoRoot, "app/src/main/java/org/automatest/chaosvr/ui/CaliberPullToRefreshView.kt").readText()
+        val actionBtnSrc = ptrView.substringAfter("class CaliberAsyncActionButtonView")
+        assertTrue(actionBtnSrc.contains("stateListAnimator = null"))
+        assertTrue(actionBtnSrc.contains("pivotX = w / 2f"))
+        assertTrue(actionBtnSrc.contains("pivotY = h / 2f"))
+        assertTrue(actionBtnSrc.contains("setOnTouchListener"))
+        assertTrue(actionBtnSrc.contains("MotionEvent.ACTION_DOWN"))
+        assertTrue(actionBtnSrc.contains("MotionEvent.ACTION_UP"))
+        assertTrue(actionBtnSrc.contains("MotionEvent.ACTION_CANCEL"))
+        assertTrue(actionBtnSrc.contains("view.performClick()"))
+        assertTrue(actionBtnSrc.contains("override fun performClick()"))
+        assertTrue(actionBtnSrc.contains("CaliberAsyncAction.enterStartScaleFor"))
+        assertTrue(actionBtnSrc.contains("CaliberAsyncAction.sizerLabelsFor"))
+        assertTrue(actionBtnSrc.contains("TextUtils.TruncateAt.END"))
+        assertTrue(actionBtnSrc.contains("includeFontPadding = false"))
+        assertTrue(actionBtnSrc.contains("visibility = INVISIBLE"))
+        assertTrue(actionBtnSrc.contains("showView.resetPivot()"))
+        assertTrue(actionBtnSrc.contains("addOnLayoutChangeListener"))
+        val swapViewsSrc = actionBtnSrc.substringAfter("private fun swapViews(").substringBefore("private fun playConfirmPulse(")
+        assertFalse("swapViews must not freeze pre-layout explicit pivot", swapViewsSrc.contains("ensureCenterPivot"))
+        val renderIdleSrc = actionBtnSrc.substringAfter("CaliberAsyncActionPhase.IDLE -> {").substringBefore("CaliberAsyncActionPhase.LOADING -> {")
+        assertTrue(renderIdleSrc.contains("animate().cancel()"))
+        assertTrue(renderIdleSrc.contains("scaleX = 1f"))
+        assertTrue(renderIdleSrc.contains("scaleY = 1f"))
+        val renderLoadingSrc = actionBtnSrc.substringAfter("CaliberAsyncActionPhase.LOADING -> {").substringBefore("CaliberAsyncActionPhase.SUCCESS -> {")
+        assertTrue(renderLoadingSrc.contains("animate().cancel()"))
+        assertTrue(renderLoadingSrc.contains("touchDownActive = false"))
+        assertTrue(renderLoadingSrc.contains("isPressed = false"))
+        assertTrue(renderLoadingSrc.contains("scaleX = 1f"))
+        assertTrue(renderLoadingSrc.contains("scaleY = 1f"))
+        val renderErrorSrc = actionBtnSrc.substringAfter("CaliberAsyncActionPhase.ERROR -> {").substringBefore("private fun emitHaptic(")
+        assertTrue(renderErrorSrc.contains("animate().cancel()"))
+        assertTrue(renderErrorSrc.contains("scaleX = 1f"))
+        assertTrue(renderErrorSrc.contains("scaleY = 1f"))
+        assertFalse("swapViews must never use legacy 0.88f enter scale", actionBtnSrc.contains("0.88f"))
+        assertFalse("static 104dp minimumWidth must be replaced by dynamic sizers", actionBtnSrc.contains("FIXED_MIN_WIDTH_DP"))
+        val clickListenerBlock = actionBtnSrc.substringAfter("setOnClickListener {").substringBefore("}")
+        assertFalse("onClickListener must not trigger post-release applyPressScale", clickListenerBlock.contains("applyPressScale"))
+
+        val swiftSrc = File(repoRoot, "ios-player/ChaosVR/UI/Caliber/CaliberVrKit.swift").readText()
+        val pressStyleSrc = swiftSrc.substringAfter("public struct CaliberPressScaleButtonStyle: ButtonStyle").substringBefore("public struct CaliberActionButton: View")
+        assertTrue(pressStyleSrc.contains("configuration.isPressed"))
+        assertTrue(pressStyleSrc.contains("anchor: .center"))
+        assertTrue(pressStyleSrc.contains("@Environment(\\.accessibilityReduceMotion) private var envReduceMotion"))
+        assertTrue(pressStyleSrc.contains("reduceMotion || envReduceMotion"))
+        assertTrue(swiftSrc.contains("public static let minEnterScale: CGFloat = 0.92"))
+        assertTrue(swiftSrc.contains("public static func sizerLabels(idleLabel: String) -> [String]"))
+        val refreshBtnSrc = swiftSrc.substringAfter("public struct CaliberRefreshButton: View")
+        assertTrue(refreshBtnSrc.contains("CaliberPressScaleButtonStyle("))
+        assertTrue(refreshBtnSrc.contains("CaliberAsyncActionTokens.sizerLabels"))
+        assertTrue(refreshBtnSrc.contains(".controlSize(.small)"))
+        assertTrue(refreshBtnSrc.contains("width: CaliberAsyncActionTokens.spinnerSizePt"))
+        assertTrue(refreshBtnSrc.contains("height: CaliberAsyncActionTokens.spinnerSizePt"))
+        assertTrue(refreshBtnSrc.contains(".hidden()"))
+        assertTrue(refreshBtnSrc.contains(".accessibilityHidden(true)"))
+        assertTrue(refreshBtnSrc.contains(".lineLimit(1)"))
+        assertTrue(refreshBtnSrc.contains(".truncationMode(.tail)"))
+        assertFalse(refreshBtnSrc.contains("minWidth: CaliberAsyncActionTokens.fixedMinWidthPt"))
+        assertFalse(refreshBtnSrc.contains("pressTask"))
+        assertFalse(swiftSrc.contains("#" + "005596"))
+        val actionBtnSwift = swiftSrc.substringAfter("public struct CaliberActionButton: View").substringBefore("public struct CaliberCloseButton: View")
+        assertTrue(actionBtnSwift.contains("CaliberPressScaleButtonStyle("))
+        assertFalse(actionBtnSwift.contains("pulseTask"))
+        val closeBtnSwift = swiftSrc.substringAfter("public struct CaliberCloseButton: View").substringBefore("public struct CaliberCalmPill: View")
+        assertTrue(closeBtnSwift.contains("CaliberPressScaleButtonStyle("))
+        assertFalse(closeBtnSwift.contains("pulseTask"))
     }
 }

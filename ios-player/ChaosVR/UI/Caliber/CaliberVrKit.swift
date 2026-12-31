@@ -354,11 +354,46 @@ public struct CaliberSquircleBadge: View {
     }
 }
 
+/// Press-down scale style bound directly to configuration.isPressed (0ms under Reduce Motion).
+public struct CaliberPressScaleButtonStyle: ButtonStyle {
+    public let pressedScale: CGFloat
+    public let reduceMotion: Bool
+
+    public init(pressedScale: CGFloat = CaliberAsyncActionTokens.pressScale, reduceMotion: Bool = false) {
+        self.pressedScale = pressedScale
+        self.reduceMotion = reduceMotion
+    }
+
+    public func makeBody(configuration: Configuration) -> some View {
+        PressScaleBody(
+            label: configuration.label,
+            isPressed: configuration.isPressed,
+            pressedScale: pressedScale,
+            reduceMotion: reduceMotion
+        )
+    }
+
+    private struct PressScaleBody<Label: View>: View {
+        @Environment(\.accessibilityReduceMotion) private var envReduceMotion
+        let label: Label
+        let isPressed: Bool
+        let pressedScale: CGFloat
+        let reduceMotion: Bool
+
+        var body: some View {
+            let effectiveReduceMotion = reduceMotion || envReduceMotion || CaliberVrMotion.reduceMotionEnabled
+            let targetScale = (isPressed && !effectiveReduceMotion) ? pressedScale : 1.0
+            let anim: Animation? = effectiveReduceMotion ? nil : CaliberVrMotion.confirmPulseAnimation(reduceMotion: false)
+            label
+                .scaleEffect(targetScale, anchor: .center)
+                .animation(anim, value: isPressed)
+        }
+    }
+}
+
 public struct CaliberActionButton: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var accessibilityReduceMotion
-    @State private var isPulsing: Bool = false
-    @State private var pulseTask: Task<Void, Never>?
     public let title: String
     public let state: CaliberComponentState
     public let isPrimaryCta: Bool
@@ -376,53 +411,35 @@ public struct CaliberActionButton: View {
     }
     public var body: some View {
         let reduceMotion = accessibilityReduceMotion || CaliberVrMotion.reduceMotionEnabled
-        let pulseAnim = CaliberVrMotion.confirmPulseAnimation(reduceMotion: reduceMotion)
         let usePrimaryFill = isPrimaryCta && state != .error && state != .disabled
-        Button(action: {
-            pulseTask?.cancel()
-            if !reduceMotion {
-                isPulsing = true
-                let resetDelayNs = UInt64(CaliberVrMotion.confirmPulseDurationMs(reduceMotion: false)) * 500_000
-                pulseTask = Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: resetDelayNs)
-                    guard !Task.isCancelled else { return }
-                    isPulsing = false
-                }
-            } else {
-                isPulsing = false
-            }
-            action()
-        }) {
+        Button(action: action) {
             Text(title)
                 .font(.subheadline.weight(.semibold))
                 .padding(.horizontal, 16)
                 .frame(minWidth: CaliberVrTokens.iosMinHitTargetPt, minHeight: CaliberVrTokens.iosMinHitTargetPt)
                 .contentShape(Rectangle())
+                .caliberStateChrome(
+                    .actionButton,
+                    state: state,
+                    darkTheme: colorScheme == .dark,
+                    cornerRadius: 12,
+                    overrideFillHex: usePrimaryFill ? CaliberVrTokens.primaryCtaFillHex : nil,
+                    overrideTextHex: usePrimaryFill ? CaliberVrTokens.primaryCtaTextHex : nil
+                )
         }
-        .buttonStyle(.plain)
-        .caliberStateChrome(
-            .actionButton,
-            state: state,
-            darkTheme: colorScheme == .dark,
-            cornerRadius: 12,
-            overrideFillHex: usePrimaryFill ? CaliberVrTokens.primaryCtaFillHex : nil,
-            overrideTextHex: usePrimaryFill ? CaliberVrTokens.primaryCtaTextHex : nil
+        .buttonStyle(
+            CaliberPressScaleButtonStyle(
+                pressedScale: CaliberVrMotion.confirmPulseScale(pressed: true, reduceMotion: reduceMotion),
+                reduceMotion: reduceMotion
+            )
         )
-        .scaleEffect(CaliberVrMotion.confirmPulseScale(pressed: isPulsing, reduceMotion: reduceMotion))
-        .animation(pulseAnim, value: isPulsing)
-        .onDisappear {
-            pulseTask?.cancel()
-            pulseTask = nil
-            isPulsing = false
-        }
+        .disabled(state == .disabled || state == .loading)
     }
 }
 
 /// Explicit 48pt x 48pt Caliber v2.1 dismiss button (SC 1.4.11 #64748B border, ✕ glyph, ConfirmPulse).
 public struct CaliberCloseButton: View {
     @Environment(\.accessibilityReduceMotion) private var accessibilityReduceMotion
-    @State private var isPulsing: Bool = false
-    @State private var pulseTask: Task<Void, Never>?
     public let accessibilityLabelText: String
     public let action: () -> Void
 
@@ -434,21 +451,7 @@ public struct CaliberCloseButton: View {
     public var body: some View {
         let reduceMotion = accessibilityReduceMotion || CaliberVrMotion.reduceMotionEnabled
         let shape = RoundedRectangle(cornerRadius: 24, style: .continuous)
-        Button(action: {
-            pulseTask?.cancel()
-            if !reduceMotion {
-                isPulsing = true
-                let resetDelayNs = UInt64(CaliberVrMotion.confirmPulseDurationMs(reduceMotion: false)) * 500_000
-                pulseTask = Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: resetDelayNs)
-                    guard !Task.isCancelled else { return }
-                    isPulsing = false
-                }
-            } else {
-                isPulsing = false
-            }
-            action()
-        }) {
+        Button(action: action) {
             Text("✕")
                 .font(.headline.weight(.bold))
                 .foregroundStyle(Color(caliberHex: CaliberVrTokens.primaryCtaTextHex))
@@ -457,15 +460,13 @@ public struct CaliberCloseButton: View {
                 .overlay(shape.stroke(Color(caliberHex: CaliberVrTokens.borderInteractiveHex), lineWidth: 1.5))
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .scaleEffect(CaliberVrMotion.confirmPulseScale(pressed: isPulsing, reduceMotion: reduceMotion))
-        .animation(CaliberVrMotion.confirmPulseAnimation(reduceMotion: reduceMotion), value: isPulsing)
+        .buttonStyle(
+            CaliberPressScaleButtonStyle(
+                pressedScale: CaliberVrMotion.confirmPulseScale(pressed: true, reduceMotion: reduceMotion),
+                reduceMotion: reduceMotion
+            )
+        )
         .accessibilityLabel(accessibilityLabelText)
-        .onDisappear {
-            pulseTask?.cancel()
-            pulseTask = nil
-            isPulsing = false
-        }
     }
 }
 
@@ -709,11 +710,14 @@ public enum CaliberHapticCue: String, Equatable, Sendable {
 public enum CaliberAsyncActionTokens {
     public static let reducedMotionMs: Int = 0
     public static let pressScale: CGFloat = 0.97
+    public static let minEnterScale: CGFloat = 0.92
     public static let opticalIconSwapMs: Int = 180
     public static let confirmPulseMs: Int = 220
     public static let settledSuccessResetMs: Int = 1_200
     public static let fixedMinWidthPt: CGFloat = 108.0
     public static let quietMinHeightPt: CGFloat = CaliberVrTokens.iosMinHitTargetPt
+    public static let spinnerSizePt: CGFloat = 18.0
+    public static let opticalAlignmentTolerancePt: CGFloat = 1.0
     public static let defaultIdleLabel = "Refresh"
     public static let loadingLabel = "Syncing"
     public static let successLabel = "✓ Updated"
@@ -721,6 +725,18 @@ public enum CaliberAsyncActionTokens {
 
     public static func pressScale(reduceMotion: Bool) -> CGFloat {
         reduceMotion ? 1.0 : pressScale
+    }
+
+    public static func enterStartScale(reduceMotion: Bool) -> CGFloat {
+        reduceMotion ? 1.0 : minEnterScale
+    }
+
+    public static func sizerLabels(idleLabel: String) -> [String] {
+        var result: [String] = []
+        for candidate in [idleLabel, loadingLabel, successLabel, retryLabel] where !result.contains(candidate) {
+            result.append(candidate)
+        }
+        return result
     }
 
     public static func opticalSwapDurationMs(reduceMotion: Bool) -> Int {
@@ -924,13 +940,12 @@ public final class CaliberAsyncActionController: ObservableObject {
     }
 }
 
-/// Quiet K03 secondary 48pt refresh button with fixed min-width (CLS=0), Voxel Emerald spinner,
-/// OpticalIconSwap 180ms, ConfirmPulse 220ms "✓ Updated", and 0ms reduced motion.
+/// Quiet K03 secondary 48pt refresh button with invisible max-label ZStack sizers (CLS=0 across
+/// Dynamic Type), Voxel Emerald spinner, press-bound 0.97 ButtonStyle, OpticalIconSwap 180ms
+/// (minEnterScale=0.92), and 0ms reduced motion.
 public struct CaliberRefreshButton: View {
     @Environment(\.accessibilityReduceMotion) private var accessibilityReduceMotion
     @ObservedObject private var controller: CaliberAsyncActionController
-    @State private var isPressedScale: Bool = false
-    @State private var pressTask: Task<Void, Never>?
     private let action: () -> Void
 
     public init(controller: CaliberAsyncActionController, action: @escaping () -> Void) {
@@ -960,61 +975,60 @@ public struct CaliberRefreshButton: View {
             : CaliberVrTokens.primaryCtaTextHex
         let swapMs = CaliberAsyncActionTokens.opticalSwapDurationMs(reduceMotion: reduceMotion)
         let swapAnim: Animation? = swapMs > 0 ? .easeInOut(duration: Double(swapMs) / 1000.0) : nil
+        let enterScale = CaliberAsyncActionTokens.enterStartScale(reduceMotion: reduceMotion)
+        let enterTransition: AnyTransition = reduceMotion
+            ? .identity
+            : .opacity.combined(with: .scale(scale: enterScale, anchor: .center))
 
-        Button(action: {
-            pressTask?.cancel()
-            if !reduceMotion {
-                isPressedScale = true
-                let resetNs = UInt64(CaliberAsyncActionTokens.confirmPulseDurationMs(reduceMotion: false)) * 500_000
-                pressTask = Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: resetNs)
-                    guard !Task.isCancelled else { return }
-                    isPressedScale = false
+        Button(action: action) {
+            ZStack(alignment: .center) {
+                // Invisible max-label sizers reserve the widest/tallest phase across Dynamic Type (CLS=0).
+                ForEach(CaliberAsyncActionTokens.sizerLabels(idleLabel: controller.idleLabel), id: \.self) { label in
+                    Text(label)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .monospacedDigit()
+                        .hidden()
+                        .accessibilityHidden(true)
                 }
-            }
-            action()
-        }) {
-            ZStack {
+                Color.clear
+                    .frame(width: CaliberAsyncActionTokens.spinnerSizePt, height: CaliberAsyncActionTokens.spinnerSizePt)
+                    .accessibilityHidden(true)
+
                 if controller.phase == .loading {
                     ProgressView()
+                        .controlSize(.small)
+                        .frame(
+                            width: CaliberAsyncActionTokens.spinnerSizePt,
+                            height: CaliberAsyncActionTokens.spinnerSizePt
+                        )
                         .tint(Color(caliberHex: CaliberVrTokens.emeraldDarkHex))
                         .accessibilityLabel("Syncing")
+                        .transition(enterTransition)
                 } else {
                     Text(controller.currentLabel)
                         .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                         .monospacedDigit()
                         .foregroundStyle(Color(caliberHex: textHex))
+                        .transition(enterTransition)
                 }
             }
             .padding(.horizontal, 12)
-            .frame(
-                minWidth: CaliberAsyncActionTokens.fixedMinWidthPt,
-                minHeight: CaliberAsyncActionTokens.quietMinHeightPt
-            )
+            .frame(minHeight: CaliberAsyncActionTokens.quietMinHeightPt, alignment: .center)
             .background(shape.fill(Color(caliberHex: fillHex)))
             .overlay(shape.stroke(Color(caliberHex: borderHex), lineWidth: controller.phase == .idle ? 1.0 : 1.5))
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(
+            CaliberPressScaleButtonStyle(
+                pressedScale: CaliberAsyncActionTokens.pressScale(reduceMotion: reduceMotion),
+                reduceMotion: reduceMotion
+            )
+        )
         .disabled(controller.isInFlight)
-        .scaleEffect(isPressedScale ? CaliberAsyncActionTokens.pressScale(reduceMotion: reduceMotion) : 1.0)
         .animation(swapAnim, value: controller.phase)
-        .animation(CaliberVrMotion.confirmPulseAnimation(reduceMotion: reduceMotion), value: isPressedScale)
-        .onChange(of: controller.phase) { _, newPhase in
-            guard newPhase == .success, !reduceMotion else { return }
-            pressTask?.cancel()
-            isPressedScale = true
-            let resetNs = UInt64(CaliberAsyncActionTokens.confirmPulseDurationMs(reduceMotion: false)) * 500_000
-            pressTask = Task { @MainActor in
-                try? await Task.sleep(nanoseconds: resetNs)
-                guard !Task.isCancelled else { return }
-                isPressedScale = false
-            }
-        }
-        .onDisappear {
-            pressTask?.cancel()
-            pressTask = nil
-            isPressedScale = false
-        }
     }
 }
