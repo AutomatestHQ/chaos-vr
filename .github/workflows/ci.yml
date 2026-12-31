@@ -19,40 +19,11 @@ jobs:
   governance-and-python:
     name: Brand, SPDX, COPPA, CAS, iOS xtool & Python Tests
     runs-on: ubuntu-latest
-    outputs:
-      ios_changed: ${{ steps.ios_changes.outputs.ios_changed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Detect ios-player changes (gate macOS-15 xtool build)
-        id: ios_changes
-        shell: bash
-        run: |
-          set -euo pipefail
-          PATHSPECS=("ios-player/" "scripts/release/stamp_ios_plist.py" ".github/workflows/ci.yml")
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "ios_changed=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            BASE="${{ github.event.pull_request.base.sha }}"
-            OP="..."
-          else
-            BASE="${{ github.event.before }}"
-            OP=".."
-          fi
-          if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
-            echo "ios_changed=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          CHANGED="$(git diff --name-only "${BASE}${OP}HEAD" -- "${PATHSPECS[@]}")"
-          if [ -n "$CHANGED" ]; then
-            echo "ios_changed=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "ios_changed=false" >> "$GITHUB_OUTPUT"
-          fi
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
@@ -68,7 +39,7 @@ jobs:
         run: python3 scripts/ci/check_coppa_zero_egress.py
       - name: iOS xtool SwiftPM, Info.xtool.plist & Caliber v2.1 Gate
         run: python3 scripts/ci/check_ios_xtool_package.py
-      - name: CAS Manifest Verifier
+      - name: CAS Manifest Verifier (All 9 Worlds + Voxel Bastion <= 150 MiB)
         run: python3 scripts/ci/verify_cas_manifest.py
       - name: Install FFmpeg for Real Media Fixture E2E (#118)
         run: |
@@ -76,7 +47,7 @@ jobs:
             sudo apt-get update -qq
             sudo apt-get install -y --no-install-recommends ffmpeg
           fi
-      - name: Python CI Gate Unit Tests
+      - name: Python CI Gate & Release Verification Unit Tests
         env:
           REQUIRE_FFMPEG: "1"
         run: python3 -m unittest discover -s tests -p "test_*.py" -v
@@ -130,6 +101,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v4
         with:
           distribution: temurin
@@ -147,112 +122,125 @@ jobs:
         run: ./gradlew --no-daemon :app:assembleDebug testDebugUnitTest jacocoCoverageGate :app:lintDebug
       - name: Audit Built APK for Zero GPL Codecs & Zero Bundled ML Weights
         run: python3 scripts/ci/check_lgpl_ffmpeg_audit.py --apk app/build/outputs/apk/debug/app-debug.apk
+      - name: Real E2E CalVer Release APK Build, apksigner verify, SBOM & SHA-256 Matrix (#119)
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT}}"
+          BT="${SDK_ROOT}/build-tools/35.0.0"
+          STAGE="$RUNNER_TEMP/ci-release-e2e"
+          KS_DIR="$RUNNER_TEMP/ci-ephemeral-ks"
+          rm -rf "$STAGE" "$KS_DIR"
+          mkdir -p "$STAGE" "$KS_DIR"
+          trap 'rm -rf "$KS_DIR"' EXIT
 
-  ios-xtool-ipa:
-    name: iOS macOS-15 Zero-Secret xtool .ipa Build & Verify (#113)
-    needs: governance-and-python
-    if: github.event_name == 'workflow_dispatch' || needs.governance-and-python.outputs.ios_changed == 'true'
-    runs-on: macos-15
-    timeout-minutes: 35
+          META_JSON="$(python3 - <<'PY'
+          import json, sys
+          from pathlib import Path
+          sys.path.insert(0, "tools/rog-baker")
+          from chaos_vr_baker import version_resolver
+          print(json.dumps(version_resolver.derive_from_git(Path.cwd(), major=1)))
+          PY
+          )"
+          CALVER="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["version"])' "$META_JSON")"
+          VCODE="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["android_version_code"])' "$META_JSON")"
+          COMMIT_SHA="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["commit_sha"])' "$META_JSON")"
+
+          ./gradlew --no-daemon \
+            "-PchaosVrVersionName=${CALVER}" \
+            "-PchaosVrVersionCode=${VCODE}" \
+            :app:assembleRelease
+
+          UNSIGNED="app/build/outputs/apk/release/app-release-unsigned.apk"
+          ALIGNED="$STAGE/.aligned.apk"
+          SIGNED="$STAGE/chaos-vr-v${CALVER}-android-arm64.apk"
+          "$BT/zipalign" -p -f 4 "$UNSIGNED" "$ALIGNED"
+
+          PASS_FILE="$KS_DIR/ks.pass"
+          KS_FILE="$KS_DIR/ephemeral.p12"
+          (
+            umask 077
+            python3 -c 'import secrets; print(secrets.token_hex(24))' > "$PASS_FILE"
+            keytool -genkeypair -noprompt \
+              -keystore "$KS_FILE" \
+              -storetype PKCS12 \
+              -storepass:file "$PASS_FILE" \
+              -alias chaosvr-ci \
+              -keyalg RSA -keysize 2048 -validity 2 \
+              -dname "CN=Chaos VR CI Verification,O=AutomatestHQ,C=US"
+          )
+          "$BT/apksigner" sign \
+            --ks "$KS_FILE" \
+            --ks-type PKCS12 \
+            --ks-pass "file:${PASS_FILE}" \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out "$SIGNED" \
+            "$ALIGNED"
+          rm -f "$ALIGNED" "$STAGE"/*.idsig
+
+          SBOM="$STAGE/chaos-vr-v${CALVER}-sbom.cdx.json"
+          python3 scripts/release/verify_release_artifacts.py \
+            --version "$CALVER" \
+            --version-code "$VCODE" \
+            --commit-sha "$COMMIT_SHA" \
+            --verify-apk "$SIGNED" \
+            --generate-sbom "$SBOM" \
+            --sbom-artifact "$SIGNED" \
+            --json
+
+          (
+            cd "$STAGE"
+            export LC_ALL=C
+            sha256sum "chaos-vr-v${CALVER}-android-arm64.apk" "chaos-vr-v${CALVER}-sbom.cdx.json" > SHA256SUMS.txt
+          )
+          python3 scripts/release/verify_release_artifacts.py \
+            --verify-sums "$STAGE/SHA256SUMS.txt" \
+            --expect-sum-file "chaos-vr-v${CALVER}-android-arm64.apk" \
+            --expect-sum-file "chaos-vr-v${CALVER}-sbom.cdx.json" \
+            --scan-dir "$STAGE" \
+            --json
+
+  installer-dry-run-matrix:
+    name: Installer Dry-Run Matrix (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-15]
     steps:
-      - name: Checkout repository (full history for CalVer)
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 0
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-
-      - name: Install SHA-256-pinned xtool v1.27.0 (zero Apple secrets)
+      - name: Verify install_and_sign.py --dry-run --json on Linux/macOS
+        if: runner.os != 'Windows'
+        shell: bash
         run: |
           set -euo pipefail
-          XTOOL_VER="1.27.0"
-          XTOOL_SHA256="cdb817bb7cb68dc625c077373ade66ba9e8b19bf42c511d82494a67de12091b3"
-          XTOOL_DIR="$RUNNER_TEMP/xtool-bin"
-          mkdir -p "$XTOOL_DIR"
-          curl -fsSL -o "$XTOOL_DIR/xtool.app.zip" \
-            "https://github.com/xtool-org/xtool/releases/download/${XTOOL_VER}/xtool.app.zip"
-          echo "${XTOOL_SHA256}  $XTOOL_DIR/xtool.app.zip" | shasum -a 256 -c -
-          ditto -xk "$XTOOL_DIR/xtool.app.zip" "$XTOOL_DIR"
-          XTOOL_BIN="$XTOOL_DIR/xtool.app/Contents/Resources/bin/xtool"
-          chmod +x "$XTOOL_BIN"
-          echo "$XTOOL_DIR/xtool.app/Contents/Resources/bin" >> "$GITHUB_PATH"
-          "$XTOOL_BIN" --help | head -n 5
-
-      - name: Stamp CalVer into Info.xtool.plist, run swift test & build release .ipa
-        id: build_ipa
-        run: |
-          set -euo pipefail
-          META_JSON="$(python3 scripts/release/stamp_ios_plist.py --plist ios-player/Support/Info.xtool.plist)"
-          echo "$META_JSON"
-          CALVER="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["version"])' "$META_JSON")"
-          CF_VER="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["cf_bundle_version"])' "$META_JSON")"
-          echo "calver=${CALVER}" >> "$GITHUB_OUTPUT"
-          echo "cf_ver=${CF_VER}" >> "$GITHUB_OUTPUT"
-          (
-            cd ios-player
-            swift test
-            xtool dev build -c release --ipa
-          )
-          IPA_SRC="ios-player/xtool/ChaosVRApp.ipa"
-          test -f "$IPA_SRC"
-          OUT_DIR="$RUNNER_TEMP/ios-ipa-out"
-          mkdir -p "$OUT_DIR"
-          IPA_OUT="$OUT_DIR/chaos-vr-v${CALVER}-ios-unsigned.ipa"
-          cp "$IPA_SRC" "$IPA_OUT"
-          echo "ipa_path=${IPA_OUT}" >> "$GITHUB_OUTPUT"
-          echo "ipa_name=chaos-vr-v${CALVER}-ios-unsigned.ipa" >> "$GITHUB_OUTPUT"
-          unzip -l "$IPA_OUT"
-          python3 - "$IPA_OUT" "$CALVER" "$CF_VER" <<'PY'
-          import plistlib, re, sys, zipfile
-
-          BANNED_COPPA = {
-              "NSMicrophoneUsageDescription",
-              "NSCameraUsageDescription",
-              "NSUserTrackingUsageDescription",
-              "NSLocationWhenInUseUsageDescription",
-              "NSLocationAlwaysUsageDescription",
-              "NSLocationAlwaysAndWhenInUseUsageDescription",
-              "NSContactsUsageDescription",
-              "NSPhotoLibraryUsageDescription",
-              "NSPhotoLibraryAddUsageDescription",
-              "NSBluetoothAlwaysUsageDescription",
-              "NSCalendarsUsageDescription",
-          }
-          ipa_path, expected_ver, expected_cf_ver = sys.argv[1], sys.argv[2], sys.argv[3]
-          with zipfile.ZipFile(ipa_path, "r") as zf:
-              names = set(zf.namelist())
-              assert "Payload/ChaosVRApp.app/Info.plist" in names, f"Missing Info.plist in {sorted(names)[:20]}"
-              assert "Payload/ChaosVRApp.app/ChaosVRApp" in names, f"Missing Mach-O binary in {sorted(names)[:20]}"
-              binary_magic = zf.read("Payload/ChaosVRApp.app/ChaosVRApp")[:4]
-              assert binary_magic in (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe"), f"Unexpected Mach-O magic: {binary_magic!r}"
-              info = plistlib.loads(zf.read("Payload/ChaosVRApp.app/Info.plist"))
-              assert info.get("DTPlatformName") == "iphoneos", info.get("DTPlatformName")
-              assert info.get("CFBundleIdentifier") == "org.automatest.chaosvr", info.get("CFBundleIdentifier")
-              assert info.get("CFBundleDisplayName") == "Chaos VR", info.get("CFBundleDisplayName")
-              assert info.get("CFBundleShortVersionString") == expected_ver, info.get("CFBundleShortVersionString")
-              assert str(info.get("CFBundleVersion")) == expected_cf_ver, info.get("CFBundleVersion")
-              assert info.get("CFBundleExecutable") == "ChaosVRApp", info.get("CFBundleExecutable")
-              assert info.get("CADisableMinimumFrameDurationOnPhone") is True
-              ats = info.get("NSAppTransportSecurity") or {}
-              assert ats.get("NSAllowsArbitraryLoads") is False, ats
-              assert ats.get("NSAllowsArbitraryLoadsInWebContent") is not True, ats
-              assert ats.get("NSAllowsArbitraryLoadsForMedia") is not True, ats
-              for dom, cfg in (ats.get("NSExceptionDomains") or {}).items():
-                  assert not (isinstance(cfg, dict) and (cfg.get("NSExceptionAllowsInsecureHTTPLoads") or cfg.get("NSTemporaryExceptionAllowsInsecureHTTPLoads"))), (dom, cfg)
-              found_banned = BANNED_COPPA & set(info.keys())
-              assert not found_banned, f"COPPA forbidden plist keys present: {sorted(found_banned)}"
-              raw_str = str(info)
-              assert not re.search(r"\$\([^)]+\)", raw_str), f"Unexpanded macro in Info.plist: {raw_str}"
-              print("[PASS] Verified authentic arm64-apple-ios .ipa:", info.get("CFBundleIdentifier"), expected_ver, expected_cf_ver)
+          OUT="$(./scripts/install_companion_and_mobile.sh --non-interactive --dry-run --json --mode all)"
+          python3 - "$OUT" <<'PY'
+          import json, sys
+          data = json.loads(sys.argv[1])
+          assert data["ok"] is True, data
+          assert data["app_display_name"] == "Chaos VR", data
+          assert data["dry_run"] is True, data
+          assert data["mode"] == "all", data
+          assert len(data["plan"]) == 3, data["plan"]
+          print("[PASS] Installer dry-run matrix verified on", data["platform"])
           PY
-
-      - name: Upload verified unsigned CalVer .ipa artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: chaos-vr-ios-unsigned-ipa
-          path: ${{ steps.build_ipa.outputs.ipa_path }}
-          retention-days: 14
+      - name: Verify install_and_sign.py --dry-run --json on Windows PowerShell
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $out = & .\scripts\install_companion_and_mobile.ps1 --non-interactive --dry-run --json --mode all | Out-String
+          $data = $out | ConvertFrom-Json
+          if (-not $data.ok) { throw "Installer dry-run failed" }
+          if ($data.app_display_name -ne "Chaos VR") { throw "Unexpected app_display_name: $($data.app_display_name)" }
+          if ($data.platform -ne "windows") { throw "Unexpected platform: $($data.platform)" }
+          if ($data.plan.Count -ne 3) { throw "Expected 3 plan steps, got $($data.plan.Count)" }
+          Write-Host "[PASS] Installer dry-run matrix verified on Windows PowerShell"

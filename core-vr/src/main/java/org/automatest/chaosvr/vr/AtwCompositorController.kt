@@ -34,3 +34,52 @@ class AtwCompositorController(
         widevineTierBActive = active
     }
 }
+
+data class AtwFramePacingSnapshot(
+    val tier: ThermalTierLevel,
+    val renderScale: Float,
+    val scaledSceneGpuMs: Double,
+    val atwWarpMs: Double,
+    val totalFrameMs: Double,
+    val budgetMs: Double,
+    val within120HzBudget: Boolean,
+    val atwLockPreserved: Boolean,
+)
+
+object AtwFramePacingBudget {
+    const val ATW_120HZ_BUDGET_MS: Double = 1000.0 / 120.0
+
+    fun evaluate(
+        decision: ThermalTierDecision,
+        baselineSceneGpuMs: Double,
+        atwWarpMs: Double,
+    ): AtwFramePacingSnapshot {
+        val valid = baselineSceneGpuMs.isFinite() && baselineSceneGpuMs >= 0.0 &&
+            atwWarpMs.isFinite() && atwWarpMs >= 0.0
+        if (!valid) {
+            return AtwFramePacingSnapshot(
+                tier = decision.tier,
+                renderScale = decision.renderScale,
+                scaledSceneGpuMs = Double.NaN,
+                atwWarpMs = Double.NaN,
+                totalFrameMs = Double.NaN,
+                budgetMs = ATW_120HZ_BUDGET_MS,
+                within120HzBudget = false,
+                atwLockPreserved = decision.atwLockPreserved,
+            )
+        }
+        val pixelScale = decision.renderScale.toDouble() * decision.renderScale.toDouble()
+        val scaledScene = baselineSceneGpuMs * (0.30 + 0.70 * pixelScale)
+        val total = scaledScene + atwWarpMs
+        return AtwFramePacingSnapshot(
+            tier = decision.tier,
+            renderScale = decision.renderScale,
+            scaledSceneGpuMs = scaledScene,
+            atwWarpMs = atwWarpMs,
+            totalFrameMs = total,
+            budgetMs = ATW_120HZ_BUDGET_MS,
+            within120HzBudget = atwWarpMs <= ATW_120HZ_BUDGET_MS && total <= ATW_120HZ_BUDGET_MS,
+            atwLockPreserved = decision.atwLockPreserved,
+        )
+    }
+}

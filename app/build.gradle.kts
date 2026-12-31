@@ -13,8 +13,26 @@ android {
         applicationId = "org.automatest.chaosvr"
         minSdk = 29
         targetSdk = 35
-        versionCode = (project.findProperty("chaosVrVersionCode") as String?)?.toIntOrNull() ?: 4
-        versionName = (project.findProperty("chaosVrVersionName") as String?)?.takeIf { it.isNotBlank() } ?: "1.1.0"
+        val rawVersionCode = project.findProperty("chaosVrVersionCode")?.toString()?.trim()
+        val rawVersionName = project.findProperty("chaosVrVersionName")?.toString()?.trim()
+        if ((rawVersionCode != null) != (rawVersionName != null)) {
+            throw GradleException(
+                "Both -PchaosVrVersionName and -PchaosVrVersionCode must be supplied together " +
+                    "(got versionName=${rawVersionName ?: "<unset>"}, versionCode=${rawVersionCode ?: "<unset>"})"
+            )
+        }
+        versionCode = if (rawVersionCode != null) {
+            rawVersionCode.toIntOrNull()?.takeIf { it > 0 }
+                ?: throw GradleException("Invalid -PchaosVrVersionCode='$rawVersionCode' (expected positive integer)")
+        } else {
+            4
+        }
+        versionName = if (rawVersionName != null) {
+            rawVersionName.takeIf { it.isNotEmpty() }
+                ?: throw GradleException("Invalid -PchaosVrVersionName (must not be blank)")
+        } else {
+            "1.1.0"
+        }
 
         externalNativeBuild {
             cmake {

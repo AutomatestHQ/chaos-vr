@@ -42,6 +42,33 @@ object KidIpdController {
         val rightW = (widthPx - rightX).coerceAtLeast(1)
         return EyeViewport(0, 0, leftW, heightPx) to EyeViewport(rightX, 0, rightW, heightPx)
     }
+
+    fun computeViewportsForIpd(
+        widthPx: Int,
+        heightPx: Int,
+        xdpi: Float,
+        ipdMm: Float,
+        septumGuardPx: Int = 6,
+    ): Pair<EyeViewport, EyeViewport> {
+        val snappedIpd = clampAndSnapMm(ipdMm)
+        val safeDpi = if (xdpi.isFinite() && xdpi > 0f) xdpi else 400f
+        val safeW = widthPx.coerceAtLeast(2)
+        val safeH = heightPx.coerceAtLeast(1)
+        val half = safeW / 2
+        val guard = septumGuardPx.coerceIn(0, (half - 1).coerceAtLeast(0).coerceAtMost(half / 4))
+        val availW = (half - guard).coerceAtLeast(1)
+        val halfIpdPx = ((snappedIpd * 0.5f) / 25.4f * safeDpi).toInt().coerceAtLeast(1)
+        val maxHalfSpan = (availW / 2).coerceAtLeast(1)
+        val eyeHalfW = minOf(halfIpdPx, maxHalfSpan).coerceAtLeast(1)
+        val maxCenter = (availW - eyeHalfW).coerceAtLeast(0)
+        val minCenter = minOf(eyeHalfW, maxCenter)
+        val leftCenter = (half - halfIpdPx).coerceIn(minCenter, maxCenter)
+        val leftX = (leftCenter - eyeHalfW).coerceAtLeast(0)
+        val leftW = (minOf(leftCenter + eyeHalfW, availW) - leftX).coerceAtLeast(1)
+        val rightX = (half + guard).coerceAtLeast(safeW - leftX - leftW).coerceAtMost(safeW - 1)
+        val rightW = minOf(leftW, safeW - rightX).coerceAtLeast(1)
+        return EyeViewport(leftX, 0, leftW, safeH) to EyeViewport(rightX, 0, rightW, safeH)
+    }
 }
 
 object GameRotationImuPolicy {

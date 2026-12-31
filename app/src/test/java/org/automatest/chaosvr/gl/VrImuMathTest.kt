@@ -324,4 +324,27 @@ class VrImuMathTest {
         assertEquals(0f, -world[7], eps)
         assertEquals(1f, -world[8], eps)
     }
+
+    @Test
+    fun coasterDeckHeadingsZeroPlusMinusNinetyAndOneEightyRemainOrthonormalWithZeroRollDrift() {
+        val identityHead = FloatArray(9)
+        VrImuMath.setIdentityBasis(identityHead)
+        val cart = FloatArray(9)
+        val world = FloatArray(9)
+        val cases = listOf(
+            0.0 to floatArrayOf(0f, 0f, -1f),
+            90.0 to floatArrayOf(1f, 0f, 0f),
+            -90.0 to floatArrayOf(-1f, 0f, 0f),
+            180.0 to floatArrayOf(0f, 0f, 1f),
+        )
+        for ((headingDeg, expectedFwd) in cases) {
+            VrImuMath.basisFromYawPitch((headingDeg * PI / 180.0).toFloat(), 0f, cart)
+            VrImuMath.composeCoasterBasis(cart, identityHead, world)
+            assertOrthonormal(world)
+            assertEquals("heading=$headingDeg fwd.x", expectedFwd[0], -world[6], eps)
+            assertEquals("heading=$headingDeg fwd.y", expectedFwd[1], -world[7], eps)
+            assertEquals("heading=$headingDeg fwd.z", expectedFwd[2], -world[8], eps)
+            assertEquals("heading=$headingDeg zero roll drift", 1f, world[4], eps)
+        }
+    }
 }

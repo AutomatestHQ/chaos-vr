@@ -1364,7 +1364,7 @@ class ChaosVrGlRenderer(
         GLES30.glUniform1i(GLES30.glGetUniformLocation(cinemaScreenProgram, "uStereoMode"), cinemaStereoMode.ordinal)
         GLES30.glUniform1i(GLES30.glGetUniformLocation(cinemaScreenProgram, "uSgsrOn"), if (cinemaSgsrEnabled) 1 else 0)
         GLES30.glUniform1i(GLES30.glGetUniformLocation(cinemaScreenProgram, "uInterpOn"), if (cinemaInterpEnabled) 1 else 0)
-        GLES30.glUniform1f(GLES30.glGetUniformLocation(cinemaScreenProgram, "uParallaxNorm"), (cinemaParallaxDeg / 1.5f) * 0.018f)
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(cinemaScreenProgram, "uParallaxNorm"), cinemaParallaxDeg.coerceIn(0f, 1.5f) / 90.0f)
         GLES30.glUniform1i(GLES30.glGetUniformLocation(cinemaScreenProgram, "uHasVideo"), if (hasValidVideoFrame && cinemaPlayingVideo) 1 else 0)
         GLES30.glUniform1f(GLES30.glGetUniformLocation(cinemaScreenProgram, "uTime"), timeS)
         val fit = MediaPlaybackPolicy.computeScreenAspectFit(
@@ -1427,7 +1427,7 @@ class ChaosVrGlRenderer(
         GLES30.glUniform1i(GLES30.glGetUniformLocation(cinemaScreenProgram, "uStereoMode"), cinemaStereoMode.ordinal)
         GLES30.glUniform1i(GLES30.glGetUniformLocation(cinemaScreenProgram, "uSgsrOn"), if (cinemaSgsrEnabled) 1 else 0)
         GLES30.glUniform1i(GLES30.glGetUniformLocation(cinemaScreenProgram, "uInterpOn"), if (cinemaInterpEnabled) 1 else 0)
-        GLES30.glUniform1f(GLES30.glGetUniformLocation(cinemaScreenProgram, "uParallaxNorm"), (cinemaParallaxDeg / 1.5f) * 0.018f)
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(cinemaScreenProgram, "uParallaxNorm"), cinemaParallaxDeg.coerceIn(0f, 1.5f) / 90.0f)
         GLES30.glUniform1i(GLES30.glGetUniformLocation(cinemaScreenProgram, "uHasVideo"), if (hasValidVideoFrame && cinemaPlayingVideo) 1 else 0)
         GLES30.glUniform1f(GLES30.glGetUniformLocation(cinemaScreenProgram, "uTime"), timeS)
         GLES30.glUniform2f(GLES30.glGetUniformLocation(cinemaScreenProgram, "uContentScale"), 1f, 1f)
@@ -2923,12 +2923,12 @@ void main() {
         vec2 c0Uv = applyRotationDeg(fitUv, uRotationDeg);
         vec3 c0 = sampleVideoInterp(c0Uv);
         float d0 = depthProxy(fitUv, c0);
-        float shift = uEye * uParallaxNorm * (d0 - 0.35);
-        vec2 shiftedFit = clamp(vec2(fitUv.x - shift, fitUv.y), 0.0, 1.0);
+        float shift = uEye * uParallaxNorm * (d0 - 0.50);
+        vec2 shiftedFit = clamp(vec2(fitUv.x + shift, fitUv.y), 0.0, 1.0);
         vec3 c1 = sampleVideoInterp(applyRotationDeg(shiftedFit, uRotationDeg));
         float d1 = depthProxy(shiftedFit, c1);
         eyeUv = (d1 < d0 - 0.15)
-            ? clamp(vec2(fitUv.x - shift * 0.35, fitUv.y), 0.0, 1.0)
+            ? clamp(vec2(fitUv.x + shift * 0.35, fitUv.y), 0.0, 1.0)
             : shiftedFit;
     }
     vec2 sampleUv = applyRotationDeg(eyeUv, uRotationDeg);

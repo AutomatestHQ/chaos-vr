@@ -1,0 +1,104 @@
+# SPDX-License-Identifier: MIT
+name: iOS xtool .ipa Build & Verify (macos-15)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "ios-player/**"
+      - "scripts/release/stamp_ios_plist.py"
+  pull_request:
+    branches: [main]
+    paths:
+      - "ios-player/**"
+      - "scripts/release/stamp_ios_plist.py"
+  schedule:
+    - cron: "30 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-xtool-ipa-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  ios-xtool-ipa:
+    name: iOS macos-15 Zero-Secret xtool .ipa Build & Verify (#113, #123)
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - name: Checkout repository (full history for CalVer)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Cache SwiftPM build artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ios-player/.build
+            ~/Library/Caches/org.swift.swiftpm
+          key: ${{ runner.os }}-swiftpm-${{ hashFiles('ios-player/Package.swift', 'ios-player/Package.resolved') }}
+          restore-keys: |
+            ${{ runner.os }}-swiftpm-
+
+      - name: Install SHA-256-pinned xtool v1.27.0 (zero Apple secrets)
+        run: |
+          set -euo pipefail
+          XTOOL_VER="1.27.0"
+          XTOOL_SHA256="cdb817bb7cb68dc625c077373ade66ba9e8b19bf42c511d82494a67de12091b3"
+          XTOOL_DIR="$RUNNER_TEMP/xtool-bin"
+          mkdir -p "$XTOOL_DIR"
+          curl -fsSL -o "$XTOOL_DIR/xtool.app.zip" \
+            "https://github.com/xtool-org/xtool/releases/download/${XTOOL_VER}/xtool.app.zip"
+          echo "${XTOOL_SHA256}  $XTOOL_DIR/xtool.app.zip" | shasum -a 256 -c -
+          ditto -xk "$XTOOL_DIR/xtool.app.zip" "$XTOOL_DIR"
+          XTOOL_BIN="$XTOOL_DIR/xtool.app/Contents/Resources/bin/xtool"
+          chmod +x "$XTOOL_BIN"
+          echo "$XTOOL_DIR/xtool.app/Contents/Resources/bin" >> "$GITHUB_PATH"
+          "$XTOOL_BIN" --help | head -n 5
+
+      - name: Stamp CalVer into Info.xtool.plist, run swift test & build release .ipa
+        id: build_ipa
+        run: |
+          set -euo pipefail
+          META_JSON="$(python3 scripts/release/stamp_ios_plist.py --plist ios-player/Support/Info.xtool.plist)"
+          echo "$META_JSON"
+          CALVER="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["version"])' "$META_JSON")"
+          CF_VER="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["cf_bundle_version"])' "$META_JSON")"
+          echo "calver=${CALVER}" >> "$GITHUB_OUTPUT"
+          echo "cf_ver=${CF_VER}" >> "$GITHUB_OUTPUT"
+          (
+            cd ios-player
+            swift test
+            xtool dev build -c release --ipa
+          )
+          IPA_SRC="ios-player/xtool/ChaosVRApp.ipa"
+          test -f "$IPA_SRC"
+          OUT_DIR="$RUNNER_TEMP/ios-ipa-out"
+          mkdir -p "$OUT_DIR"
+          IPA_OUT="$OUT_DIR/chaos-vr-v${CALVER}-ios-unsigned.ipa"
+          cp "$IPA_SRC" "$IPA_OUT"
+          echo "ipa_path=${IPA_OUT}" >> "$GITHUB_OUTPUT"
+          echo "ipa_name=chaos-vr-v${CALVER}-ios-unsigned.ipa" >> "$GITHUB_OUTPUT"
+          unzip -l "$IPA_OUT"
+          python3 scripts/release/verify_release_artifacts.py \
+            --version "$CALVER" \
+            --version-code "$CF_VER" \
+            --verify-ipa "$IPA_OUT" \
+            --json
+
+      - name: Upload verified unsigned CalVer .ipa artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: chaos-vr-ios-unsigned-ipa
+          path: ${{ steps.build_ipa.outputs.ipa_path }}
+          retention-days: 14

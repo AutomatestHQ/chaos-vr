@@ -148,12 +148,16 @@ def _resolve_android_sdk_root(env: dict[str, str] | None = None) -> Path | None:
             if cand.is_dir():
                 return cand
     home = Path.home()
-    for cand in (
+    candidates = [
         home / "Android" / "Sdk",
         home / "Library" / "Android" / "sdk",
         Path("/opt/android-sdk"),
         Path("/usr/local/lib/android/sdk"),
-    ):
+    ]
+    local_app_data = eff_env.get("LOCALAPPDATA", "").strip()
+    if local_app_data:
+        candidates.insert(0, Path(local_app_data) / "Android" / "Sdk")
+    for cand in candidates:
         if (cand / "build-tools").is_dir() and (cand / "platforms").is_dir():
             return cand
     return None
@@ -830,6 +834,7 @@ def main(
 
     report: dict[str, Any] = {
         "ok": True,
+        "app_display_name": "Chaos VR",
         "mode": mode,
         "mode_label": MODE_LABELS[mode],
         "dry_run": bool(args.dry_run),

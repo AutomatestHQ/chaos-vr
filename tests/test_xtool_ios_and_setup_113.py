@@ -383,10 +383,14 @@ class XtoolIosAndSetup113Test(unittest.TestCase):
 
         ci_yml = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         self.assertIn("check_ios_xtool_package.py", ci_yml)
-        self.assertIn("macos-15", ci_yml)
-        self.assertIn("cdb817bb7cb68dc625c077373ade66ba9e8b19bf42c511d82494a67de12091b3", ci_yml)
-        self.assertIn("xtool dev build -c release --ipa", ci_yml)
-        self.assertIn("swift test", ci_yml)
+        self.assertNotIn("xtool dev build -c release --ipa", ci_yml)
+
+        ios_wf = (ROOT / ".github" / "workflows" / "ios-xtool-ipa.yml").read_text(encoding="utf-8")
+        self.assertIn("macos-15", ios_wf)
+        self.assertIn("cdb817bb7cb68dc625c077373ade66ba9e8b19bf42c511d82494a67de12091b3", ios_wf)
+        self.assertIn("xtool dev build -c release --ipa", ios_wf)
+        self.assertIn("swift test", ios_wf)
+        self.assertIn("timeout-minutes: 35", ios_wf)
 
         rel_yml = (ROOT / ".github" / "workflows" / "release-ios-ipa.yml").read_text(encoding="utf-8")
         self.assertIn("macos-15", rel_yml)
