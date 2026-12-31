@@ -894,6 +894,225 @@ class CompanionServerTest(unittest.TestCase):
             inst.connection.settimeout.assert_any_call(0.1)
             inst.connection.settimeout.assert_any_call(None)
 
+    def test_quick_tunnel_start_replaces_stale_url_and_syncs_state_0600(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cert_dir = Path(tmp) / "tls"
+            cert_dir.mkdir(mode=0o700)
+            state_path = cert_dir / TUNNEL_STATE_FILENAME
+            stale_ts = "2020-01-01T00:00:00Z"
+            stale_url = "https://stale-yesterday.trycloudflare.com"
+            state_path.write_text(
+                json.dumps({
+                    "tunnel_url": stale_url,
+                    "mode": "quick",
+                    "ready": True,
+                    "last_event": "old",
+                    "updated_utc": stale_ts,
+                    "pid": 999999,
+                }),
+                encoding="utf-8",
+            )
+            os.chmod(state_path, 0o644)
+
+            new_url = "https://today-fresh-vr.trycloudflare.com"
+            seen_mid_start: dict[str, object] = {}
+
+            class _FakeProc:
+                def __init__(self, *args, **kwargs) -> None:
+                    seen_mid_start.update(read_tunnel_state(cert_dir))
+                    self.pid = 43210
+                    self.stdout = iter([
+                        "INF +--------------------------------------+\n",
+                        f"INF |  {new_url}  |\n",
+                    ])
+                    self._done = threading.Event()
+                    self._rc: int | None = None
+
+                def poll(self) -> int | None:
+                    return self._rc
+
+                def wait(self, timeout: float | None = None) -> int:
+                    self._done.wait(timeout=timeout if timeout is not None else 5.0)
+                    if self._rc is None:
+                        self._rc = 0
+                    return self._rc
+
+                def terminate(self) -> None:
+                    self._rc = 0
+                    self._done.set()
+
+                def kill(self) -> None:
+                    self._rc = -9
+                    self._done.set()
+
+            mgr = CloudflaredTunnelManager(8765, cert_dir=cert_dir, quick_tunnel=True)
+            with mock.patch("chaos_vr_baker.companion_server._is_live_cloudflared_pid", return_value=False), \
+                 mock.patch("chaos_vr_baker.companion_server.subprocess.Popen", side_effect=_FakeProc):
+                got = mgr.start(timeout_s=3.0)
+                self.assertEqual(got, new_url)
+                # Stale previous-day URL was cleared before cloudflared emitted its new URL.
+                self.assertEqual(seen_mid_start["tunnel_url"], "")
+                self.assertFalse(seen_mid_start["ready"])
+                synced = read_tunnel_state(cert_dir)
+                self.assertEqual(synced["tunnel_url"], new_url)
+                self.assertEqual(synced["mode"], "quick")
+                self.assertTrue(synced["ready"])
+                self.assertEqual(synced["pid"], 43210)
+                self.assertNotEqual(synced["updated_utc"], stale_ts)
+                self.assertEqual(stat.S_IMODE(os.lstat(state_path).st_mode), 0o600)
+                self.assertEqual(list(cert_dir.glob("*.tmp")), [])
+                mgr.stop()
+
+    def test_adopt_live_quick_tunnel_rewrites_state_atomically_0600(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cert_dir = Path(tmp) / "tls"
+            cert_dir.mkdir(mode=0o700)
+            state_path = cert_dir / TUNNEL_STATE_FILENAME
+            live_url = "https://adopted-live-vr.trycloudflare.com"
+            old_ts = "2020-01-01T00:00:00Z"
+            state_path.write_text(
+                json.dumps({
+                    "tunnel_url": live_url,
+                    "mode": "quick",
+                    "ready": False,
+                    "last_event": "stale",
+                    "updated_utc": old_ts,
+                    "pid": 54321,
+                }),
+                encoding="utf-8",
+            )
+            os.chmod(state_path, 0o644)
+
+            mgr = CloudflaredTunnelManager(8765, cert_dir=cert_dir, quick_tunnel=True)
+            with mock.patch("chaos_vr_baker.companion_server._is_live_cloudflared_pid", return_value=True), \
+                 mock.patch("chaos_vr_baker.companion_server.subprocess.Popen") as popen_mock:
+                got = mgr.start(timeout_s=1.0)
+            self.assertEqual(got, live_url)
+            popen_mock.assert_not_called()
+            synced = read_tunnel_state(cert_dir)
+            self.assertEqual(synced["tunnel_url"], live_url)
+            self.assertEqual(synced["mode"], "quick")
+            self.assertTrue(synced["ready"])
+            self.assertEqual(synced["pid"], 54321)
+            self.assertEqual(synced["last_event"], "adopted live cloudflared tunnel pid=54321")
+            self.assertNotEqual(synced["updated_utc"], old_ts)
+            self.assertEqual(stat.S_IMODE(os.lstat(state_path).st_mode), 0o600)
+            self.assertEqual(list(cert_dir.glob("*.tmp")), [])
+            mgr.stop()
+
+            # Boolean PID must be rejected rather than adopted.
+            state_path.write_text(
+                json.dumps({
+                    "tunnel_url": live_url,
+                    "mode": "quick",
+                    "ready": True,
+                    "pid": True,
+                }),
+                encoding="utf-8",
+            )
+            mgr_bool = CloudflaredTunnelManager(8765, cert_dir=cert_dir, quick_tunnel=True)
+            with mock.patch("chaos_vr_baker.companion_server._is_live_cloudflared_pid", return_value=True), \
+                 mock.patch("chaos_vr_baker.companion_server.threading.Thread"):
+                mgr_bool._ready_event.set()
+                mgr_bool.start(timeout_s=0.1)
+            self.assertFalse(mgr_bool._adopted_tunnel)
+
+    def test_tunnel_state_symlink_nofollow_refusal_and_crash_safety(self) -> None:
+        import errno
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            outside = root / "outside-secret.json"
+            outside.write_text('{"sentinel": true}\n', encoding="utf-8")
+
+            # 1. Symlinked cert_dir refused on write and returns {} on read.
+            link_dir = root / "tls-link"
+            real_target_dir = root / "real-target-dir"
+            real_target_dir.mkdir()
+            link_dir.symlink_to(real_target_dir)
+            with self.assertRaises(OSError) as dir_err:
+                write_tunnel_state(link_dir, "https://bad-vr.trycloudflare.com", "quick", ready=True, pid=2222)
+            self.assertEqual(dir_err.exception.errno, errno.ELOOP)
+            self.assertEqual(read_tunnel_state(link_dir), {})
+            self.assertFalse((real_target_dir / TUNNEL_STATE_FILENAME).exists())
+
+            # 2. Symlinked cloudflared-tunnel.json refused on write and returns {} on read.
+            cert_dir = root / "tls"
+            cert_dir.mkdir(mode=0o700)
+            state_path = cert_dir / TUNNEL_STATE_FILENAME
+            state_path.symlink_to(outside)
+            with self.assertRaises(OSError) as file_err:
+                write_tunnel_state(cert_dir, "https://bad-vr.trycloudflare.com", "quick", ready=True, pid=2222)
+            self.assertEqual(file_err.exception.errno, errno.ELOOP)
+            self.assertEqual(read_tunnel_state(cert_dir), {})
+            self.assertEqual(outside.read_text(encoding="utf-8"), '{"sentinel": true}\n')
+            state_path.unlink()
+
+            # 3. Temp file open enforces O_NOFOLLOW | O_EXCL | O_CREAT with 0600 mode.
+            observed_opens: list[tuple[str, int, int]] = []
+            real_os_open = os.open
+
+            def _spy_open(path, flags, mode=0o777, *, dir_fd=None):
+                observed_opens.append((str(path), flags, mode))
+                return real_os_open(path, flags, mode, dir_fd=dir_fd)
+
+            with mock.patch("chaos_vr_baker.companion_server.os.open", side_effect=_spy_open):
+                write_tunnel_state(cert_dir, "https://good-vr.trycloudflare.com", "quick", ready=True, pid=3333)
+            tmp_opens = [item for item in observed_opens if item[0].endswith(".tmp")]
+            self.assertEqual(len(tmp_opens), 1)
+            _, tmp_flags, tmp_mode = tmp_opens[0]
+            self.assertTrue(tmp_flags & os.O_CREAT)
+            self.assertTrue(tmp_flags & os.O_EXCL)
+            if hasattr(os, "O_NOFOLLOW"):
+                self.assertTrue(tmp_flags & os.O_NOFOLLOW)
+            self.assertEqual(tmp_mode, 0o600)
+            self.assertEqual(stat.S_IMODE(os.lstat(state_path).st_mode), 0o600)
+
+            # 4. Simulated crash during fsync or os.replace leaves prior valid JSON intact & no .tmp files.
+            prior_bytes = state_path.read_bytes()
+            with mock.patch("chaos_vr_baker.companion_server.os.fsync", side_effect=OSError(errno.EIO, "simulated fsync crash")):
+                with self.assertRaises(OSError):
+                    write_tunnel_state(cert_dir, "https://crash-vr.trycloudflare.com", "quick", ready=True, pid=4444)
+            self.assertEqual(state_path.read_bytes(), prior_bytes)
+            self.assertEqual(stat.S_IMODE(os.lstat(state_path).st_mode), 0o600)
+            self.assertEqual(list(cert_dir.glob("*.tmp")), [])
+
+            with mock.patch("chaos_vr_baker.companion_server.os.replace", side_effect=OSError(errno.ENOSPC, "simulated rename crash")):
+                with self.assertRaises(OSError):
+                    write_tunnel_state(cert_dir, "https://crash2-vr.trycloudflare.com", "quick", ready=True, pid=5555)
+            self.assertEqual(state_path.read_bytes(), prior_bytes)
+            self.assertEqual(stat.S_IMODE(os.lstat(state_path).st_mode), 0o600)
+            self.assertEqual(list(cert_dir.glob("*.tmp")), [])
+
+            # 5. Supervisor handles OSError during state write without crashing silently or corrupting JSON.
+            mgr = CloudflaredTunnelManager(8765, cert_dir=cert_dir, quick_tunnel=True)
+
+            class _UrlProc:
+                def __init__(self, *args, **kwargs) -> None:
+                    self.pid = 65432
+                    self.stdout = iter(["INF https://fail-write-vr.trycloudflare.com\n"])
+                    self._rc: int | None = None
+
+                def poll(self) -> int | None:
+                    return self._rc
+
+                def wait(self, timeout: float | None = None) -> int:
+                    mgr._stop_event.set()
+                    self._rc = 0
+                    return 0
+
+                def terminate(self) -> None:
+                    self._rc = 0
+
+                def kill(self) -> None:
+                    self._rc = -9
+
+            with mock.patch("chaos_vr_baker.companion_server.subprocess.Popen", side_effect=_UrlProc), \
+                 mock.patch("chaos_vr_baker.companion_server.write_tunnel_state", side_effect=OSError(errno.ENOSPC, "disk full")):
+                mgr._supervise(["cloudflared"], {}, "quick")
+            self.assertEqual(state_path.read_bytes(), prior_bytes)
+            self.assertIn("tunnel state write failed", str(mgr.diagnostics()["tunnel_last_event"]))
+
 
 if __name__ == "__main__":
     unittest.main()
