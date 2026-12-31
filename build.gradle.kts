@@ -7,7 +7,6 @@ import org.gradle.testing.jacoco.tasks.JacocoReport
 plugins {
     alias(libs.plugins.android.application) apply false
     alias(libs.plugins.android.library) apply false
-    alias(libs.plugins.kotlin.android) apply false
 }
 
 val jacocoExcludes = listOf(
@@ -48,7 +47,7 @@ subprojects {
     apply(plugin = "jacoco")
 
     extensions.configure<JacocoPluginExtension> {
-        toolVersion = "0.8.12"
+        toolVersion = "0.8.16"
     }
 
     tasks.withType<Test>().configureEach {
@@ -64,10 +63,10 @@ subprojects {
             xml.required.set(true)
             html.required.set(true)
         }
-        val kotlinClasses = fileTree(layout.buildDirectory.dir("tmp/kotlin-classes/debug")) {
+        val kotlinClasses = fileTree(layout.buildDirectory.dir("intermediates/built_in_kotlinc/debug/compileDebugKotlin/classes")) {
             exclude(jacocoExcludes)
         }
-        val javaClasses = fileTree(layout.buildDirectory.dir("intermediates/javac/debug/classes")) {
+        val javaClasses = fileTree(layout.buildDirectory.dir("intermediates/javac/debug/compileDebugJavaWithJavac/classes")) {
             exclude(jacocoExcludes)
         }
         classDirectories.setFrom(files(kotlinClasses, javaClasses))
@@ -137,8 +136,11 @@ tasks.register("jacocoCoverageGate") {
                 sp.path, linePct, modLineCov, modLineCov + modLineMiss, instrPct, modInstrCov, modInstrCov + modInstrMiss))
         }
 
-        val lineRatio = if (totalLineCovered + totalLineMissed > 0) totalLineCovered.toDouble() / (totalLineCovered + totalLineMissed) else 1.0
-        val instrRatio = if (totalInstrCovered + totalInstrMissed > 0) totalInstrCovered.toDouble() / (totalInstrCovered + totalInstrMissed) else 1.0
+        if (totalLineCovered + totalLineMissed == 0L || totalInstrCovered + totalInstrMissed == 0L) {
+            throw GradleException("JaCoCo coverage gate FAILED: no measurable classes/lines found (0/0)")
+        }
+        val lineRatio = totalLineCovered.toDouble() / (totalLineCovered + totalLineMissed)
+        val instrRatio = totalInstrCovered.toDouble() / (totalInstrCovered + totalInstrMissed)
         println(String.format("[JACOCO] TOTAL           LINE=%.2f%% (%d/%d)  INSTR=%.2f%% (%d/%d)",
             lineRatio * 100.0, totalLineCovered, totalLineCovered + totalLineMissed,
             instrRatio * 100.0, totalInstrCovered, totalInstrCovered + totalInstrMissed))
