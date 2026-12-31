@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 [versions]
-agp = "8.7.3"
-kotlin = "2.0.21"
+agp = "9.5.3"
+kotlin = "2.5.0"
 junit = "4.13.2"
 media3 = "1.5.1"
 
