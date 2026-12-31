@@ -927,7 +927,6 @@ class CompanionServerTest(unittest.TestCase):
                 }),
                 encoding="utf-8",
             )
-            os.chmod(state_path, 0o640)
 
             new_url = "https://today-fresh-vr.trycloudflare.com"
             seen_mid_start: dict[str, object] = {}
@@ -997,7 +996,6 @@ class CompanionServerTest(unittest.TestCase):
                 }),
                 encoding="utf-8",
             )
-            os.chmod(state_path, 0o640)
 
             mgr = CloudflaredTunnelManager(8765, cert_dir=cert_dir, quick_tunnel=True)
             with mock.patch("chaos_vr_baker.companion_server._is_live_cloudflared_pid", return_value=True), \
