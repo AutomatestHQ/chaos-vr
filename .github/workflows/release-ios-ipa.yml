@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-name: Chaos VR Zero-Secret iOS .ipa & Baker Release
+name: Chaos VR Unified CalVer Android APK, iOS .ipa & Baker Release
 
 on:
   schedule:
@@ -46,6 +46,7 @@ jobs:
         id: ver
         run: |
           set -euo pipefail
+          python3 scripts/ci/check_supply_chain_governance.py
           python3 scripts/ci/check_brand_palette.py
           python3 scripts/ci/check_cleanroom_spdx.py
           python3 scripts/ci/check_lgpl_ffmpeg_audit.py
@@ -96,11 +97,14 @@ jobs:
             ${{ steps.ver.outputs.stage_dir }}/RELEASE_META.json
           retention-days: 3
 
-  build-ios-ipa:
-    name: Build Zero-Secret Unsigned iOS .ipa via xtool (macos-15)
+  build-android-apk:
+    name: Build & Verify CalVer Android arm64-v8a .apk (ubuntu-latest)
     needs: prepare-linux-assets
-    runs-on: macos-15
-    timeout-minutes: 20
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      signing_mode: ${{ steps.apk.outputs.signing_mode }}
+      apk_name: ${{ steps.apk.outputs.apk_name }}
     steps:
       - name: Checkout exact release commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -113,6 +117,130 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+
+      - name: Set up Temurin JDK 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install Android SDK 35, NDK 27.2 & CMake 3.22.1
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT}}"
+          yes | "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;27.2.12479018" \
+            "cmake;3.22.1"
+
+      - name: Build CalVer Release APK, Sign & Verify (apksigner + aapt2 + LGPL)
+        id: apk
+        env:
+          CALVER: ${{ needs.prepare-linux-assets.outputs.version }}
+          VCODE: ${{ needs.prepare-linux-assets.outputs.cf_bundle_version }}
+          ANDROID_RELEASE_KEYSTORE_B64: ${{ secrets.ANDROID_RELEASE_KEYSTORE_B64 }}
+          ANDROID_RELEASE_KEYSTORE_PASS: ${{ secrets.ANDROID_RELEASE_KEYSTORE_PASS }}
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT}}"
+          BT="${SDK_ROOT}/build-tools/35.0.0"
+          OUT_DIR="$RUNNER_TEMP/android-release"
+          KS_DIR="$RUNNER_TEMP/android-ks"
+          rm -rf "$OUT_DIR" "$KS_DIR"
+          mkdir -p "$OUT_DIR" "$KS_DIR"
+          trap 'rm -rf "$KS_DIR"' EXIT
+
+          ./gradlew --no-daemon \
+            "-PchaosVrVersionName=${CALVER}" \
+            "-PchaosVrVersionCode=${VCODE}" \
+            :app:assembleRelease
+
+          UNSIGNED="app/build/outputs/apk/release/app-release-unsigned.apk"
+          ALIGNED="$OUT_DIR/.aligned.apk"
+          "$BT/zipalign" -p -f 4 "$UNSIGNED" "$ALIGNED"
+
+          KS_FILE="$KS_DIR/release.p12"
+          PASS_FILE="$KS_DIR/release.pass"
+          if [ -n "${ANDROID_RELEASE_KEYSTORE_B64}" ] && [ -n "${ANDROID_RELEASE_KEYSTORE_PASS}" ]; then
+            (
+              umask 077
+              printf '%s' "${ANDROID_RELEASE_KEYSTORE_B64}" | base64 --decode > "$KS_FILE"
+              printf '%s\n' "${ANDROID_RELEASE_KEYSTORE_PASS}" > "$PASS_FILE"
+            )
+            APK_NAME="chaos-vr-v${CALVER}-android-arm64.apk"
+            SIGNING_MODE="release"
+          else
+            (
+              umask 077
+              python3 -c 'import secrets; print(secrets.token_hex(24))' > "$PASS_FILE"
+              keytool -genkeypair -noprompt \
+                -keystore "$KS_FILE" \
+                -storetype PKCS12 \
+                -storepass:file "$PASS_FILE" \
+                -alias chaosvr-ci \
+                -keyalg RSA -keysize 2048 -validity 2 \
+                -dname "CN=Chaos VR Ephemeral CI,O=AutomatestHQ,C=US"
+            )
+            APK_NAME="chaos-vr-v${CALVER}-android-arm64-ephemeral.apk"
+            SIGNING_MODE="ephemeral"
+          fi
+          APK_OUT="$OUT_DIR/${APK_NAME}"
+
+          "$BT/apksigner" sign \
+            --ks "$KS_FILE" \
+            --ks-type PKCS12 \
+            --ks-pass "file:${PASS_FILE}" \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out "$APK_OUT" \
+            "$ALIGNED"
+          rm -f "$ALIGNED" "$OUT_DIR"/*.idsig
+
+          python3 scripts/release/verify_release_artifacts.py \
+            --version "$CALVER" \
+            --version-code "$VCODE" \
+            --verify-apk "$APK_OUT" \
+            --json
+          echo "apk_path=${APK_OUT}" >> "$GITHUB_OUTPUT"
+          echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
+          echo "signing_mode=${SIGNING_MODE}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload verified CalVer Android .apk artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: vr-release-android-apk
+          path: ${{ steps.apk.outputs.apk_path }}
+          retention-days: 3
+
+  build-ios-ipa:
+    name: Build Zero-Secret Unsigned iOS .ipa via xtool (macos-15)
+    needs: prepare-linux-assets
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - name: Checkout exact release commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare-linux-assets.outputs.target_sha }}
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Cache SwiftPM build artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ios-player/.build
+            ~/Library/Caches/org.swift.swiftpm
+          key: ${{ runner.os }}-swiftpm-${{ hashFiles('ios-player/Package.swift', 'ios-player/Package.resolved') }}
+          restore-keys: |
+            ${{ runner.os }}-swiftpm-
 
       - name: Install SHA-256-pinned xtool v1.27.0 (zero Apple secrets)
         run: |
@@ -149,46 +277,12 @@ jobs:
           cp "ios-player/xtool/ChaosVRApp.ipa" "$IPA_OUT"
           echo "ipa_path=${IPA_OUT}" >> "$GITHUB_OUTPUT"
           unzip -l "$IPA_OUT"
-          python3 - "$IPA_OUT" "$CALVER" "$CF_VER" <<'PY'
-          import plistlib, re, sys, zipfile
-
-          BANNED_COPPA = {
-              "NSMicrophoneUsageDescription",
-              "NSCameraUsageDescription",
-              "NSUserTrackingUsageDescription",
-              "NSLocationWhenInUseUsageDescription",
-              "NSLocationAlwaysUsageDescription",
-              "NSLocationAlwaysAndWhenInUseUsageDescription",
-              "NSContactsUsageDescription",
-              "NSPhotoLibraryUsageDescription",
-              "NSPhotoLibraryAddUsageDescription",
-              "NSBluetoothAlwaysUsageDescription",
-              "NSCalendarsUsageDescription",
-          }
-          ipa_path, expected_ver, expected_cf_ver = sys.argv[1], sys.argv[2], sys.argv[3]
-          with zipfile.ZipFile(ipa_path, "r") as zf:
-              names = set(zf.namelist())
-              assert "Payload/ChaosVRApp.app/Info.plist" in names
-              assert "Payload/ChaosVRApp.app/ChaosVRApp" in names
-              binary_magic = zf.read("Payload/ChaosVRApp.app/ChaosVRApp")[:4]
-              assert binary_magic in (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe"), f"Unexpected Mach-O magic: {binary_magic!r}"
-              info = plistlib.loads(zf.read("Payload/ChaosVRApp.app/Info.plist"))
-              assert info.get("DTPlatformName") == "iphoneos", info.get("DTPlatformName")
-              assert info.get("CFBundleIdentifier") == "org.automatest.chaosvr"
-              assert info.get("CFBundleDisplayName") == "Chaos VR"
-              assert info.get("CFBundleExecutable") == "ChaosVRApp"
-              assert info.get("CADisableMinimumFrameDurationOnPhone") is True
-              assert info.get("CFBundleShortVersionString") == expected_ver
-              assert str(info.get("CFBundleVersion")) == expected_cf_ver
-              ats = info.get("NSAppTransportSecurity") or {}
-              assert ats.get("NSAllowsArbitraryLoads") is False
-              assert ats.get("NSAllowsArbitraryLoadsInWebContent") is not True
-              assert ats.get("NSAllowsArbitraryLoadsForMedia") is not True
-              for dom, cfg in (ats.get("NSExceptionDomains") or {}).items():
-                  assert not (isinstance(cfg, dict) and (cfg.get("NSExceptionAllowsInsecureHTTPLoads") or cfg.get("NSTemporaryExceptionAllowsInsecureHTTPLoads"))), (dom, cfg)
-              assert not (BANNED_COPPA & set(info.keys()))
-              assert not re.search(r"\$\([^)]+\)", str(info))
-          PY
+          # Verify DTPlatformName=iphoneos, NSMicrophoneUsageDescription absence, CalVer & Mach-O
+          python3 scripts/release/verify_release_artifacts.py \
+            --version "$CALVER" \
+            --version-code "$CF_VER" \
+            --verify-ipa "$IPA_OUT" \
+            --json
 
       - name: Upload verified unsigned .ipa artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -198,17 +292,34 @@ jobs:
           retention-days: 3
 
   publish-release:
-    name: Compute SHA256SUMS.txt & Publish Release (Idempotent)
-    needs: [prepare-linux-assets, build-ios-ipa]
+    name: Generate CycloneDX SBOM, SHA256SUMS.txt & Publish Release (Idempotent)
+    needs: [prepare-linux-assets, build-android-apk, build-ios-ipa]
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
+      - name: Checkout exact release commit for SBOM dependency metadata
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare-linux-assets.outputs.target_sha }}
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
       - name: Download Linux Baker & metadata assets
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: vr-release-linux-assets
+          path: ${{ runner.temp }}/publish-stage
+
+      - name: Download Android .apk asset
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: vr-release-android-apk
           path: ${{ runner.temp }}/publish-stage
 
       - name: Download iOS unsigned .ipa asset
@@ -217,23 +328,58 @@ jobs:
           name: vr-release-ios-ipa
           path: ${{ runner.temp }}/publish-stage
 
-      - name: Compute sorted SHA256SUMS.txt and publish GitHub Release (skip if tag already exists)
+      - name: Generate CycloneDX SBOM, verify SHA256SUMS.txt & publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
+          CALVER: ${{ needs.prepare-linux-assets.outputs.version }}
+          VCODE: ${{ needs.prepare-linux-assets.outputs.cf_bundle_version }}
           TAG: ${{ needs.prepare-linux-assets.outputs.tag }}
           TARGET_SHA: ${{ needs.prepare-linux-assets.outputs.target_sha }}
+          APK_NAME: ${{ needs.build-android-apk.outputs.apk_name }}
+          SIGNING_MODE: ${{ needs.build-android-apk.outputs.signing_mode }}
           STAGE_DIR: ${{ runner.temp }}/publish-stage
           IS_PRERELEASE: ${{ inputs.prerelease == true }}
         run: |
           set -euo pipefail
+          shopt -s nullglob
+          if [ "$SIGNING_MODE" != "release" ] || compgen -G "$STAGE_DIR/*-ephemeral.apk" >/dev/null; then
+            echo "ERROR: Refusing to publish ephemeral-signed APK to GitHub Release; configure ANDROID_RELEASE_KEYSTORE_B64 and ANDROID_RELEASE_KEYSTORE_PASS secrets." >&2
+            exit 1
+          fi
+          SBOM_NAME="chaos-vr-v${CALVER}-sbom.cdx.json"
+          SBOM_FILE="${STAGE_DIR}/${SBOM_NAME}"
+          IPA_NAME="chaos-vr-v${CALVER}-ios-unsigned.ipa"
+          BAKER_NAME="chaos-vr-rog-baker-v${CALVER}.zip"
+          SBOM_ARGS=()
+          for f in "$STAGE_DIR"/*.apk "$STAGE_DIR"/*.ipa "$STAGE_DIR"/*.zip; do
+            SBOM_ARGS+=(--sbom-artifact "$f")
+          done
+          python3 scripts/release/verify_release_artifacts.py \
+            --version "$CALVER" \
+            --version-code "$VCODE" \
+            --commit-sha "$TARGET_SHA" \
+            --generate-sbom "$SBOM_FILE" \
+            "${SBOM_ARGS[@]}" \
+            --json
+
           (
             cd "$STAGE_DIR"
+            shopt -s nullglob
             export LC_ALL=C
-            mapfile -t ASSETS < <(printf '%s\n' *.zip *.ipa RELEASE_META.json | sort)
+            mapfile -t ASSETS < <(printf '%s\n' *.apk *.ipa *.zip *.cdx.json RELEASE_META.json | sort)
             sha256sum "${ASSETS[@]}" > SHA256SUMS.txt
-            sha256sum -c SHA256SUMS.txt
           )
+          python3 scripts/release/verify_release_artifacts.py \
+            --verify-sums "$STAGE_DIR/SHA256SUMS.txt" \
+            --expect-sum-file "$APK_NAME" \
+            --expect-sum-file "$IPA_NAME" \
+            --expect-sum-file "$BAKER_NAME" \
+            --expect-sum-file "$SBOM_NAME" \
+            --expect-sum-file "RELEASE_META.json" \
+            --scan-dir "$STAGE_DIR" \
+            --json
+
           if VIEW_ERR="$(gh release view "$TAG" 2>&1 >/dev/null)"; then
             echo "Release $TAG already exists; skipping duplicate publish."
             exit 0

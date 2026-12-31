@@ -106,4 +106,12 @@ if(CHAOSVR_BUILD_TESTS AND NOT ANDROID)
     target_link_libraries(test_w10_nether_and_bow_combat PRIVATE chaosvr_core)
     target_include_directories(test_w10_nether_and_bow_combat PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     add_test(NAME w10_nether_and_bow_combat COMMAND test_w10_nether_and_bow_combat)
+
+    add_executable(test_w11_atw_thermal_cas_pacing tests/test_w11_atw_thermal_cas_pacing.cpp)
+    target_link_libraries(test_w11_atw_thermal_cas_pacing PRIVATE chaosvr_core)
+    target_include_directories(test_w11_atw_thermal_cas_pacing PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    target_compile_definitions(test_w11_atw_thermal_cas_pacing PRIVATE
+        CHAOSVR_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/.."
+    )
+    add_test(NAME w11_atw_thermal_cas_pacing COMMAND test_w11_atw_thermal_cas_pacing)
 endif()
