@@ -179,16 +179,40 @@ final class ChaosVRCoreTests: XCTestCase {
             "Offline · 31m ago"
         )
 
-        // Error redacts secrets/URLs/Bearer/IPv6/paths/bidi and exposes 1-tap Retry
-        XCTAssertTrue(controller.completeError("chaosvr://192.168.1.5:8765 Bearer secretToken123456 {\"token\": \"abcd1234\"} /etc/shadow/file\u{202E}"))
+        // Error redacts secrets/URLs/Bearer/Basic/Digest/IPv6/paths/bidi and exposes 1-tap Retry
+        XCTAssertTrue(controller.completeError("chaosvr://192.168.1.5:8765 Bearer secretToken123456 Authorization: Basic dXNlcjpwYXNz Proxy-Authorization: Digest c2VjcmV0 {\"token\": \"abcd1234\"} /etc/shadow/file\u{202E}"))
         XCTAssertEqual(controller.phase, .error)
         XCTAssertEqual(controller.currentLabel, "Retry")
         XCTAssertEqual(controller.lastHapticCue, .reject)
         XCTAssertFalse(controller.errorMessage?.contains("secretToken123456") ?? true)
+        XCTAssertFalse(controller.errorMessage?.contains("dXNlcjpwYXNz") ?? true)
+        XCTAssertFalse(controller.errorMessage?.contains("c2VjcmV0") ?? true)
         XCTAssertFalse(controller.errorMessage?.contains("abcd1234") ?? true)
         XCTAssertFalse(controller.errorMessage?.contains("192.168.1.5") ?? true)
         XCTAssertFalse(controller.errorMessage?.contains("/etc/shadow") ?? true)
         XCTAssertFalse(controller.errorMessage?.contains("\u{202E}") ?? true)
+
+        let basicOnly = CaliberAsyncActionTokens.redactErrorReason("HTTP 401 Authorization: Basic YWRtaW46c3VwZXJzZWNyZXQ=")
+        XCTAssertFalse(basicOnly.contains("YWRtaW46c3VwZXJzZWNyZXQ="))
+        XCTAssertFalse(basicOnly.contains("Basic"))
+        XCTAssertTrue(basicOnly.contains("[redacted]"))
+        let standaloneBasic = CaliberAsyncActionTokens.redactErrorReason("Rejected Basic c29tZTpzZWNyZXQ= credential")
+        XCTAssertFalse(standaloneBasic.contains("c29tZTpzZWNyZXQ="))
+        XCTAssertTrue(standaloneBasic.contains("Basic [redacted]"))
+        let digestHdr = CaliberAsyncActionTokens.redactErrorReason("401 Authorization: Digest username=\"alice\", realm=\"api\", cnonce=\"deadbeef\", response=\"cafebabe\"")
+        XCTAssertFalse(digestHdr.contains("alice"))
+        XCTAssertFalse(digestHdr.contains("deadbeef"))
+        XCTAssertFalse(digestHdr.contains("cafebabe"))
+        let delims = CaliberAsyncActionTokens.redactErrorReason("Err Basic: YWRtaW46c3VwZXI= Bearer=tok98765 Basic\"c2VjcmV0Mg==\" Bearer\u{00A0}nbspSecret42")
+        XCTAssertFalse(delims.contains("YWRtaW46c3VwZXI="))
+        XCTAssertFalse(delims.contains("tok98765"))
+        XCTAssertFalse(delims.contains("c2VjcmV0Mg=="))
+        XCTAssertFalse(delims.contains("nbspSecret42"))
+        let cookieQuoted = CaliberAsyncActionTokens.redactErrorReason("Cookie: session=abc123; csrf=xyz789 {\"password\": \"my secret pass\", \"Authorization\": \"Basic YWRtaW46cGFzcw==\"}")
+        XCTAssertFalse(cookieQuoted.contains("abc123"))
+        XCTAssertFalse(cookieQuoted.contains("xyz789"))
+        XCTAssertFalse(cookieQuoted.contains("secret pass"))
+        XCTAssertFalse(cookieQuoted.contains("YWRtaW46cGFzcw=="))
 
         // Dispose prevents further mutations
         controller.dispose()

@@ -97,15 +97,28 @@ abstract class CopyRemotePlayShadersTask : DefaultTask() {
     @get:PathSensitive(PathSensitivity.NAME_ONLY)
     abstract val shaderFiles: ConfigurableFileCollection
 
+    @get:Input
+    abstract val expectedShaderNames: ListProperty<String>
+
     @get:OutputDirectory
     abstract val outputDir: DirectoryProperty
 
     @TaskAction
     fun copyShaders() {
+        val expected = expectedShaderNames.get()
+        if (expected.isEmpty()) {
+            throw GradleException("CopyRemotePlayShadersTask requires at least one expected .frag shader")
+        }
+        val existingByName = shaderFiles.files.filter { it.isFile }.associateBy { it.name }
+        val missing = expected.filter { it !in existingByName }
+        if (missing.isNotEmpty()) {
+            throw GradleException("Missing required remote play shader file(s): ${missing.joinToString(", ")}")
+        }
         val dest = outputDir.get().asFile.resolve("shaders")
         dest.deleteRecursively()
         dest.mkdirs()
-        shaderFiles.files.forEach { src ->
+        expected.forEach { name ->
+            val src = existingByName.getValue(name)
             src.copyTo(dest.resolve(src.name), overwrite = true)
         }
     }
@@ -114,12 +127,14 @@ abstract class CopyRemotePlayShadersTask : DefaultTask() {
 androidComponents {
     onVariants { variant ->
         val variantCap = variant.name.replaceFirstChar { it.uppercaseChar() }
+        val requiredShaders = listOf(
+            rootProject.file("native/shaders/sgsr_v1_oes_4k.frag"),
+            rootProject.file("native/shaders/panini_180_arena.frag"),
+            rootProject.file("native/shaders/ou3d_dibr_framefill_vsr.frag"),
+        )
         val copyShadersTask = tasks.register<CopyRemotePlayShadersTask>("copy${variantCap}RemotePlayShaders") {
-            shaderFiles.from(
-                rootProject.file("native/shaders/sgsr_v1_oes_4k.frag"),
-                rootProject.file("native/shaders/panini_180_arena.frag"),
-                rootProject.file("native/shaders/ou3d_dibr_framefill_vsr.frag"),
-            )
+            shaderFiles.from(requiredShaders)
+            expectedShaderNames.set(requiredShaders.map { it.name })
             outputDir.set(layout.buildDirectory.dir("generated/shaders/${variant.name}"))
         }
         variant.sources.assets?.addGeneratedSourceDirectory(

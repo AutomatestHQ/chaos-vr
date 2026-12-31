@@ -253,6 +253,19 @@ class CiGatesTest(unittest.TestCase):
             findings = check_brand_palette.audit_repo(root)
             self.assertTrue(any("monochrome layer must use a single alpha-mask fill color" in f for f in findings))
 
+    def test_copy_remote_play_shaders_task_fails_closed_on_missing_frag(self) -> None:
+        repo_root = Path(__file__).resolve().parents[1]
+        build_kts = (repo_root / "app/build.gradle.kts").read_text(encoding="utf-8")
+        self.assertIn("abstract val expectedShaderNames: ListProperty<String>", build_kts)
+        self.assertIn("Missing required remote play shader file(s)", build_kts)
+        self.assertIn("CopyRemotePlayShadersTask requires at least one expected .frag shader", build_kts)
+        for shader in (
+            "native/shaders/sgsr_v1_oes_4k.frag",
+            "native/shaders/panini_180_arena.frag",
+            "native/shaders/ou3d_dibr_framefill_vsr.frag",
+        ):
+            self.assertTrue((repo_root / shader).is_file(), f"Required shader missing: {shader}")
+
 
 if __name__ == "__main__":
     unittest.main()
