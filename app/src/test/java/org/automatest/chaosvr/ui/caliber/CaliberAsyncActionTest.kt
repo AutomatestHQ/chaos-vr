@@ -221,6 +221,99 @@ class CaliberAsyncActionTest {
         assertFalse(redactedCookieAndQuoted.contains("xyz789"))
         assertFalse(redactedCookieAndQuoted.contains("secret pass"))
         assertFalse(redactedCookieAndQuoted.contains("YWRtaW46cGFzcw=="))
+
+        // PDCA-2 RSI (#152): unclosed-quote truncated secrets, standalone Digest, and zero-width chars
+        val unclosedBearer = CaliberAsyncAction.redactErrorReason("Err Bearer \"tok123truncated")
+        assertFalse(unclosedBearer.contains("tok123truncated"))
+        assertTrue(unclosedBearer.contains("Bearer [redacted]"))
+        val unclosedSingleKv = CaliberAsyncAction.redactErrorReason("Fail password='my truncated secret")
+        assertFalse(unclosedSingleKv.contains("truncated secret"))
+        assertTrue(unclosedSingleKv.contains("[redacted]"))
+        val unclosedAuthHeader = CaliberAsyncAction.redactErrorReason("Authorization: Bearer \"hdrTok999")
+        assertFalse(unclosedAuthHeader.contains("hdrTok999"))
+        val unclosedCookie = CaliberAsyncAction.redactErrorReason("Cookie: \"sess=leakedCookie77")
+        assertFalse(unclosedCookie.contains("leakedCookie77"))
+
+        val standaloneDigest = CaliberAsyncAction.redactErrorReason(
+            "HTTP 401 Digest username=\"alice\", realm=\"api\", nonce=\"n123\", response=\"cafebabe\"",
+        )
+        assertFalse(standaloneDigest.contains("alice"))
+        assertFalse(standaloneDigest.contains("n123"))
+        assertFalse(standaloneDigest.contains("cafebabe"))
+        assertTrue(standaloneDigest.contains("Digest [redacted]"))
+        val truncatedStandaloneDigest = CaliberAsyncAction.redactErrorReason(
+            "401 Digest username=\"bob\", response=\"deadbeef99",
+        )
+        assertFalse(truncatedStandaloneDigest.contains("bob"))
+        assertFalse(truncatedStandaloneDigest.contains("deadbeef99"))
+
+        val zwSeparator = CaliberAsyncAction.redactErrorReason(
+            "Err Bearer\u200BzwTok1 Basic\u200CzwTok2 Token\u200DzwTok3 Bearer\uFEFFzwTok4",
+        )
+        assertFalse(zwSeparator.contains("zwTok1"))
+        assertFalse(zwSeparator.contains("zwTok2"))
+        assertFalse(zwSeparator.contains("zwTok3"))
+        assertFalse(zwSeparator.contains("zwTok4"))
+        assertFalse(zwSeparator.contains("\u200B"))
+        assertFalse(zwSeparator.contains("\u200C"))
+        assertFalse(zwSeparator.contains("\u200D"))
+        assertFalse(zwSeparator.contains("\uFEFF"))
+        val zwIntraWord = CaliberAsyncAction.redactErrorReason("Err Be\u200Barer intraTok55 to\uFEFFken=intraSec66")
+        assertFalse(zwIntraWord.contains("intraTok55"))
+        assertFalse(zwIntraWord.contains("intraSec66"))
+        val zwAdversarialMixed = CaliberAsyncAction.redactErrorReason("Be\u200Barer mixTok1 Basic\u200BmixTok2")
+        assertFalse(zwAdversarialMixed.contains("mixTok1"))
+        assertFalse(zwAdversarialMixed.contains("mixTok2"))
+        assertEquals("Sync failed — tap Retry", CaliberAsyncAction.redactErrorReason("\u200B\u200C\u200D\uFEFF"))
+
+        // R1 hardening: split-token ZW, extended Cf/bidi chars, escaped quotes, outer-quoted unclosed headers, space/semicolon/* Digest
+        val zwSplitToken = CaliberAsyncAction.redactErrorReason("Err Bearer\u200Bpart1\u200Bpart2")
+        assertFalse(zwSplitToken.contains("part1"))
+        assertFalse(zwSplitToken.contains("part2"))
+        val extendedFormatChars = CaliberAsyncAction.redactErrorReason(
+            "Err Be\u2060arer wjTok1 to\u00ADken=shySec2 Be\u200Earer lrmTok3",
+        )
+        assertFalse(extendedFormatChars.contains("wjTok1"))
+        assertFalse(extendedFormatChars.contains("shySec2"))
+        assertFalse(extendedFormatChars.contains("lrmTok3"))
+        val escapedQuotes = CaliberAsyncAction.redactErrorReason(
+            "Bearer \"tok\\\"escSec1\" {\"token\": \"abc\\\"escSec2\"} Cookie: \"sid=abc\\\"escSec3\"",
+        )
+        assertFalse(escapedQuotes.contains("escSec1"))
+        assertFalse(escapedQuotes.contains("escSec2"))
+        assertFalse(escapedQuotes.contains("escSec3"))
+        val outerUnclosedAuth = CaliberAsyncAction.redactErrorReason("{\"Authorization\": \"Bearer tok1 leakedPart2")
+        assertFalse(outerUnclosedAuth.contains("tok1"))
+        assertFalse(outerUnclosedAuth.contains("leakedPart2"))
+        val jsonEscapedDigest = CaliberAsyncAction.redactErrorReason(
+            "{\"err\": \"Digest username=\\\"aliceEsc\\\", response=\\\"cafebabeEsc\\\"\"}",
+        )
+        assertFalse(jsonEscapedDigest.contains("aliceEsc"))
+        assertFalse(jsonEscapedDigest.contains("cafebabeEsc"))
+        val digestSpace = CaliberAsyncAction.redactErrorReason("401 Digest username=\"uSpace\" response=\"rSpace\"")
+        assertFalse(digestSpace.contains("uSpace"))
+        assertFalse(digestSpace.contains("rSpace"))
+        val digestSemi = CaliberAsyncAction.redactErrorReason("401 Digest username=\"uSemi\"; response=\"rSemi\"")
+        assertFalse(digestSemi.contains("uSemi"))
+        assertFalse(digestSemi.contains("rSemi"))
+        val digestStar = CaliberAsyncAction.redactErrorReason("401 Digest username*=UTF-8''uStar, response=\"rStar\"")
+        assertFalse(digestStar.contains("uStar"))
+        assertFalse(digestStar.contains("rStar"))
+        val digestHeaderSemi = CaliberAsyncAction.redactErrorReason("Authorization: Digest username=\"uHdrSemi\"; response=\"rHdrSemi\"")
+        assertFalse(digestHeaderSemi.contains("uHdrSemi"))
+        assertFalse(digestHeaderSemi.contains("rHdrSemi"))
+        val trailingBackslash = CaliberAsyncAction.redactErrorReason("Bearer \"tokBackslash\\")
+        assertFalse(trailingBackslash.contains("tokBackslash"))
+        val jsonEscapedBearer = CaliberAsyncAction.redactErrorReason("{\"err\": \"Bearer \\\"escTok1 escTok2\\\"\"}")
+        assertFalse(jsonEscapedBearer.contains("escTok1"))
+        assertFalse(jsonEscapedBearer.contains("escTok2"))
+        val jsonTripleEscDigest = CaliberAsyncAction.redactErrorReason(
+            "{\"err\": \"Digest username=\\\"alice\\\\\\\"bob\\\", response=\\\"rTriple\\\"\"}",
+        )
+        assertFalse(jsonTripleEscDigest.contains("alice"))
+        assertFalse(jsonTripleEscDigest.contains("bob"))
+        assertFalse(jsonTripleEscDigest.contains("rTriple"))
+
         assertEquals("Please retry now", CaliberAsyncAction.redactErrorReason("Please retry now"))
         assertEquals("Mapping error — tap Retry", CaliberAsyncAction.redactErrorReason("Mapping error"))
         assertEquals("Companion security pin mismatch — tap Retry", CaliberAsyncAction.redactErrorReason("SPKI error"))

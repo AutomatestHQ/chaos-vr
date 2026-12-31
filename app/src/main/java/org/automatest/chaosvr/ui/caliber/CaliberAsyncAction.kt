@@ -95,29 +95,44 @@ object CaliberAsyncAction {
     const val ERROR_FILL_HEX: String = CaliberVrTokens.GARNET_ERROR // #C4162A
     const val ERROR_BORDER_HEX: String = CaliberVrTokens.DARK_TEXT_PRIMARY // #FFFFFF (WCAG SC 1.4.11)
 
+    private const val ESC_DQ_VAL = """\\"(?:[^"\\]|\\(?:\\\\"|\\|[^"\\]))*(?:\\"|"|\\?$)"""
+    private const val ESC_SQ_VAL = """\\'(?:[^'\\]|\\(?:\\\\'|\\|[^'\\]))*(?:\\'|'|\\?$)"""
+    private const val DQ_VAL = """"(?:\\.|[^"\\])*(?:"|\\?$)"""
+    private const val SQ_VAL = """'(?:\\.|[^'\\])*(?:'|\\?$)"""
+    private const val SECRET_VAL = """(?:$ESC_DQ_VAL|$ESC_SQ_VAL|$DQ_VAL|$SQ_VAL|[^\s"',;&}]+)"""
+    private const val DIGEST_VAL = """(?:$ESC_DQ_VAL|$ESC_SQ_VAL|$DQ_VAL|$SQ_VAL|[^\s",;&}\]]+)"""
+
     private val URI_SCHEME_RE = Regex("""[a-zA-Z][a-zA-Z0-9+.\-]*://\S+""")
+    private val AUTH_HEADER_QUOTED_SCHEME_RE = Regex(
+        """(?i)["']?\b(?:authorization|proxy-authorization)["']?\s*[:=]\s*(?:\\"\s*(?:Bearer|Basic|Digest|Token)\b(?:[^"\\]|\\(?:\\\\"|\\|[^"\\]))*(?:\\"|"|\\?$)|\\'\s*(?:Bearer|Basic|Digest|Token)\b(?:[^'\\]|\\(?:\\\\'|\\|[^'\\]))*(?:\\'|'|\\?$)|"\s*(?:Bearer|Basic|Digest|Token)\b(?:\\.|[^"\\])*(?:"|\\?$)|'\s*(?:Bearer|Basic|Digest|Token)\b(?:\\.|[^'\\])*(?:'|\\?$))""",
+    )
     private val DIGEST_HEADER_RE = Regex(
-        """(?i)["']?\b(?:authorization|proxy-authorization)["']?\s*[:=]\s*["']?Digest\b[^;\r\n}\]]*(?:["'])?""",
+        """(?i)["']?\b(?:authorization|proxy-authorization)["']?\s*[:=]\s*["']?Digest\b[^\r\n}\]]*(?:["'])?""",
     )
     private val AUTH_HEADER_SCHEME_RE = Regex(
-        """(?i)["']?\b(?:authorization|proxy-authorization)["']?\s*[:=]\s*["']?(?:Bearer|Basic|Digest|Token)(?:\s+|[:=]\s*|(?=["']))(?:"[^"]*"|'[^']*'|[^\s"',;&}]+)["']?""",
+        """(?i)["']?\b(?:authorization|proxy-authorization)["']?\s*[:=]\s*(?:Bearer|Basic|Digest|Token)(?:\s+|[:=]\s*|(?=\\?["'](?!\s*[:=])))$SECRET_VAL""",
     )
     private val COOKIE_HEADER_RE = Regex(
-        """(?i)["']?\b(?:set-)?cookie["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\r\n}\]]+)""",
+        """(?i)["']?\b(?:set-)?cookie["']?\s*[:=]\s*(?:$ESC_DQ_VAL|$ESC_SQ_VAL|$DQ_VAL|$SQ_VAL|[^\r\n}\]]+)""",
+    )
+    private val STANDALONE_DIGEST_RE = Regex(
+        """(?i)\bDigest(?:\s+|[:=]\s*)[A-Za-z0-9_*-]+\s*=\s*$DIGEST_VAL(?:(?:\s*[,;]\s*|\s+)[A-Za-z0-9_*-]+\s*=\s*$DIGEST_VAL)*""",
     )
     private val AUTH_SCHEME_RE = Regex(
-        """(?i)\b(Bearer|Basic|Digest|Token)(?:\s+|[:=]\s*|(?=["']))(?:"[^"]*"|'[^']*'|[^\s"',;&}]+)""",
+        """(?i)\b(Bearer|Basic|Digest|Token)(?:\s+|[:=]\s*|(?=\\?["'](?!\s*[:=])))$SECRET_VAL""",
     )
     private val SECRET_KV_RE = Regex(
-        """(?i)(?:["']?(token|pin|spki|secret|password|passwd|key|auth|authorization|cookie|bearer|basic|digest)["']?\s*(?:[:=]|%3D)\s*(?:"[^"]*"|'[^']*'|[^\s"',;&}]+))""",
+        """(?i)["']?(token|pin|spki|secret|password|passwd|key|auth|authorization|cookie|bearer|basic|digest)["']?\s*(?:[:=]|%3D)\s*$SECRET_VAL""",
     )
     private val HEX_SECRET_RE = Regex("""\b[0-9a-fA-F]{32,}\b""")
     private val IPV4_RE = Regex("""\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b""")
     private val IPV6_RE = Regex("""\[?(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}\]?(?::\d+)?""")
     private val UNIX_PATH_RE = Regex("""(?:/[^\s/:,;'"\\]+){2,}""")
     private val WIN_PATH_RE = Regex("""[A-Za-z]:\\[^\s,;'"\\]+(?:\\[^\s,;'"\\]+)*""")
+    private val ZERO_WIDTH_RE = Regex("""[\u00AD\u034F\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]+""")
+    private val MULTI_SPACE_RE = Regex(""" {2,}""")
     private val CONTROL_AND_BIDI_RE = Regex(
-        """[\r\n\t\u0000-\u001F\u007F\u0085\u00A0\u1680\u2000-\u200A\u200E\u200F\u2028\u2029\u202A-\u202E\u202F\u205F\u2066-\u2069\u3000]+""",
+        """[\r\n\t\u0000-\u001F\u007F\u0085\u00A0\u00AD\u034F\u061C\u1680\u180E\u2000-\u200F\u2028\u2029\u202A-\u202E\u202F\u205F\u2060-\u206F\u3000\uFEFF]+""",
     )
 
     fun pressScaleFor(reduceMotion: Boolean): Float =
@@ -207,6 +222,23 @@ object CaliberAsyncAction {
         }
     }
 
+    private fun applyRedactionRules(input: String): String {
+        var safe = URI_SCHEME_RE.replace(input, "[redacted]")
+        safe = AUTH_HEADER_QUOTED_SCHEME_RE.replace(safe, "[redacted]")
+        safe = DIGEST_HEADER_RE.replace(safe, "[redacted]")
+        safe = AUTH_HEADER_SCHEME_RE.replace(safe, "[redacted]")
+        safe = COOKIE_HEADER_RE.replace(safe, "[redacted]")
+        safe = STANDALONE_DIGEST_RE.replace(safe, "Digest [redacted]")
+        safe = AUTH_SCHEME_RE.replace(safe) { match -> "${match.groupValues[1]} [redacted]" }
+        safe = SECRET_KV_RE.replace(safe, "[redacted]")
+        safe = HEX_SECRET_RE.replace(safe, "[redacted]")
+        safe = IPV4_RE.replace(safe, "[host]")
+        safe = IPV6_RE.replace(safe, "[host]")
+        safe = UNIX_PATH_RE.replace(safe, "[path]")
+        safe = WIN_PATH_RE.replace(safe, "[path]")
+        return safe.trim()
+    }
+
     /**
      * Redacts sensitive tokens, URLs, IP addresses, and filesystem paths from async error strings
      * before displaying them in CaliberToastBanner / hint banners with 1-tap Retry.
@@ -214,31 +246,46 @@ object CaliberAsyncAction {
     fun redactErrorReason(raw: String?): String {
         if (raw.isNullOrBlank()) return "Sync failed — tap Retry"
         val cleaned = CONTROL_AND_BIDI_RE.replace(raw, " ").trim()
+        val hasZeroWidth = ZERO_WIDTH_RE.containsMatchIn(raw)
+        val stripped = if (hasZeroWidth) {
+            CONTROL_AND_BIDI_RE.replace(ZERO_WIDTH_RE.replace(raw, ""), " ").trim()
+        } else {
+            cleaned
+        }
+        if (cleaned.isEmpty() && stripped.isEmpty()) return "Sync failed — tap Retry"
         val low = cleaned.lowercase()
+        val lowStripped = stripped.lowercase()
         return when {
-            "sockettimeout" in low || "timed out" in low || "timeout" in low ->
+            "sockettimeout" in low || "timed out" in low || "timeout" in low ||
+                "sockettimeout" in lowStripped || "timed out" in lowStripped || "timeout" in lowStripped ->
                 "Companion timed out — tap Retry"
-            "sslhandshake" in low || "ssl" in low || "certificate" in low || "spki" in low || "pin mismatch" in low ->
+            "sslhandshake" in low || "ssl" in low || "certificate" in low || "spki" in low || "pin mismatch" in low ||
+                "sslhandshake" in lowStripped || "ssl" in lowStripped || "certificate" in lowStripped || "spki" in lowStripped || "pin mismatch" in lowStripped ->
                 "Companion security pin mismatch — tap Retry"
-            "unknownhost" in low || "connectexception" in low || "unreachable" in low ->
+            "unknownhost" in low || "connectexception" in low || "unreachable" in low ||
+                "unknownhost" in lowStripped || "connectexception" in lowStripped || "unreachable" in lowStripped ->
                 "Companion unreachable — check PC & tap Retry"
-            "rejectedexecution" in low ->
+            "rejectedexecution" in low || "rejectedexecution" in lowStripped ->
                 "Sync busy — tap Retry"
-            "ioexception" in low || "securityexception" in low ->
+            "ioexception" in low || "securityexception" in low ||
+                "ioexception" in lowStripped || "securityexception" in lowStripped ->
                 "Library scan error — tap Retry"
             else -> {
-                var safe = URI_SCHEME_RE.replace(cleaned, "[redacted]")
-                safe = DIGEST_HEADER_RE.replace(safe, "[redacted]")
-                safe = AUTH_HEADER_SCHEME_RE.replace(safe, "[redacted]")
-                safe = COOKIE_HEADER_RE.replace(safe, "[redacted]")
-                safe = AUTH_SCHEME_RE.replace(safe) { match -> "${match.groupValues[1]} [redacted]" }
-                safe = SECRET_KV_RE.replace(safe, "[redacted]")
-                safe = HEX_SECRET_RE.replace(safe, "[redacted]")
-                safe = IPV4_RE.replace(safe, "[host]")
-                safe = IPV6_RE.replace(safe, "[host]")
-                safe = UNIX_PATH_RE.replace(safe, "[path]")
-                safe = WIN_PATH_RE.replace(safe, "[path]")
-                safe = safe.trim().take(72)
+                val redactedSpace = applyRedactionRules(cleaned)
+                val safe = if (!hasZeroWidth) {
+                    redactedSpace
+                } else {
+                    val redactedStrip = applyRedactionRules(stripped)
+                    val spaceChanged = redactedSpace != cleaned
+                    val stripChanged = redactedStrip != stripped
+                    val spaceNorm = MULTI_SPACE_RE.replace(redactedSpace, " ")
+                    val stripNorm = MULTI_SPACE_RE.replace(redactedStrip, " ")
+                    when {
+                        !spaceChanged && !stripChanged -> redactedSpace
+                        spaceChanged && stripChanged && spaceNorm == stripNorm -> redactedSpace
+                        else -> ""
+                    }
+                }.take(72)
                 if (safe.isEmpty() || safe == "[redacted]") {
                     "Sync failed — tap Retry"
                 } else if ("retry" in safe.lowercase()) {

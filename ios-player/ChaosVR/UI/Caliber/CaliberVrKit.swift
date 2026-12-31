@@ -235,7 +235,12 @@ public extension CaliberComponentKind {
         darkTheme: Bool = true,
         reduceMotion: Bool? = nil
     ) -> CaliberStateStyle {
-        let l1 = darkTheme ? CaliberVrTokens.darkSurfaceL1Hex : CaliberVrTokens.lightSurfaceL1Hex
+        let l1: String
+        if darkTheme {
+            l1 = CaliberVrTokens.darkSurfaceL1Hex
+        } else {
+            l1 = CaliberVrTokens.lightSurfaceL1Hex
+        }
         let l2 = CaliberVrTokens.surfaceL2Hex(darkTheme: darkTheme)
         let accent = CaliberVrTokens.accentHex(darkTheme: darkTheme)
         let fg = darkTheme ? "#FFFFFF" : "#0F172A"
@@ -770,35 +775,27 @@ public enum CaliberAsyncActionTokens {
         return isOnline ? "Connected" : "Offline · Not synced"
     }
 
-    public static func redactErrorReason(_ raw: String?) -> String {
-        guard let raw, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return "Sync failed - tap Retry"
-        }
-        let cleaned = replacingMatches(
-            in: raw,
-            pattern: "[\\r\\n\\t\\u{0000}-\\u{001F}\\u{007F}\\u{0085}\\u{00A0}\\u{1680}\\u{2000}-\\u{200A}\\u{200E}\\u{200F}\\u{2028}\\u{2029}\\u{202A}-\\u{202E}\\u{202F}\\u{205F}\\u{2066}-\\u{2069}\\u{3000}]+",
-            with: " "
-        ).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty else { return "Sync failed - tap Retry" }
-        let low = cleaned.lowercased()
-        if low.contains("timeout") || low.contains("timed out") {
-            return "Companion timed out - tap Retry"
-        }
-        if low.contains("ssl") || low.contains("spki") || low.contains("pin mismatch") || low.contains("certificate") {
-            return "Companion security pin mismatch - tap Retry"
-        }
-        if low.contains("offline") || low.contains("unreachable") || low.contains("network") {
-            return "Companion unreachable - tap Retry"
-        }
-        var safe = cleaned
+    private static let escDqVal = #"\\"(?:[^"\\]|\\(?:\\\\"|\\|[^"\\]))*(?:\\"|"|\\?$)"#
+    private static let escSqVal = #"\\'(?:[^'\\]|\\(?:\\\\'|\\|[^'\\]))*(?:\\'|'|\\?$)"#
+    private static let dqVal = #""(?:\\.|[^"\\])*(?:"|\\?$)"#
+    private static let sqVal = #"'(?:\\.|[^'\\])*(?:'|\\?$)"#
+    private static let valuePattern = "(?:\(escDqVal)|\(escSqVal)|\(dqVal)|\(sqVal)|[^\\s\"',;&}]+)"
+    private static let digestVal = "(?:\(escDqVal)|\(escSqVal)|\(dqVal)|\(sqVal)|[^\\s\",;&}\\]]+)"
+    private static let zeroWidthPattern = "[\\u00AD\\u034F\\u061C\\u180E\\u200B-\\u200F\\u202A-\\u202E\\u2060-\\u206F\\uFEFF]+"
+    private static let controlAndBidiPattern = "[\\r\\n\\t\\u0000-\\u001F\\u007F\\u0085\\u00A0\\u00AD\\u034F\\u061C\\u1680\\u180E\\u2000-\\u200F\\u2028\\u2029\\u202A-\\u202E\\u202F\\u205F\\u2060-\\u206F\\u3000\\uFEFF]+"
+
+    private static func applyRedactionRules(_ input: String) -> String {
+        var safe = input
         safe = replacingMatches(in: safe, pattern: "[a-zA-Z][a-zA-Z0-9+.\\-]*://\\S+", with: "[redacted]")
-        safe = replacingMatches(in: safe, pattern: "(?i)[\"']?\\b(?:authorization|proxy-authorization)[\"']?\\s*[:=]\\s*[\"']?Digest\\b[^;\\r\\n}\\]]*(?:[\"'])?", with: "[redacted]")
-        safe = replacingMatches(in: safe, pattern: "(?i)[\"']?\\b(?:authorization|proxy-authorization)[\"']?\\s*[:=]\\s*[\"']?(?:Bearer|Basic|Digest|Token)(?:\\s+|[:=]\\s*|(?=[\"']))(?:\"[^\"]*\"|'[^']*'|[^\\s\"',;&}]+)[\"']?", with: "[redacted]")
-        safe = replacingMatches(in: safe, pattern: "(?i)[\"']?\\b(?:set-)?cookie[\"']?\\s*[:=]\\s*(?:\"[^\"]*\"|'[^']*'|[^\\r\\n}\\]]+)", with: "[redacted]")
-        safe = replacingMatches(in: safe, pattern: "(?i)\\b(Bearer|Basic|Digest|Token)(?:\\s+|[:=]\\s*|(?=[\"']))(?:\"[^\"]*\"|'[^']*'|[^\\s\"',;&}]+)", with: "$1 [redacted]")
+        safe = replacingMatches(in: safe, pattern: #"(?i)["']?\b(?:authorization|proxy-authorization)["']?\s*[:=]\s*(?:\\"\s*(?:Bearer|Basic|Digest|Token)\b(?:[^"\\]|\\(?:\\\\"|\\|[^"\\]))*(?:\\"|"|\\?$)|\\'\s*(?:Bearer|Basic|Digest|Token)\b(?:[^'\\]|\\(?:\\\\'|\\|[^'\\]))*(?:\\'|'|\\?$)|"\s*(?:Bearer|Basic|Digest|Token)\b(?:\\.|[^"\\])*(?:"|\\?$)|'\s*(?:Bearer|Basic|Digest|Token)\b(?:\\.|[^'\\])*(?:'|\\?$))"#, with: "[redacted]")
+        safe = replacingMatches(in: safe, pattern: #"(?i)["']?\b(?:authorization|proxy-authorization)["']?\s*[:=]\s*["']?Digest\b[^\r\n}\]]*(?:["'])?"#, with: "[redacted]")
+        safe = replacingMatches(in: safe, pattern: #"(?i)["']?\b(?:authorization|proxy-authorization)["']?\s*[:=]\s*(?:Bearer|Basic|Digest|Token)(?:\s+|[:=]\s*|(?=\\?["'](?!\s*[:=])))"# + valuePattern, with: "[redacted]")
+        safe = replacingMatches(in: safe, pattern: #"(?i)["']?\b(?:set-)?cookie["']?\s*[:=]\s*(?:"# + "\(escDqVal)|\(escSqVal)|\(dqVal)|\(sqVal)|[^\\r\\n}\\]]+)", with: "[redacted]")
+        safe = replacingMatches(in: safe, pattern: #"(?i)\bDigest(?:\s+|[:=]\s*)[A-Za-z0-9_*-]+\s*=\s*"# + digestVal + #"(?:(?:\s*[,;]\s*|\s+)[A-Za-z0-9_*-]+\s*=\s*"# + digestVal + ")*", with: "Digest [redacted]")
+        safe = replacingMatches(in: safe, pattern: #"(?i)\b(Bearer|Basic|Digest|Token)(?:\s+|[:=]\s*|(?=\\?["'](?!\s*[:=])))"# + valuePattern, with: "$1 [redacted]")
         safe = replacingMatches(
             in: safe,
-            pattern: "(?i)[\"']?(token|pin|spki|secret|password|passwd|key|auth|authorization|cookie|bearer|basic|digest)[\"']?\\s*(?:[:=]|%3D)\\s*(?:\"[^\"]*\"|'[^']*'|[^\\s\"',;&}]+)",
+            pattern: #"(?i)["']?(token|pin|spki|secret|password|passwd|key|auth|authorization|cookie|bearer|basic|digest)["']?\s*(?:[:=]|%3D)\s*"# + valuePattern,
             with: "[redacted]"
         )
         safe = replacingMatches(in: safe, pattern: "\\b[0-9a-fA-F]{32,}\\b", with: "[redacted]")
@@ -806,11 +803,70 @@ public enum CaliberAsyncActionTokens {
         safe = replacingMatches(in: safe, pattern: "\\[?(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}\\]?(?::\\d+)?", with: "[host]")
         safe = replacingMatches(in: safe, pattern: "(?:/[^\\s/:,;'\"\\\\]+){2,}", with: "[path]")
         safe = replacingMatches(in: safe, pattern: "[A-Za-z]:\\\\[^\\s,;'\"\\\\]+(?:\\\\[^\\s,;'\"\\\\]+)*", with: "[path]")
+        return safe.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public static func redactErrorReason(_ raw: String?) -> String {
+        guard let raw, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return "Sync failed - tap Retry"
+        }
+        let cleaned = replacingMatches(
+            in: raw,
+            pattern: controlAndBidiPattern,
+            with: " "
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasZeroWidth = hasMatch(in: raw, pattern: zeroWidthPattern)
+        let stripped: String
+        if hasZeroWidth {
+            let withoutZeroWidth = replacingMatches(in: raw, pattern: zeroWidthPattern, with: "")
+            stripped = replacingMatches(in: withoutZeroWidth, pattern: controlAndBidiPattern, with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            stripped = cleaned
+        }
+        guard !cleaned.isEmpty || !stripped.isEmpty else { return "Sync failed - tap Retry" }
+        let low = cleaned.lowercased()
+        let lowStripped = stripped.lowercased()
+        if low.contains("timeout") || low.contains("timed out") || lowStripped.contains("timeout") || lowStripped.contains("timed out") {
+            return "Companion timed out - tap Retry"
+        }
+        if low.contains("ssl") || low.contains("spki") || low.contains("pin mismatch") || low.contains("certificate") ||
+            lowStripped.contains("ssl") || lowStripped.contains("spki") || lowStripped.contains("pin mismatch") || lowStripped.contains("certificate") {
+            return "Companion security pin mismatch - tap Retry"
+        }
+        if low.contains("offline") || low.contains("unreachable") || low.contains("network") ||
+            lowStripped.contains("offline") || lowStripped.contains("unreachable") || lowStripped.contains("network") {
+            return "Companion unreachable - tap Retry"
+        }
+        let redactedSpace = applyRedactionRules(cleaned)
+        let safe: String
+        if !hasZeroWidth {
+            safe = redactedSpace
+        } else {
+            let redactedStrip = applyRedactionRules(stripped)
+            let spaceChanged = redactedSpace != cleaned
+            let stripChanged = redactedStrip != stripped
+            let spaceNorm = replacingMatches(in: redactedSpace, pattern: " {2,}", with: " ")
+            let stripNorm = replacingMatches(in: redactedStrip, pattern: " {2,}", with: " ")
+            if !spaceChanged && !stripChanged {
+                safe = redactedSpace
+            } else if spaceChanged && stripChanged && spaceNorm == stripNorm {
+                safe = redactedSpace
+            } else {
+                safe = ""
+            }
+        }
         let trimmed = String(safe.trimmingCharacters(in: .whitespacesAndNewlines).prefix(72))
         if trimmed.isEmpty || trimmed == "[redacted]" {
             return "Sync failed - tap Retry"
         }
         return trimmed.lowercased().contains("retry") ? trimmed : "\(trimmed) - tap Retry"
+    }
+
+    private static func hasMatch(in text: String, pattern: String) -> Bool {
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return false }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.firstMatch(in: text, options: [], range: range) != nil
     }
 
     private static func replacingMatches(in text: String, pattern: String, with template: String) -> String {
