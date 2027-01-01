@@ -393,6 +393,36 @@ class ReleaseContractTest(unittest.TestCase):
             parsed = json.loads(buf.getvalue())
             self.assertFalse(parsed["ok"])
 
+    def test_standalone_signing_and_release_guide_matches_d21a_d25a_and_is_secret_free(self) -> None:
+        guide = ROOT / "docs" / "SIGNING_AND_RELEASE.md"
+        self.assertTrue(guide.is_file(), "docs/SIGNING_AND_RELEASE.md must exist")
+        text = guide.read_text(encoding="utf-8")
+
+        for token in (
+            "D21-A",
+            "D25-A",
+            "scripts/release/release_contract.py",
+            "preflight",
+            "build-sealed",
+            "verify",
+            "publish-drive",
+            "upgrade-local",
+            "SIGNING_P12_PATH",
+            "SIGNING_PASS_FILE",
+            "SIGNING_FP_FILE",
+            "-template-debug-signed.apk",
+            "cloudflared-adopted-watchdog",
+        ):
+            self.assertIn(token, text, f"docs/SIGNING_AND_RELEASE.md missing required token: {token}")
+
+        # Must pass zero-secret / policy scanner cleanly.
+        self.assertEqual(rc.verify_release_artifacts.scan_for_secret_leaks([guide]), [])
+
+        # Must be linked from AGENTS.md, README.md, and llms.txt.
+        for doc_rel in ("AGENTS.md", "README.md", "llms.txt"):
+            doc_text = (ROOT / doc_rel).read_text(encoding="utf-8")
+            self.assertIn("docs/SIGNING_AND_RELEASE.md", doc_text, f"{doc_rel} must link docs/SIGNING_AND_RELEASE.md")
+
 
 if __name__ == "__main__":
     unittest.main()

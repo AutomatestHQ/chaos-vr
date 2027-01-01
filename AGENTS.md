@@ -1,6 +1,6 @@
 # Chaos VR — Agent Contract
 
-See [llms.txt](llms.txt) for full index and [README.md](README.md) for architecture and Quickstart.
+See [llms.txt](llms.txt) for full index, [README.md](README.md) for architecture and Quickstart, and [docs/SIGNING_AND_RELEASE.md](docs/SIGNING_AND_RELEASE.md) for standalone zero-secret signing (`D21-A`) and default release contract (`D25-A`) rules.
 
 ## Non-Negotiable Invariants
 
