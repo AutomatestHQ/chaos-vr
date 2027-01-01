@@ -6,6 +6,7 @@
 
 - [README.md](README.md): Overview, Quickstart (deterministic & agentic), architecture diagram, Caliber v2.1 + Voxel Emerald tokens, ADR index, and 7-wave roadmap.
 - [AGENTS.md](AGENTS.md): Slim agent working contract, safety invariants, and local verification commands.
+- [docs/SIGNING_AND_RELEASE.md](docs/SIGNING_AND_RELEASE.md): Standalone zero-secret signing (`D21-A`), 5-stage release contract (`D25-A`), and companion upgrade guide.
 - [NOTICE.md](NOTICE.md): Clean-room SPDX, LGPL-2.1+ FFmpeg, and attribution notices.
 - [docs/LGPL-FFMPEG-RELINKING.md](docs/LGPL-FFMPEG-RELINKING.md): Dynamic LGPL FFmpeg relinking documentation.
 
