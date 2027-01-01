@@ -4,7 +4,7 @@ Standalone, zero-secret operational manual for building, signing, verifying, and
 
 ## 1. Non-Negotiable Release & Security Invariants
 
-1. **Default Release-on-Change Rule (`D25-A`):** Whenever source changes merge to `main`, run the 5-stage universal release contract (`scripts/release/release_contract.py`: `preflight` -> `build-sealed` -> `verify` -> `publish-drive` -> `upgrade-local`), verify `SHA256SUMS.txt` and `rclone check --one-way` (`0 differences found`), and update the active companion service before archiving superseded builds.
+1. **Default Release-on-Change Rule (`D25-A`):** Whenever source changes merge to `main`, run the 5-stage universal release contract (`scripts/release/release_contract.py`: `preflight` -> `build-sealed` -> `verify` -> `publish-drive` -> `upgrade-local`): verify `SHA256SUMS.txt` and `rclone check --one-way` (`0 differences found`) in `publish-drive` before archiving superseded Drive assets, then atomically update the active local companion service in `upgrade-local`.
 2. **Commit-Derived CalVer & Invertible `versionCode`:**
    - Version format: `1.<YYYYMMDD>.<INDEX>` (UTC committer date on non-shallow `--first-parent` `main`, 0-based `.0` index) via `tools/rog-baker/chaos_vr_baker/version_resolver.py`.
    - Invertible 32-bit `versionCode = 1 * 100_000_000 + utc_days_since_2026_01_01 * 1_000 + INDEX` (strictly greater than `--baseline-version-code`, default `4`).
@@ -26,6 +26,7 @@ Standalone, zero-secret operational manual for building, signing, verifying, and
 Skip this section when upgrading an existing installation — always reuse your existing `0600` `.p12` keystore.
 
 ```bash
+set -euo pipefail
 install -d -m 0700 "$HOME/.config/chaos-vr/.secrets"
 umask 077
 openssl rand -base64 32 > "$HOME/.config/chaos-vr/.secrets/chaos-vr-release.pass"
@@ -36,11 +37,12 @@ keytool -genkeypair -storetype PKCS12 \
   -dname "CN=Chaos VR Release, O=Automatest"
 
 # Record the lowercase 64-hex signer certificate SHA-256 digest (expected by build_v1_release.py)
-keytool -list -v -storetype PKCS12 \
+CERT_SHA256="$(keytool -list -v -storetype PKCS12 \
   -keystore "$HOME/.config/chaos-vr/.secrets/chaos-vr-release.p12" \
   -storepass:file "$HOME/.config/chaos-vr/.secrets/chaos-vr-release.pass" \
-  | awk '/SHA256:/ { gsub(/:/, "", $2); print tolower($2); exit }' \
-  > "$HOME/.config/chaos-vr/.secrets/chaos-vr-release.sha256"
+  | awk '/SHA256:/ { gsub(/:/, "", $2); print tolower($2); exit }')"
+test "${#CERT_SHA256}" -eq 64
+printf '%s\n' "$CERT_SHA256" > "$HOME/.config/chaos-vr/.secrets/chaos-vr-release.sha256"
 chmod 0600 "$HOME/.config/chaos-vr/.secrets/chaos-vr-release."*
 ```
 
@@ -102,9 +104,13 @@ python3 scripts/release/release_contract.py upgrade-local \
 If signing an unsigned Gradle release APK (`app/build/outputs/apk/release/app-release-unsigned.apk`) directly with Android SDK `build-tools`:
 
 ```bash
+set -euo pipefail
 export SIGNING_P12_PATH="${SIGNING_P12_PATH:-$HOME/.config/chaos-vr/.secrets/chaos-vr-release.p12}"
 export SIGNING_PASS_FILE="${SIGNING_PASS_FILE:-$HOME/.config/chaos-vr/.secrets/chaos-vr-release.pass}"
+export SIGNING_FP_FILE="${SIGNING_FP_FILE:-$HOME/.config/chaos-vr/.secrets/chaos-vr-release.sha256}"
+CALVER="$(python3 scripts/release/release_contract.py preflight --json | python3 -c 'import json, sys; print(json.load(sys.stdin)["version"])')"
 
+mkdir -p dist
 zipalign -p -f -v 4 app/build/outputs/apk/release/app-release-unsigned.apk dist/chaos-vr-aligned.apk
 apksigner sign \
   --ks "$SIGNING_P12_PATH" \
@@ -116,7 +122,10 @@ apksigner sign \
   --out "dist/chaos-vr-v${CALVER}.apk" \
   dist/chaos-vr-aligned.apk
 rm -f dist/*.idsig dist/chaos-vr-aligned.apk
-apksigner verify --min-sdk-version 24 --print-certs "dist/chaos-vr-v${CALVER}.apk"
+ACTUAL_FP="$(apksigner verify --min-sdk-version 24 --print-certs "dist/chaos-vr-v${CALVER}.apk" \
+  | awk -F': ' '/certificate SHA-256 digest:/ { print tolower($2); exit }')"
+EXPECTED_FP="$(awk '{ print tolower($1); exit }' "$SIGNING_FP_FILE")"
+test -n "$ACTUAL_FP" && test "$ACTUAL_FP" = "$EXPECTED_FP"
 ```
 
 ## 4. Cross-OS Companion Setup, Tunnel Persistence & Zero-Secret iOS `xtool`
@@ -129,6 +138,7 @@ apksigner verify --min-sdk-version 24 --print-certs "dist/chaos-vr-v${CALVER}.ap
 - **Companion TLS & Quick Tunnel persistence (`#165`):** Keep `~/.config/chaos-vr/companion-tls/` (`0700`) intact across upgrades so paired mobile headsets retain their leaf SPKI pin (`X-ChaosVR-Server-Proof`), bearer token, and active `cloudflared` Quick Tunnel (`cloudflared-tunnel.json`) without re-scanning QR codes. When the companion adopts an existing live Quick Tunnel PID, `cloudflared-adopted-watchdog` (`tools/rog-baker/chaos_vr_baker/companion_server.py`) monitors process liveness, clears stale readiness/beacon URLs on unexpected exit, and automatically respawns a fresh tunnel.
 - **Zero-secret iOS `.ipa` (`xtool`, no local Xcode archive required for sideloading):**
   ```bash
-  python3 scripts/release/stamp_ios_plist.py --plist ios-player/Support/Info.xtool.plist
+  CALVER="$(python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, "tools/rog-baker"); from chaos_vr_baker import version_resolver; print(version_resolver.derive_from_git(Path.cwd(), major=1)["version"])')"
+  python3 scripts/release/stamp_ios_plist.py --plist ios-player/Support/Info.xtool.plist --version "$CALVER"
   xtool auth status && xtool devices --no-wait && xtool install "chaos-vr-v${CALVER}-ios-unsigned.ipa"
   ```
