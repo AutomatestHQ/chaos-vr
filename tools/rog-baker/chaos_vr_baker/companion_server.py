@@ -66,9 +66,17 @@ MAX_THUMB_CACHE_FILES = 128
 MAX_SPL_DBA = 82.0
 MIN_SPL_DBA = 50.0
 DEFAULT_SENSITIVITY_DB_PER_MW = 100.0
+COPILOT_REST_DURATION_S = 20.0
+_MAX_COPILOT_SEQUENCE = (1 << 63) - 1
+_MAX_COPILOT_ARG_LEN = 64
 COPILOT_ALLOWLIST = frozenset({
     "media.transport",
     "audio.set_volume_cap",
+    "safety.trigger_rest",
+    "safety.end_session",
+    "telemetry.get_status",
+})
+_COPILOT_ARGLESS_COMMANDS = frozenset({
     "safety.trigger_rest",
     "safety.end_session",
     "telemetry.get_status",
@@ -80,21 +88,35 @@ class CopilotConflictError(Exception):
     """Raised when a Dad Co-Pilot command fails replay or rest-sanctuary state checks."""
 
 
+def _safe_finite_float(val: object) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    try:
+        fval = float(val)
+    except OverflowError:
+        return None
+    return fval if math.isfinite(fval) else None
+
+
 def _sanitize_acoustic_bounds(
     sensitivity_db_per_mw: float = DEFAULT_SENSITIVITY_DB_PER_MW,
     max_spl_dba: float = MAX_SPL_DBA,
 ) -> tuple[float, float]:
-    if isinstance(sensitivity_db_per_mw, bool) or not isinstance(sensitivity_db_per_mw, (int, float)):
-        safe_sens = DEFAULT_SENSITIVITY_DB_PER_MW
-    else:
-        sf = float(sensitivity_db_per_mw)
-        safe_sens = max(70.0, min(125.0, sf)) if math.isfinite(sf) else DEFAULT_SENSITIVITY_DB_PER_MW
-    if isinstance(max_spl_dba, bool) or not isinstance(max_spl_dba, (int, float)):
-        clamped_cap = MAX_SPL_DBA
-    else:
-        cf = float(max_spl_dba)
-        clamped_cap = max(MIN_SPL_DBA, min(MAX_SPL_DBA, cf)) if math.isfinite(cf) else MAX_SPL_DBA
+    sf = _safe_finite_float(sensitivity_db_per_mw)
+    safe_sens = max(70.0, min(125.0, sf)) if sf is not None else DEFAULT_SENSITIVITY_DB_PER_MW
+    cf = _safe_finite_float(max_spl_dba)
+    clamped_cap = max(MIN_SPL_DBA, min(MAX_SPL_DBA, cf)) if cf is not None else MAX_SPL_DBA
     return safe_sens, clamped_cap
+
+
+def _overflow_safe_rms(clean: list[float]) -> float:
+    if not clean:
+        return 0.0
+    max_abs = max(abs(v) for v in clean)
+    if max_abs <= 0.0:
+        return 0.0
+    scaled_sq = sum((v / max_abs) ** 2 for v in clean)
+    return max_abs * math.sqrt(scaled_sq / len(clean))
 
 
 def estimate_spl_dba(
@@ -106,13 +128,8 @@ def estimate_spl_dba(
     if not samples:
         return 0.0
     safe_sens, _ = _sanitize_acoustic_bounds(sensitivity_db_per_mw, MAX_SPL_DBA)
-    sum_sq = 0.0
-    for s in samples:
-        val = float(s) if not isinstance(s, bool) and isinstance(s, (int, float)) else 0.0
-        if not math.isfinite(val):
-            val = 0.0
-        sum_sq += val * val
-    rms = math.sqrt(sum_sq / len(samples)) if math.isfinite(sum_sq) else 0.0
+    clean = [v if (v := _safe_finite_float(s)) is not None else 0.0 for s in samples]
+    rms = _overflow_safe_rms(clean)
     if rms <= 1e-9:
         return 0.0
     return max(0.0, safe_sens + 20.0 * math.log10(rms))
@@ -130,15 +147,8 @@ def limit_pcm_82_dba(
     safe_sens, clamped_cap = _sanitize_acoustic_bounds(sensitivity_db_per_mw, max_spl_dba)
     attenuation_db = max(0.0, safe_sens - clamped_cap)
     max_allowed = 10.0 ** (-attenuation_db / 20.0)
-    clean: list[float] = []
-    sum_sq = 0.0
-    for s in samples:
-        val = float(s) if not isinstance(s, bool) and isinstance(s, (int, float)) else 0.0
-        if not math.isfinite(val):
-            val = 0.0
-        clean.append(val)
-        sum_sq += val * val
-    rms = math.sqrt(sum_sq / len(clean)) if math.isfinite(sum_sq) else 1.0
+    clean = [v if (v := _safe_finite_float(s)) is not None else 0.0 for s in samples]
+    rms = _overflow_safe_rms(clean)
     gain = (max_allowed / rms) if (rms > max_allowed and rms > 1e-9) else 1.0
     out: list[float] = []
     for val in clean:
@@ -157,18 +167,32 @@ def limit_pcm_82_dba(
 class DadCopilotSessionState:
     """Thread-safe Dad Co-Pilot control state with monotonic replay protection and <= 82.0 dBA cap."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        rest_duration_s: float = COPILOT_REST_DURATION_S,
+        clock: object | None = None,
+    ) -> None:
         self._lock = threading.Lock()
         self._paused = False
         self._transport_state = "playing"
         self._max_spl_dba = MAX_SPL_DBA
         self._rest_break_active = False
+        self._rest_until_monotonic = 0.0
+        self._rest_duration_s = max(0.0, float(rest_duration_s))
+        self._clock = clock if callable(clock) else time.monotonic
         self._session_ended = False
         self._last_sequence = 0
         self._last_command = ""
 
+    def _refresh_rest_locked(self) -> None:
+        if self._rest_break_active and not self._session_ended:
+            if float(self._clock()) >= self._rest_until_monotonic:
+                self._rest_break_active = False
+
     def status(self) -> dict[str, object]:
         with self._lock:
+            self._refresh_rest_locked()
             return {
                 "paused": self._paused,
                 "transport_state": self._transport_state,
@@ -181,44 +205,65 @@ class DadCopilotSessionState:
             }
 
     def apply_command(self, command: object, arg: object, sequence: object) -> dict[str, object]:
-        if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence <= 0:
+        if (
+            isinstance(sequence, bool)
+            or not isinstance(sequence, int)
+            or sequence <= 0
+            or sequence > _MAX_COPILOT_SEQUENCE
+        ):
             raise ValueError("invalid_sequence")
         if not isinstance(command, str) or command not in COPILOT_ALLOWLIST:
             raise ValueError("command_not_allowlisted")
-        arg_str = "" if arg is None else str(arg).strip()
+        if arg is None:
+            arg_str = ""
+        elif isinstance(arg, bool) or not isinstance(arg, (str, int, float)):
+            raise ValueError("invalid_arg")
+        else:
+            arg_str = str(arg).strip()
+        if len(arg_str) > _MAX_COPILOT_ARG_LEN:
+            raise ValueError("arg_too_long")
+        if command in _COPILOT_ARGLESS_COMMANDS and arg_str != "":
+            raise ValueError("unexpected_arg")
         with self._lock:
+            self._refresh_rest_locked()
             if sequence <= self._last_sequence:
                 raise CopilotConflictError("replay_rejected")
             if command == "media.transport":
                 if arg_str not in _COPILOT_TRANSPORT_ACTIONS:
                     raise ValueError("invalid_transport")
+                if self._session_ended:
+                    raise CopilotConflictError("session_ended")
+                if self._rest_break_active:
+                    raise CopilotConflictError("rest_sanctuary_locked")
                 if arg_str == "pause":
                     self._paused = True
                     self._transport_state = "paused"
                 elif arg_str == "play":
-                    if self._rest_break_active or self._session_ended:
-                        raise CopilotConflictError("rest_sanctuary_locked")
                     self._paused = False
                     self._transport_state = "playing"
                 elif arg_str == "stop":
                     self._paused = False
                     self._transport_state = "stopped"
             elif command == "audio.set_volume_cap":
-                if isinstance(arg, bool):
+                if "_" in arg_str:
                     raise ValueError("invalid_cap")
                 try:
                     dba = float(arg_str)
-                except ValueError as exc:
+                except (ValueError, OverflowError) as exc:
                     raise ValueError("invalid_cap") from exc
                 if not math.isfinite(dba) or dba < MIN_SPL_DBA or dba > MAX_SPL_DBA:
                     raise ValueError("volume_cap_exceeds_82_dba")
                 self._max_spl_dba = dba
             elif command == "safety.trigger_rest":
+                if self._session_ended:
+                    raise CopilotConflictError("session_ended")
                 self._rest_break_active = True
+                self._rest_until_monotonic = float(self._clock()) + self._rest_duration_s
                 self._paused = True
                 self._transport_state = "paused"
             elif command == "safety.end_session":
                 self._session_ended = True
+                self._rest_break_active = False
                 self._paused = True
                 self._transport_state = "stopped"
             self._last_sequence = sequence

@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import hashlib
+import http.client
 import json
 import os
 import pwd
@@ -38,6 +40,8 @@ DEFAULT_OPT_DIR = Path.home() / ".local" / "opt"
 DEFAULT_SERVICE_NAME = "chaos-vr-companion.service"
 
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+_MAX_TLS_TEXT_BYTES = 64 * 1024
 _VERSION_IN_NAME_RE = re.compile(r"-v(\d+\.\d{8}\.\d+)(?:-[^.]+)?\.(?:apk|zip)$", re.IGNORECASE)
 _LEGACY_VERSION_DIR_RE = re.compile(r"^v\d+\.\d{8}\.\d+$")
 _FLAT_REMOTE_VERSION_TAIL_RE = re.compile(r"/v\d+\.\d{8}\.\d+/?$")
@@ -178,7 +182,7 @@ def run_preflight(
         "zipalign": str(zipalign),
         "apksigner": str(apksigner),
         "signing_configured": len(missing_signing) == 0 and len(insecure_signing) == 0,
-        "signing_permissions_ok": len(insecure_signing) == 0,
+        "signing_permissions_ok": len(missing_signing) == 0 and len(insecure_signing) == 0,
     }
 
 
@@ -546,56 +550,123 @@ def _atomic_symlink_swap(link_path: Path, target_dir: Path) -> None:
         raise
 
 
-def _read_text_nofollow(path: Path) -> str:
-    fd = os.open(str(path), os.O_RDONLY | _O_NOFOLLOW)
+def _read_text_nofollow_in_dir(dir_fd: int | None, dir_path: Path, filename: str) -> str:
+    full_path = dir_path / filename
+    try:
+        if dir_fd is not None:
+            fd = os.open(filename, os.O_RDONLY | _O_NOFOLLOW, dir_fd=dir_fd)
+        else:
+            fd = os.open(str(full_path), os.O_RDONLY | _O_NOFOLLOW)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"Refusing symlink file: {full_path}") from exc
+        raise
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
-            raise ValueError(f"Refusing non-regular file: {path}")
+            raise ValueError(f"Refusing non-regular file: {full_path}")
+        if st.st_size > _MAX_TLS_TEXT_BYTES:
+            raise ValueError(f"Refusing oversized TLS/token file: {full_path}")
         with os.fdopen(fd, "r", encoding="utf-8") as fh:
             fd = -1
-            return fh.read()
+            return fh.read(_MAX_TLS_TEXT_BYTES + 1)
     finally:
         if fd >= 0:
             os.close(fd)
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Fail-closed redirect handler so bearer tokens are never forwarded across origins."""
+
+    def redirect_request(  # type: ignore[override]
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> None:
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"Refusing HTTP redirect ({code})",
+            headers,
+            fp,
+        )
+
+
+def _open_health_request(
+    req: urllib.request.Request,
+    *,
+    ssl_ctx: ssl.SSLContext | None,
+    timeout: float = 5.0,
+) -> Any:
+    handlers: list[urllib.request.BaseHandler] = [_NoRedirectHandler()]
+    if ssl_ctx is not None:
+        handlers.append(urllib.request.HTTPSHandler(context=ssl_ctx))
+    opener = urllib.request.build_opener(*handlers)
+    return opener.open(req, timeout=timeout)
+
+
 def _probe_companion_health(health_url: str, *, companion_tls_dir: Path | None = None) -> int:
-    """Probe companion /api/v1/health using pinned leaf-cert.pem (or legacy cert.pem) and X-ChaosVR-Token."""
+    """Probe companion /api/v1/health using pinned leaf-cert.pem (or legacy cert.pem) over TLSv1.3 without redirects."""
     clean_url = health_url.strip()
     parsed = urllib.parse.urlsplit(clean_url)
+    is_https = parsed.scheme.lower() == "https"
     headers: dict[str, str] = {}
     ssl_ctx: ssl.SSLContext | None = None
 
-    if companion_tls_dir is not None:
+    if is_https and companion_tls_dir is not None:
         tls_raw = companion_tls_dir.expanduser()
-        if tls_raw.is_symlink():
-            raise ValueError(f"Refusing symlink companion_tls_dir: {tls_raw}")
-        if tls_raw.is_dir():
-            if parsed.scheme.lower() == "https":
-                leaf_cert = tls_raw / "leaf-cert.pem"
-                legacy_cert = tls_raw / "cert.pem"
-                cert_pem: Path | None = None
-                if leaf_cert.is_symlink():
-                    raise ValueError(f"Refusing symlink TLS certificate: {leaf_cert}")
-                if leaf_cert.is_file():
-                    cert_pem = leaf_cert
-                elif legacy_cert.is_symlink():
-                    raise ValueError(f"Refusing symlink TLS certificate: {legacy_cert}")
-                elif legacy_cert.is_file():
-                    cert_pem = legacy_cert
-                if cert_pem is not None:
-                    ssl_ctx = ssl.create_default_context(cafile=str(cert_pem))
-            token_path = tls_raw / "token.hex"
-            if token_path.is_symlink():
-                raise ValueError(f"Refusing symlink companion token: {token_path}")
-            if token_path.is_file():
-                token = _read_text_nofollow(token_path).strip()
-                if token:
-                    headers["X-ChaosVR-Token"] = token
+        dir_fd: int | None = None
+        try:
+            if _O_DIRECTORY:
+                try:
+                    dir_fd = os.open(str(tls_raw), os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW)
+                except FileNotFoundError:
+                    raise FileNotFoundError(
+                        f"Missing companion_tls_dir for pinned HTTPS health probe: {tls_raw}"
+                    ) from None
+                except OSError as exc:
+                    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                        raise ValueError(f"Refusing symlink or non-directory companion_tls_dir: {tls_raw}") from exc
+                    raise
+            else:
+                if tls_raw.is_symlink():
+                    raise ValueError(f"Refusing symlink companion_tls_dir: {tls_raw}")
+                if not tls_raw.is_dir():
+                    raise FileNotFoundError(
+                        f"Missing companion_tls_dir for pinned HTTPS health probe: {tls_raw}"
+                    )
+
+            cert_text: str | None = None
+            try:
+                cert_text = _read_text_nofollow_in_dir(dir_fd, tls_raw, "leaf-cert.pem")
+            except FileNotFoundError:
+                try:
+                    cert_text = _read_text_nofollow_in_dir(dir_fd, tls_raw, "cert.pem")
+                except FileNotFoundError:
+                    cert_text = None
+            if not cert_text or not cert_text.strip():
+                raise FileNotFoundError(
+                    f"Missing pinned leaf-cert.pem (or legacy cert.pem) in {tls_raw}"
+                )
+            ssl_ctx = ssl.create_default_context(cadata=cert_text)
+            ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+
+            try:
+                token = _read_text_nofollow_in_dir(dir_fd, tls_raw, "token.hex").strip()
+            except FileNotFoundError:
+                token = ""
+            if token:
+                headers["X-ChaosVR-Token"] = token
+        finally:
+            if dir_fd is not None:
+                os.close(dir_fd)
 
     req = urllib.request.Request(clean_url, headers=headers)
-    with urllib.request.urlopen(req, context=ssl_ctx, timeout=5) as resp:
+    with _open_health_request(req, ssl_ctx=ssl_ctx, timeout=5) as resp:
         return int(getattr(resp, "status", 200))
 
 
@@ -723,6 +794,7 @@ def upgrade_local_baker(
         except (
             OSError,
             ValueError,
+            http.client.HTTPException,
             urllib.error.URLError,
             subprocess.CalledProcessError,
             subprocess.TimeoutExpired,
@@ -819,6 +891,11 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "build-sealed":
+            insecure_signing = _check_signing_files_mode()
+            if insecure_signing:
+                raise PermissionError(
+                    f"Owner signing file(s) must be mode 0600/0400 owned by current uid: {', '.join(insecure_signing)}"
+                )
             build_argv: list[str] = ["--dist-dir", str(args.dist_dir)]
             if args.version is not None:
                 build_argv += ["--version", args.version]
@@ -899,6 +976,7 @@ def main(argv: list[str] | None = None) -> int:
         OSError,
         RuntimeError,
         ValueError,
+        http.client.HTTPException,
         subprocess.CalledProcessError,
         subprocess.TimeoutExpired,
         zipfile.BadZipFile,

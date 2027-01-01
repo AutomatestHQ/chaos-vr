@@ -1855,7 +1855,9 @@ class CompanionServerTest(unittest.TestCase):
                     # Unauthenticated copilot status MUST fail closed (401).
                     with self.assertRaises(urllib.error.HTTPError) as unauth_ctx:
                         urllib.request.urlopen(f"{base}/api/v1/copilot/status", context=ctx, timeout=5)
-                    self.assertEqual(unauth_ctx.exception.code, 401)
+                    with unauth_ctx.exception as err_fp:
+                        self.assertEqual(err_fp.code, 401)
+                        self.assertEqual(json.loads(err_fp.read().decode("utf-8"))["error"], "unauthorized")
 
                     def _authed_json(path: str, payload: dict[str, object] | None = None) -> dict[str, object]:
                         nonce = secrets.token_hex(16)
@@ -1878,6 +1880,21 @@ class CompanionServerTest(unittest.TestCase):
                             )
                             return json.loads(resp.read().decode("utf-8"))
 
+                    def _expect_copilot_error(payload: dict[str, object], expected_code: int, expected_err: str) -> None:
+                        req = urllib.request.Request(
+                            f"{base}/api/v1/copilot/command",
+                            data=json.dumps(payload).encode("utf-8"),
+                            headers={"X-ChaosVR-Token": srv.token, "Content-Type": "application/json"},
+                            method="POST",
+                        )
+                        with self.assertRaises(urllib.error.HTTPError) as err_ctx:
+                            urllib.request.urlopen(req, context=ctx, timeout=5)
+                        with err_ctx.exception as err_fp:
+                            self.assertEqual(err_fp.code, expected_code)
+                            body = json.loads(err_fp.read().decode("utf-8"))
+                            self.assertEqual(body["error"], expected_err)
+                            self.assertEqual(body["coppa_egress_bytes"], 0)
+
                     health = _authed_json("/api/v1/health")
                     self.assertEqual(health["status"], "ok")
                     self.assertEqual(health["tunnel_url"], fresh_url)
@@ -1886,22 +1903,28 @@ class CompanionServerTest(unittest.TestCase):
                     self.assertLessEqual(float(health["audio_cap_dba"]), MAX_SPL_DBA)
                     self.assertFalse(health["copilot_paused"])
 
-                    # 3. Non-bypassable <= 82.0 dBA audio limiter on hot + poisoned PCM & HTTP cap validation.
+                    # 3. Non-bypassable <= 82.0 dBA audio limiter on hot, poisoned, and overflow PCM + HTTP cap validation.
                     hot_pcm = [1.0, -1.0, float("nan"), float("inf"), float("-inf"), 0.95] * 64
                     limited_82 = limit_pcm_82_dba(hot_pcm, max_spl_dba=float(health["audio_cap_dba"]))
                     self.assertTrue(all(math.isfinite(s) for s in limited_82))
                     self.assertLessEqual(estimate_spl_dba(limited_82), MAX_SPL_DBA + 1e-6)
+                    # Overflow-safe SPL estimation and limiting for huge finite floats and ints.
+                    self.assertGreater(estimate_spl_dba([1e200, -1e200]), 1000.0)
+                    limited_huge = limit_pcm_82_dba([1e200, -1e200, 10**400])
+                    self.assertTrue(all(math.isfinite(s) for s in limited_huge))
+                    self.assertLessEqual(estimate_spl_dba(limited_huge), MAX_SPL_DBA + 1e-6)
 
-                    # Exceeding 82.0 dBA via Dad Co-Pilot MUST fail closed (HTTP 400).
-                    bad_cap_req = urllib.request.Request(
-                        f"{base}/api/v1/copilot/command",
-                        data=json.dumps({"command": "audio.set_volume_cap", "arg": "85.0", "sequence": 1}).encode("utf-8"),
-                        headers={"X-ChaosVR-Token": srv.token, "Content-Type": "application/json"},
-                        method="POST",
-                    )
-                    with self.assertRaises(urllib.error.HTTPError) as cap_err:
-                        urllib.request.urlopen(bad_cap_req, context=ctx, timeout=5)
-                    self.assertEqual(cap_err.exception.code, 400)
+                    # Invalid sequence, arg types, underscore literals, and out-of-range caps fail closed (HTTP 400).
+                    _expect_copilot_error({"command": "audio.set_volume_cap", "arg": "85.0", "sequence": 1}, 400, "volume_cap_exceeds_82_dba")
+                    _expect_copilot_error({"command": "audio.set_volume_cap", "arg": "49.5", "sequence": 1}, 400, "volume_cap_exceeds_82_dba")
+                    _expect_copilot_error({"command": "audio.set_volume_cap", "arg": "7_5.0", "sequence": 1}, 400, "invalid_cap")
+                    _expect_copilot_error({"command": "audio.set_volume_cap", "arg": True, "sequence": 1}, 400, "invalid_arg")
+                    _expect_copilot_error({"command": "audio.set_volume_cap", "arg": "nan", "sequence": 1}, 400, "volume_cap_exceeds_82_dba")
+                    _expect_copilot_error({"command": "media.transport", "arg": "pause", "sequence": True}, 400, "invalid_sequence")
+                    _expect_copilot_error({"command": "media.transport", "arg": "pause", "sequence": 0}, 400, "invalid_sequence")
+                    _expect_copilot_error({"command": "media.transport", "arg": "pause", "sequence": -5}, 400, "invalid_sequence")
+                    _expect_copilot_error({"command": "media.transport", "arg": "pause", "sequence": (1 << 63)}, 400, "invalid_sequence")
+                    _expect_copilot_error({"command": "telemetry.get_status", "arg": "unexpected", "sequence": 1}, 400, "unexpected_arg")
 
                     # Lowering cap to 75.0 dBA succeeds and drives limiter <= 75.0 dBA.
                     cap_ok = _authed_json(
@@ -1913,7 +1936,7 @@ class CompanionServerTest(unittest.TestCase):
                     limited_75 = limit_pcm_82_dba(hot_pcm, max_spl_dba=float(cap_ok["max_spl_dba"]))
                     self.assertLessEqual(estimate_spl_dba(limited_75), 75.0 + 1e-6)
 
-                    # 4. Real Dad Co-Pilot pause -> replay rejection -> resume -> rest-lock round-trip.
+                    # 4. Real Dad Co-Pilot pause -> replay rejection -> resume -> rest-lock -> session-end round-trip.
                     paused = _authed_json(
                         "/api/v1/copilot/command",
                         {"command": "media.transport", "arg": "pause", "sequence": 2},
@@ -1926,15 +1949,7 @@ class CompanionServerTest(unittest.TestCase):
                     self.assertEqual(status_paused["coppa_egress_bytes"], 0)
 
                     # Replay of sequence=2 MUST fail closed with HTTP 409.
-                    replay_req = urllib.request.Request(
-                        f"{base}/api/v1/copilot/command",
-                        data=json.dumps({"command": "media.transport", "arg": "pause", "sequence": 2}).encode("utf-8"),
-                        headers={"X-ChaosVR-Token": srv.token, "Content-Type": "application/json"},
-                        method="POST",
-                    )
-                    with self.assertRaises(urllib.error.HTTPError) as replay_err:
-                        urllib.request.urlopen(replay_req, context=ctx, timeout=5)
-                    self.assertEqual(replay_err.exception.code, 409)
+                    _expect_copilot_error({"command": "media.transport", "arg": "pause", "sequence": 2}, 409, "replay_rejected")
 
                     resumed = _authed_json(
                         "/api/v1/copilot/command",
@@ -1944,27 +1959,48 @@ class CompanionServerTest(unittest.TestCase):
                     self.assertEqual(resumed["transport_state"], "playing")
                     self.assertEqual(resumed["coppa_egress_bytes"], 0)
 
-                    # 20-20-20 Rest Sanctuary locks transport play fail-closed (HTTP 409).
+                    # 20-20-20 Rest Sanctuary locks ALL media.transport (play & stop) fail-closed (HTTP 409).
                     rest_res = _authed_json(
                         "/api/v1/copilot/command",
                         {"command": "safety.trigger_rest", "arg": "", "sequence": 4},
                     )
                     self.assertTrue(rest_res["rest_break_active"])
                     self.assertTrue(rest_res["paused"])
-                    play_in_rest = urllib.request.Request(
-                        f"{base}/api/v1/copilot/command",
-                        data=json.dumps({"command": "media.transport", "arg": "play", "sequence": 5}).encode("utf-8"),
-                        headers={"X-ChaosVR-Token": srv.token, "Content-Type": "application/json"},
-                        method="POST",
+                    _expect_copilot_error({"command": "media.transport", "arg": "play", "sequence": 5}, 409, "rest_sanctuary_locked")
+                    _expect_copilot_error({"command": "media.transport", "arg": "stop", "sequence": 5}, 409, "rest_sanctuary_locked")
+                    self.assertTrue(_authed_json("/api/v1/copilot/status")["paused"])
+
+                    # safety.end_session permanently ends session and locks transport commands fail-closed (HTTP 409).
+                    ended = _authed_json(
+                        "/api/v1/copilot/command",
+                        {"command": "safety.end_session", "arg": "", "sequence": 5},
                     )
-                    with self.assertRaises(urllib.error.HTTPError) as rest_err:
-                        urllib.request.urlopen(play_in_rest, context=ctx, timeout=5)
-                    self.assertEqual(rest_err.exception.code, 409)
+                    self.assertTrue(ended["session_ended"])
+                    self.assertTrue(ended["paused"])
+                    self.assertEqual(ended["transport_state"], "stopped")
+                    _expect_copilot_error({"command": "media.transport", "arg": "play", "sequence": 6}, 409, "session_ended")
+                    _expect_copilot_error({"command": "media.transport", "arg": "pause", "sequence": 6}, 409, "session_ended")
+                    _expect_copilot_error({"command": "media.transport", "arg": "stop", "sequence": 6}, 409, "session_ended")
                 finally:
                     srv.shutdown()
                     th.join(timeout=5)
             finally:
                 tunnel_mgr.stop()
+
+        # Verify 20-20-20 monotonic rest window expires cleanly without permanent lockout.
+        from chaos_vr_baker.companion_server import DadCopilotSessionState
+
+        now_s = [100.0]
+        cp_timer = DadCopilotSessionState(rest_duration_s=20.0, clock=lambda: now_s[0])
+        cp_timer.apply_command("safety.trigger_rest", "", 1)
+        self.assertTrue(cp_timer.status()["rest_break_active"])
+        now_s[0] = 119.5
+        self.assertTrue(cp_timer.status()["rest_break_active"])
+        now_s[0] = 120.0
+        self.assertFalse(cp_timer.status()["rest_break_active"])
+        res_after_rest = cp_timer.apply_command("media.transport", "play", 2)
+        self.assertFalse(res_after_rest["paused"])
+        self.assertEqual(res_after_rest["transport_state"], "playing")
 
         # 5. Caliber v2.1 Voxel Emerald contrast + reduced-motion + CaliberAsyncAction + COPPA zero-egress.
         hud = vr_spatial_design_md_compiler.compile_vr_spatial_hud_manifest(

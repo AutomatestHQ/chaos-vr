@@ -287,7 +287,7 @@ class ReleaseContractTest(unittest.TestCase):
             cur_link = opt_dir / "chaos-vr-baker-current"
             os.symlink(str(prev_dir), str(cur_link))
             with mock.patch.object(rc.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "Linger=yes\n", "")), \
-                 mock.patch.object(rc.urllib.request, "urlopen", side_effect=OSError("connection refused")):
+                 mock.patch.object(rc, "_open_health_request", side_effect=OSError("connection refused")):
                 with self.assertRaises(RuntimeError) as ctx:
                     rc.upgrade_local_baker(
                         bzip,
@@ -342,29 +342,33 @@ class ReleaseContractTest(unittest.TestCase):
                 def __exit__(self, *args: object) -> None:
                     pass
 
-            fake_ctx = object()
+            class _FakeCtx:
+                minimum_version: object = None
 
-            def fake_urlopen(req: object, *, context: object = None, timeout: float = 0) -> _FakeResp:
+            fake_ctx = _FakeCtx()
+
+            def fake_open(req: object, *, ssl_ctx: object = None, timeout: float = 0) -> _FakeResp:
                 captured["req"] = req
-                captured["context"] = context
+                captured["context"] = ssl_ctx
                 return _FakeResp()
 
             with mock.patch.object(rc.ssl, "create_default_context", return_value=fake_ctx) as ctx_mock, \
-                 mock.patch.object(rc.urllib.request, "urlopen", side_effect=fake_urlopen):
+                 mock.patch.object(rc, "_open_health_request", side_effect=fake_open):
                 status = rc._probe_companion_health(
                     "https://127.0.0.1:8765/api/v1/health",
                     companion_tls_dir=tls_dir,
                 )
             self.assertEqual(status, 200)
-            ctx_mock.assert_called_once_with(cafile=str(tls_dir / "leaf-cert.pem"))
+            ctx_mock.assert_called_once_with(cadata="LEAF-CERT\n")
             self.assertIs(captured["context"], fake_ctx)
+            self.assertEqual(fake_ctx.minimum_version, rc.ssl.TLSVersion.TLSv1_3)
             req_obj = captured["req"]
             self.assertEqual(req_obj.get_header("X-chaosvr-token"), "0123456789abcdef0123456789abcdef")
 
             # Legacy cert.pem fallback remains supported when leaf-cert.pem is absent.
             (tls_dir / "leaf-cert.pem").unlink()
             with mock.patch.object(rc.ssl, "create_default_context", return_value=fake_ctx) as legacy_ctx_mock, \
-                 mock.patch.object(rc.urllib.request, "urlopen", side_effect=fake_urlopen):
+                 mock.patch.object(rc, "_open_health_request", side_effect=fake_open):
                 self.assertEqual(
                     rc._probe_companion_health(
                         "https://127.0.0.1:8765/api/v1/health",
@@ -372,7 +376,68 @@ class ReleaseContractTest(unittest.TestCase):
                     ),
                     200,
                 )
-            legacy_ctx_mock.assert_called_once_with(cafile=str(tls_dir / "cert.pem"))
+            legacy_ctx_mock.assert_called_once_with(cadata="LEGACY-CERT\n")
+
+            # Cleartext http:// NEVER attaches X-ChaosVR-Token even when companion_tls_dir exists.
+            captured.clear()
+            with mock.patch.object(rc, "_open_health_request", side_effect=fake_open):
+                self.assertEqual(
+                    rc._probe_companion_health(
+                        "http://127.0.0.1:8765/api/v1/health",
+                        companion_tls_dir=tls_dir,
+                    ),
+                    200,
+                )
+            self.assertIsNone(captured["context"])
+            self.assertIsNone(captured["req"].get_header("X-chaosvr-token"))
+
+            # Missing both leaf-cert.pem and cert.pem on https:// fails closed (zero OS CA fallback).
+            (tls_dir / "cert.pem").unlink()
+            with self.assertRaises(FileNotFoundError):
+                rc._probe_companion_health(
+                    "https://127.0.0.1:8765/api/v1/health",
+                    companion_tls_dir=tls_dir,
+                )
+
+            # Non-regular leaf-cert.pem (directory) fails closed without falling back to cert.pem.
+            (tls_dir / "cert.pem").write_text("LEGACY-CERT\n", encoding="utf-8")
+            (tls_dir / "leaf-cert.pem").mkdir()
+            with self.assertRaises(ValueError):
+                rc._probe_companion_health(
+                    "https://127.0.0.1:8765/api/v1/health",
+                    companion_tls_dir=tls_dir,
+                )
+            (tls_dir / "leaf-cert.pem").rmdir()
+
+            # Symlink companion_tls_dir, cert.pem, and token.hex fail closed.
+            sym_dir_link = root / "sym-tls-dir"
+            sym_dir_link.symlink_to(tls_dir)
+            with self.assertRaises(ValueError):
+                rc._probe_companion_health(
+                    "https://127.0.0.1:8765/api/v1/health",
+                    companion_tls_dir=sym_dir_link,
+                )
+            (tls_dir / "cert.pem").unlink()
+            real_cert = root / "real.pem"
+            real_cert.write_text("REAL\n", encoding="utf-8")
+            (tls_dir / "cert.pem").symlink_to(real_cert)
+            with self.assertRaises(ValueError):
+                rc._probe_companion_health(
+                    "https://127.0.0.1:8765/api/v1/health",
+                    companion_tls_dir=tls_dir,
+                )
+            (tls_dir / "cert.pem").unlink()
+            (tls_dir / "leaf-cert.pem").write_text("LEAF-CERT\n", encoding="utf-8")
+            (tls_dir / "token.hex").unlink()
+            real_tok = root / "real.tok"
+            real_tok.write_text("0123456789abcdef0123456789abcdef\n", encoding="utf-8")
+            (tls_dir / "token.hex").symlink_to(real_tok)
+            with mock.patch.object(rc.ssl, "create_default_context", return_value=fake_ctx):
+                with self.assertRaises(ValueError):
+                    rc._probe_companion_health(
+                        "https://127.0.0.1:8765/api/v1/health",
+                        companion_tls_dir=tls_dir,
+                    )
 
             # 4. systemctl failure triggers symlink rollback to previous version
             prev_dir = opt_dir / "chaos-vr-baker-v1.20261231.14"
@@ -510,6 +575,58 @@ class ReleaseContractTest(unittest.TestCase):
                         )
                     self.assertIn("rolled back current symlink", str(ctx_rb.exception))
                 self.assertEqual(Path(os.readlink(cur_link)), prev_dir)
+
+                # HTTPException (e.g. BadStatusLine) during probe also rolls back symlink cleanly.
+                import http.client
+
+                with mock.patch.object(
+                    rc.subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess([], 0, "Linger=yes\n", ""),
+                ), mock.patch.object(
+                    rc,
+                    "_open_health_request",
+                    side_effect=http.client.BadStatusLine("truncated"),
+                ):
+                    with self.assertRaises(RuntimeError) as ctx_http:
+                        rc.upgrade_local_baker(
+                            bzip,
+                            opt_dir=opt_dir,
+                            force=True,
+                            restart_service=True,
+                            health_url=health_url,
+                            companion_tls_dir=cert_dir,
+                        )
+                    self.assertIn("rolled back current symlink", str(ctx_http.exception))
+                self.assertEqual(Path(os.readlink(cur_link)), prev_dir)
+
+                # 3xx redirect MUST fail closed without forwarding X-ChaosVR-Token.
+                from http.server import BaseHTTPRequestHandler, HTTPServer
+
+                class _RedirectHandler(BaseHTTPRequestHandler):
+                    def do_GET(self) -> None:
+                        self.send_response(302)
+                        self.send_header("Location", "http://127.0.0.1:1/steal")
+                        self.end_headers()
+
+                    def log_message(self, format: str, *args: object) -> None:
+                        return
+
+                redir_srv = HTTPServer(("127.0.0.1", 0), _RedirectHandler)
+                r_th = threading.Thread(target=redir_srv.serve_forever, daemon=True)
+                r_th.start()
+                try:
+                    with self.assertRaises(urllib.error.HTTPError) as redir_err:
+                        rc._probe_companion_health(
+                            f"http://127.0.0.1:{redir_srv.server_address[1]}/api/v1/health",
+                            companion_tls_dir=cert_dir,
+                        )
+                    with redir_err.exception as err_fp:
+                        self.assertEqual(err_fp.code, 302)
+                finally:
+                    redir_srv.shutdown()
+                    redir_srv.server_close()
+                    r_th.join(timeout=5)
             finally:
                 srv.shutdown()
                 th.join(timeout=5)
@@ -572,8 +689,25 @@ class ReleaseContractTest(unittest.TestCase):
                     with mock.patch.dict(os.environ, env_patch, clear=False):
                         with self.assertRaises(PermissionError):
                             rc.run_preflight(ROOT, version="1.20270101.8", skip_signing_check=False)
+                        # build-sealed CLI also fails closed on insecure 0644/0660/0700 signing modes.
+                        buf = io.StringIO()
+                        with redirect_stdout(buf):
+                            code = rc.main([
+                                "build-sealed",
+                                "--version", "1.20270101.8",
+                                "--json",
+                            ])
+                        self.assertEqual(code, 1)
+                        self.assertFalse(json.loads(buf.getvalue())["ok"])
                 for f in (p12, pw, fp):
                     os.chmod(f, 0o600)
+
+                # skip_signing_check=True with missing files reports signing_permissions_ok=False.
+                pw.unlink()
+                with mock.patch.dict(os.environ, env_patch, clear=False):
+                    res_miss = rc.run_preflight(ROOT, version="1.20270101.8", skip_signing_check=True)
+                self.assertFalse(res_miss["signing_configured"])
+                self.assertFalse(res_miss["signing_permissions_ok"])
 
 
 if __name__ == "__main__":
