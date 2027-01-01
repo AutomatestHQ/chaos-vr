@@ -264,7 +264,13 @@ def main(argv: list[str] | None = None) -> int:
             beacon_interval_s=eff_beacon_interval,
         )
         server.attach_tunnel_manager(tunnel_mgr)
-        tunnel_url = tunnel_mgr.start(timeout_s=25.0)
+        try:
+            tunnel_url = tunnel_mgr.start(timeout_s=25.0)
+        except (OSError, ValueError) as exc:
+            print(f"[ERROR] Failed to start tunnel manager: {exc}", file=sys.stderr)
+            tunnel_mgr.stop()
+            server.shutdown()
+            return 2
         ver_info = resolve_baker_version(Path(__file__))
         relay_suffix = (
             f"&relay={urllib.parse.quote(eff_relay, safe='')}"

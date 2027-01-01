@@ -1687,9 +1687,18 @@ class CompanionServerTest(unittest.TestCase):
                 finally:
                     mgr_empty_url.stop()
 
-            # 12. Dotless base64 JSON Cloudflare tunnel token is redacted even without active_token binding.
+            # 12. Standard & URL-safe base64 JSON Cloudflare tunnel tokens (+, /, ==) are fully redacted.
+            import base64
             dotless_cf_tok = "eyJhIjoiMTIzNDU2Nzg5MCIsInQiOiJhYmNkZWZnaGlqa2xtbm9wIiwicyI6InNlY3JldCJ9"
-            self.assertNotIn(dotless_cf_tok, redact_tunnel_output(f"failed token {dotless_cf_tok}"))
+            std_b64_tok = base64.b64encode(
+                b'{"a":"0123456789abcdef0123456789abcdef","t":"11111111-2222-3333-4444-555555555555","s":"???>>>~~~secret1234567890"}'
+            ).decode("ascii")
+            early_slash_tok = base64.b64encode(
+                b'{"a":"?>?","t":"11111111-2222-3333-4444-555555555555","s":"superSecretKey999999"}'
+            ).decode("ascii")
+            for raw_tok in (dotless_cf_tok, std_b64_tok, early_slash_tok):
+                red = redact_tunnel_output(f"ERR auth failed {raw_tok} end")
+                self.assertEqual(red, "ERR auth failed <REDACTED> end")
 
 
 if __name__ == "__main__":

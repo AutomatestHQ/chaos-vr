@@ -46,7 +46,7 @@ CALIBER_SETTLED_SUCCESS_RESET_MS = 1200
 _HEX_8_SCAN_RE = re.compile(r"(?:#|\b0[xX])([0-9A-Fa-f]{8})(?![0-9A-Fa-f])")
 _HEX_6_SCAN_RE = re.compile(r"(?:#|\b0[xX])([0-9A-Fa-f]{6})(?![0-9A-Fa-f])")
 _RGB_FUNC_RE = re.compile(
-    r"(?i)\brgba?\(\s*(\d{1,3})\s*[,\s]\s*(\d{1,3})\s*[,\s]\s*(\d{1,3})(?:\s*[,/]\s*[^)]+)?\s*\)"
+    r"(?i)\brgba?\(\s*(\d{1,3})(?:\s*,\s*|\s+)(\d{1,3})(?:\s*,\s*|\s+)(\d{1,3})(?:\s*[,/]\s*[^)]+)?\s*\)"
 )
 _HEX_6_RE = re.compile(r"\A#?([0-9A-Fa-f]{6})\Z")
 
@@ -182,26 +182,29 @@ def _unwrap_dtcg_color(value: object, role: str) -> str:
 
 def _validate_nested_pairs(obj: object, *, path: str = "dtcg", in_pairs: bool = False) -> None:
     if isinstance(obj, Mapping):
+        if in_pairs and not obj:
+            raise ValueError(f"{path} must not be an empty pair mapping")
         has_fg = "fg" in obj
         has_bg = "bg" in obj
         if has_fg and has_bg:
             fg_raw = _unwrap_dtcg_color(obj["fg"], f"{path}.fg")
             bg_raw = _unwrap_dtcg_color(obj["bg"], f"{path}.bg")
             validate_voxel_emerald_pair(fg_raw, bg_raw, role=path)
-            return
-        if has_fg ^ has_bg:
+        elif has_fg ^ has_bg:
             raise ValueError(f"{path} declares only one of 'fg'/'bg'; both are required for contrast verification")
         for key, val in obj.items():
             key_str = str(key)
+            if has_fg and has_bg and key_str in ("fg", "bg"):
+                continue
             child_path = f"{path}.{key_str}"
             if key_str == "pairs":
                 if not isinstance(val, Mapping):
                     raise ValueError(f"{child_path} must be a mapping of named fg/bg color pairs")
                 _validate_nested_pairs(val, path=child_path, in_pairs=True)
-            elif in_pairs and not isinstance(val, Mapping):
+            elif in_pairs and not (has_fg and has_bg) and not isinstance(val, Mapping):
                 raise ValueError(f"{child_path} must be a mapping with 'fg' and 'bg' keys")
             else:
-                _validate_nested_pairs(val, path=child_path, in_pairs=in_pairs)
+                _validate_nested_pairs(val, path=child_path, in_pairs=(in_pairs and not (has_fg and has_bg)))
         return
     if isinstance(obj, (list, tuple)):
         for idx, item in enumerate(obj):

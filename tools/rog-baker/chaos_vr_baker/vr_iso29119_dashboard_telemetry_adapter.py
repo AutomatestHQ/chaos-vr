@@ -45,12 +45,17 @@ _AUTH_SCHEME_RE = re.compile(
     r"(?i)\b(Bearer|Basic|Digest|Token)\s+(?:\"[^\"]*\"|'[^']*'|[^\s,;\"'}]+)"
 )
 _SECRET_KV_RE = re.compile(
-    r"(?i)([\"']?\b(?:access_token|refresh_token|id_token|client_secret|api[_-]?key|password|passwd|secret|token|cookie|sessionid|session|sid|signature|sig)[\"']?\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;\"'}]+)"
+    r"(?i)([\"']?(?:\b|(?<=_))(?:access_token|refresh_token|id_token|client_secret|api[_-]?key|password|passwd|secret|token|cookie|session[_-]?id|sessionid|session|sid|signature|sig)[\"']?\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;\"'}]+)"
 )
 _JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?\b")
 _IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b")
 _IPV6_RE = re.compile(
-    r"(?:\[[0-9A-Fa-f:]{2,39}\](?::\d+)?|(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{1,4}:){2,7}[0-9A-Fa-f]{0,4}(?![0-9A-Fa-f:])|(?<![0-9A-Fa-f:])::[0-9A-Fa-f:]{1,37}(?![0-9A-Fa-f:]))"
+    r"(?:"
+    r"\[[0-9A-Fa-f:]{2,39}(?:%[A-Za-z0-9_.-]+)?\](?::\d+)?"
+    r"|(?<![A-Za-z0-9_:])(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}(?:%[A-Za-z0-9_.-]+)?(?![A-Za-z0-9_:])"
+    r"|(?<![A-Za-z0-9_:])(?:[0-9A-Fa-f]{1,4}:){1,7}:(?:[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){0,6}|(?:\d{1,3}\.){3}\d{1,3})?(?:%[A-Za-z0-9_.-]+)?(?![A-Za-z0-9_:])"
+    r"|(?<![A-Za-z0-9_:])::(?:(?:[0-9A-Fa-f]{1,4}:){0,6}(?:[0-9A-Fa-f]{1,4}|(?:\d{1,3}\.){3}\d{1,3}))?(?:%[A-Za-z0-9_.-]+)?(?![A-Za-z0-9_:])"
+    r")"
 )
 _UNIX_HOME_RE = re.compile(r"/(?:home|Users)/[^/\s,;\"']+")
 _WIN_HOME_RE = re.compile(r"[A-Za-z]:[/\\]Users[/\\][^/\\\s,;\"']+")
@@ -112,8 +117,8 @@ def _scrub_pii(text: str) -> str:
     cleaned = _AUTH_SCHEME_RE.sub(r"\1 [REDACTED]", cleaned)
     cleaned = _SECRET_KV_RE.sub(r"\1[REDACTED]", cleaned)
     cleaned = _JWT_RE.sub("[REDACTED_JWT]", cleaned)
-    cleaned = _IPV4_RE.sub("[REDACTED_IP]", cleaned)
     cleaned = _IPV6_RE.sub("[REDACTED_IP]", cleaned)
+    cleaned = _IPV4_RE.sub("[REDACTED_IP]", cleaned)
     cleaned = _UNIX_HOME_RE.sub("/home/[REDACTED]", cleaned)
     cleaned = _WIN_HOME_RE.sub(r"C:/Users/[REDACTED]", cleaned)
     return cleaned

@@ -81,6 +81,28 @@ class TestVrSpatialCompiler(unittest.TestCase):
         )
         self.assertEqual(ok["frame_budget_ms"], vr.FRAME_BUDGET_MS[90])
 
+        # R2 regressions: sibling nested states under a valid fg/bg pair MUST still be audited, and empty pairs fail.
+        with self.assertRaises(ValueError):
+            vr.compile_vr_spatial_hud_manifest(
+                {
+                    "pairs": {
+                        "cta": {
+                            "fg": "#FFFFFF",
+                            "bg": "#3C8527",
+                            "hover": {"fg": "#4ADE32", "bg": "#3C8527"},
+                        }
+                    }
+                }
+            )
+        with self.assertRaises(ValueError):
+            vr.compile_vr_spatial_hud_manifest({"pairs": {}})
+
+        # R2 regression: linear-time _RGB_FUNC_RE against pathological whitespace input (zero ReDoS).
+        import time
+        t0 = time.monotonic()
+        vr.compile_vr_spatial_hud_manifest({"note": "rgb(0" + " " * 5000 + "1" + " " * 5000 + "X"})
+        self.assertLess(time.monotonic() - t0, 0.5)
+
     def test_vergence_and_disparity_guards(self) -> None:
         for bad_verg in (0.30, 2.60, math.nan, math.inf, True):
             with self.assertRaises(ValueError):

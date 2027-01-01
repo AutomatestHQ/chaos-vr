@@ -168,7 +168,7 @@ _TUNNEL_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     (re.compile(r"(?i)(--token|Bearer)\s+(\S+)"), r"\1 <REDACTED>"),
     (re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_.-]+"), "<REDACTED>"),
-    (re.compile(r"\beyJ[A-Za-z0-9_-]{24,}={0,2}\b"), "<REDACTED>"),
+    (re.compile(r"(?<![A-Za-z0-9_+/-])eyJ[A-Za-z0-9_+/-]{24,}={0,2}(?![A-Za-z0-9_+/=-])"), "<REDACTED>"),
     (re.compile(r"\b[0-9a-fA-F]{32,}\b"), "<REDACTED>"),
 )
 

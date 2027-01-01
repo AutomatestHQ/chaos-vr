@@ -88,6 +88,33 @@ class TestVrIso29119DashboardTelemetryAdapter(unittest.TestCase):
         self.assertNotIn("user@example.com", str(reason_only["reason"]))
         self.assertNotIn("eyJhbGciOiJIUzI1NiJ9", str(reason_only["description"]))
 
+        # R2 regressions: unbracketed compressed IPv6, underscore-prefixed secret keys, and timestamp preservation.
+        r2_rec = map_application_exit_info(
+            {
+                "reason": "peer fe80::1 and 2001:db8:85a3::8a2e:370:7334",
+                "description": (
+                    "crash at 12:34:56 in std::vector peer 2001:db8::1 "
+                    "TUNNEL_TOKEN=tokVal123 auth_token=authVal456 user_password=pwVal789 "
+                    "session_id=sessVal111 x_api_key=keyVal222"
+                ),
+            }
+        )
+        self.assertTrue(r2_rec["piiScrubbed"])
+        for leaked in (
+            "fe80::1",
+            "2001:db8:85a3::8a2e:370:7334",
+            "2001:db8::1",
+            "tokVal123",
+            "authVal456",
+            "pwVal789",
+            "sessVal111",
+            "keyVal222",
+        ):
+            self.assertNotIn(leaked, str(r2_rec["description"]))
+            self.assertNotIn(leaked, str(r2_rec["reason"]))
+        self.assertIn("12:34:56", str(r2_rec["description"]))
+        self.assertIn("std::vector", str(r2_rec["description"]))
+
     def test_unknown_layer_and_non_mapping_exit_records_fail_closed(self) -> None:
         with self.assertRaises(ValueError):
             build_vr_dashboard_telemetry(
