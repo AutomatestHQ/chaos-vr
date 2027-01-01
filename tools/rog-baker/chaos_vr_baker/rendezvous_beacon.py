@@ -431,6 +431,14 @@ class RendezvousBeaconPublisher:
                 self._thread.start()
             self._cond.notify_all()
 
+    def clear_tunnel_url(self) -> None:
+        """Clear target tunnel URL so dead tunnels are not rebroadcast during respawn."""
+        with self._cond:
+            self._target_url = ""
+            self._dirty = False
+            self._consecutive_failures = 0
+            self._cond.notify_all()
+
     def _run(self) -> None:
         wait_s = self.interval_s
         while True:

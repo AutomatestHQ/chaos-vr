@@ -464,6 +464,64 @@ class ReleaseScriptTest(unittest.TestCase):
                     aapt2_bin=fake_aapt,
                 )
 
+    def test_javac_validated_jdk_probe_rejects_jre_and_preflight_only_works(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_home = root / "home"
+            jre_dir = root / "jre-21"
+            (jre_dir / "bin").mkdir(parents=True)
+            (jre_dir / "bin" / "java").write_text("#!/bin/sh\n", encoding="utf-8")
+            (jre_dir / "bin" / "java").chmod(0o755)
+
+            jdk_dir = fake_home / ".jdks" / "temurin-21"
+            (jdk_dir / "bin").mkdir(parents=True)
+            javac_path = jdk_dir / "bin" / "javac"
+            javac_path.write_text("#!/bin/sh\n", encoding="utf-8")
+            javac_path.chmod(0o755)
+
+            sdk_bt = fake_home / "Android" / "Sdk" / "build-tools" / "35.0.0"
+            sdk_bt.mkdir(parents=True)
+            for tool_name in ("zipalign", "apksigner", "aapt2"):
+                tp = sdk_bt / tool_name
+                tp.write_text("#!/bin/sh\n", encoding="utf-8")
+                tp.chmod(0o755)
+
+            # JRE-only JAVA_HOME must be skipped in favor of ~/.jdks/temurin-21 containing javac.
+            with mock.patch.dict(
+                os.environ,
+                {"JAVA_HOME": str(jre_dir), "ANDROID_HOME": str(fake_home / "Android" / "Sdk"), "ANDROID_SDK_ROOT": ""},
+                clear=False,
+            ), mock.patch.object(rel.Path, "home", return_value=fake_home), mock.patch.object(rel.shutil, "which", return_value=None):
+                resolved = rel.find_valid_jdk()
+                self.assertEqual(resolved, jdk_dir)
+                env = rel.build_gradle_env(resolved)
+                self.assertEqual(env["JAVA_HOME"], str(jdk_dir))
+                self.assertTrue(env["PATH"].startswith(str(jdk_dir / "bin")))
+
+                out_buf = io.StringIO()
+                with redirect_stdout(out_buf):
+                    code = rel.main(["--version", "1.20270101.0", "--preflight-only", "--skip-signing-check", "--json"])
+                self.assertEqual(code, 0)
+                report = json.loads(out_buf.getvalue())
+                self.assertTrue(report["ok"])
+                self.assertEqual(report["jdk_home"], str(jdk_dir))
+                self.assertFalse(report["signing_configured"])
+
+            # Removing javac fails closed cleanly (exit 2).
+            javac_path.unlink()
+            with mock.patch.dict(
+                os.environ,
+                {"JAVA_HOME": str(jre_dir), "ANDROID_HOME": str(fake_home / "Android" / "Sdk"), "ANDROID_SDK_ROOT": ""},
+                clear=False,
+            ), mock.patch.object(rel.Path, "home", return_value=fake_home), mock.patch.object(rel.shutil, "which", return_value=None), \
+                 mock.patch.object(rel, "_is_valid_jdk_home", return_value=False):
+                with self.assertRaises(FileNotFoundError):
+                    rel.find_valid_jdk()
+                err_buf = io.StringIO()
+                with redirect_stderr(err_buf):
+                    self.assertEqual(rel.main(["--version", "1.20270101.0", "--preflight-only", "--skip-signing-check"]), 2)
+                self.assertIn("bin/javac", err_buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

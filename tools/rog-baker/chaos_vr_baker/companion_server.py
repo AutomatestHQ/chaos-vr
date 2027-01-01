@@ -66,6 +66,7 @@ MAX_THUMB_CACHE_FILES = 128
 THUMB_FAIL_TTL_S = 60.0
 TUNNEL_STATE_FILENAME = "cloudflared-tunnel.json"
 TUNNEL_LOG_RING_MAXLEN = 40
+ADOPTED_TUNNEL_POLL_INTERVAL_S = 5.0
 _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9._ -]+$")
 _TRYCLOUDFLARE_URL_RE = re.compile(
     r"https://(?!api\.)[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)+\.trycloudflare\.com"
@@ -384,6 +385,7 @@ class CloudflaredTunnelManager:
         beacon_interval_s: float = BEACON_PUBLISH_INTERVAL_S,
         beacon_failure_retry_s: float = BEACON_FAILURE_RETRY_S,
         beacon_publisher: RendezvousBeaconPublisher | None = None,
+        adopted_poll_interval_s: float = ADOPTED_TUNNEL_POLL_INTERVAL_S,
     ) -> None:
         self.local_port = local_port
         self.cert_dir = cert_dir
@@ -391,6 +393,11 @@ class CloudflaredTunnelManager:
         self.token_file = token_file
         self.named_tunnel_url = validate_tunnel_url(named_tunnel_url) if named_tunnel_url else ""
         self.cloudflared_bin = cloudflared_bin or shutil.which("cloudflared") or "cloudflared"
+        self.adopted_poll_interval_s = _validate_positive_timeout_s(
+            adopted_poll_interval_s,
+            "adopted_poll_interval_s",
+            max_s=3600.0,
+        )
         self.beacon_enabled = bool(beacon_enabled)
         self.beacon_relay_url = validate_relay_url(beacon_relay_url) if self.beacon_enabled else ""
         if self.beacon_enabled:
@@ -409,6 +416,7 @@ class CloudflaredTunnelManager:
         self._proc: subprocess.Popen[str] | None = None
         self._adopted_tunnel: bool = False
         self._adopted_pid: int | None = None
+        self._watchdog_thread: threading.Thread | None = None
         self._stop_event = threading.Event()
         self._lock = threading.Lock()
         self._ready_event = threading.Event()
@@ -431,6 +439,15 @@ class CloudflaredTunnelManager:
         if enabled and publisher is not None:
             publisher.notify_tunnel_url(url, force=force)
 
+    def _clear_beacon_url(self) -> None:
+        with self._lock:
+            publisher = self._beacon_publisher
+            enabled = self.beacon_enabled
+        if enabled and publisher is not None:
+            clear_fn = getattr(publisher, "clear_tunnel_url", None)
+            if callable(clear_fn):
+                clear_fn()
+
     def record_output_line(self, raw_line: str) -> str:
         with self._lock:
             sec = (self._active_token,) if self._active_token else ()
@@ -451,6 +468,7 @@ class CloudflaredTunnelManager:
             adopted_pid = self._adopted_pid
         if adopted and adopted_pid is not None and not _is_live_cloudflared_pid(adopted_pid, self.local_port):
             stale_ev = f"adopted cloudflared tunnel pid={adopted_pid} exited"
+            cleared = False
             with self._lock:
                 if self._adopted_tunnel and self._adopted_pid == adopted_pid:
                     self._adopted_tunnel = False
@@ -460,6 +478,7 @@ class CloudflaredTunnelManager:
                     self._ready_event.clear()
                     self._last_event = stale_ev
                     self._output_ring.append(stale_ev)
+                    cleared = True
                     try:
                         write_tunnel_state(
                             self.cert_dir,
@@ -472,6 +491,8 @@ class CloudflaredTunnelManager:
                         err_ev = redact_tunnel_output(f"tunnel state write failed: {exc}")
                         self._last_event = err_ev
                         self._output_ring.append(err_ev)
+            if cleared:
+                self._clear_beacon_url()
         with self._lock:
             url = self.tunnel_url
             mode = self.mode
@@ -525,6 +546,8 @@ class CloudflaredTunnelManager:
             return ""
         ev = f"adopted live cloudflared tunnel pid={saved_pid}"
         with self._lock:
+            if self._stop_event.is_set():
+                return ""
             try:
                 write_tunnel_state(
                     self.cert_dir,
@@ -587,8 +610,33 @@ class CloudflaredTunnelManager:
         if mode == "quick":
             adopted_url = self._try_adopt_live_quick_tunnel()
             if adopted_url:
-                self._notify_beacon(adopted_url, force=True)
-                return adopted_url
+                watchdog_to_start: threading.Thread | None = None
+                active_url = ""
+                stopped = False
+                with self._lock:
+                    stopped = self._stop_event.is_set()
+                    if (
+                        not stopped
+                        and self._adopted_tunnel
+                        and self._adopted_pid is not None
+                        and self.tunnel_url == adopted_url
+                    ):
+                        active_url = adopted_url
+                        if self._watchdog_thread is None or not self._watchdog_thread.is_alive():
+                            watchdog_to_start = threading.Thread(
+                                target=self._watch_adopted_and_supervise,
+                                args=(self._adopted_pid, cmd, env, mode),
+                                name="cloudflared-adopted-watchdog",
+                                daemon=True,
+                            )
+                            self._watchdog_thread = watchdog_to_start
+                if stopped:
+                    return ""
+                if active_url:
+                    if watchdog_to_start is not None:
+                        watchdog_to_start.start()
+                    self._notify_beacon(active_url, force=True)
+                    return active_url
         with self._lock:
             self._adopted_tunnel = False
             self._adopted_pid = None
@@ -654,6 +702,46 @@ class CloudflaredTunnelManager:
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     pass
+
+    def _watch_adopted_and_supervise(
+        self,
+        adopted_pid: int,
+        cmd: list[str],
+        env: dict[str, str],
+        mode: str,
+    ) -> None:
+        """Monitor an adopted cloudflared PID and respawn via _supervise if it exits."""
+        while not self._stop_event.is_set():
+            if self._stop_event.wait(timeout=self.adopted_poll_interval_s):
+                return
+            if _is_live_cloudflared_pid(adopted_pid, self.local_port):
+                continue
+            ev = f"adopted cloudflared tunnel pid={adopted_pid} exited; respawning"
+            with self._lock:
+                if self._stop_event.is_set():
+                    return
+                self._adopted_tunnel = False
+                self._adopted_pid = None
+                self.tunnel_url = ""
+                self.mode = mode
+                self._ready_event.clear()
+                self._last_event = ev
+                self._output_ring.append(ev)
+                try:
+                    write_tunnel_state(
+                        self.cert_dir,
+                        "",
+                        mode,
+                        ready=False,
+                        last_event=ev,
+                    )
+                except OSError as exc:
+                    err_ev = redact_tunnel_output(f"tunnel state write failed: {exc}")
+                    self._last_event = err_ev
+                    self._output_ring.append(err_ev)
+            self._clear_beacon_url()
+            self._supervise(cmd, env, mode)
+            return
 
     def _supervise(self, cmd: list[str], env: dict[str, str], mode: str) -> None:
         backoff = 2.0
@@ -780,6 +868,7 @@ class CloudflaredTunnelManager:
                     write_tunnel_state(self.cert_dir, self.tunnel_url, mode, ready=False, last_event=ev_exit)
                 except OSError:
                     pass
+            self._clear_beacon_url()
             if self._stop_event.wait(timeout=min(backoff, 15.0)):
                 break
             backoff *= 1.5
@@ -790,11 +879,15 @@ class CloudflaredTunnelManager:
             proc = self._proc
             adopted = self._adopted_tunnel
             beacon = self._beacon_publisher
+            watchdog = self._watchdog_thread
             self._proc = None
+            self._watchdog_thread = None
         if beacon is not None:
             beacon.stop()
         if adopted and proc is None:
             # Preserve an adopted live tunnel across companion restarts (KillMode=process).
+            if watchdog is not None and watchdog.is_alive() and watchdog is not threading.current_thread():
+                watchdog.join(timeout=1.0)
             with self._lock:
                 self.mode = "detached"
                 self._last_event = "detached from adopted tunnel"
@@ -802,6 +895,8 @@ class CloudflaredTunnelManager:
                 self._ready_event.clear()
             return
         self._terminate_proc(proc)
+        if watchdog is not None and watchdog.is_alive() and watchdog is not threading.current_thread():
+            watchdog.join(timeout=1.0)
         with self._lock:
             self.tunnel_url = ""
             self.mode = "stopped"
