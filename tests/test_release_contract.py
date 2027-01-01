@@ -325,11 +325,12 @@ class ReleaseContractTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 rc.upgrade_local_baker(bzip, opt_dir=opt_dir, service_name="--root=/tmp")
 
-            # 3. _probe_companion_health attaches X-ChaosVR-Token and cert.pem SSLContext for https
+            # 3. _probe_companion_health attaches X-ChaosVR-Token and prefers leaf-cert.pem (with cert.pem fallback)
             tls_dir = root / "tls"
             tls_dir.mkdir()
             (tls_dir / "token.hex").write_text("0123456789abcdef0123456789abcdef\n", encoding="utf-8")
-            (tls_dir / "cert.pem").write_text("FAKE-CERT\n", encoding="utf-8")
+            (tls_dir / "cert.pem").write_text("LEGACY-CERT\n", encoding="utf-8")
+            (tls_dir / "leaf-cert.pem").write_text("LEAF-CERT\n", encoding="utf-8")
             captured: dict[str, object] = {}
 
             class _FakeResp:
@@ -355,10 +356,23 @@ class ReleaseContractTest(unittest.TestCase):
                     companion_tls_dir=tls_dir,
                 )
             self.assertEqual(status, 200)
-            ctx_mock.assert_called_once_with(cafile=str(tls_dir / "cert.pem"))
+            ctx_mock.assert_called_once_with(cafile=str(tls_dir / "leaf-cert.pem"))
             self.assertIs(captured["context"], fake_ctx)
             req_obj = captured["req"]
             self.assertEqual(req_obj.get_header("X-chaosvr-token"), "0123456789abcdef0123456789abcdef")
+
+            # Legacy cert.pem fallback remains supported when leaf-cert.pem is absent.
+            (tls_dir / "leaf-cert.pem").unlink()
+            with mock.patch.object(rc.ssl, "create_default_context", return_value=fake_ctx) as legacy_ctx_mock, \
+                 mock.patch.object(rc.urllib.request, "urlopen", side_effect=fake_urlopen):
+                self.assertEqual(
+                    rc._probe_companion_health(
+                        "https://127.0.0.1:8765/api/v1/health",
+                        companion_tls_dir=tls_dir,
+                    ),
+                    200,
+                )
+            legacy_ctx_mock.assert_called_once_with(cafile=str(tls_dir / "cert.pem"))
 
             # 4. systemctl failure triggers symlink rollback to previous version
             prev_dir = opt_dir / "chaos-vr-baker-v1.20261231.14"
@@ -422,6 +436,144 @@ class ReleaseContractTest(unittest.TestCase):
         for doc_rel in ("AGENTS.md", "README.md", "llms.txt"):
             doc_text = (ROOT / doc_rel).read_text(encoding="utf-8")
             self.assertIn("docs/SIGNING_AND_RELEASE.md", doc_text, f"{doc_rel} must link docs/SIGNING_AND_RELEASE.md")
+
+    def test_probe_companion_health_live_tls13_leaf_cert_pem_and_symlink_rollback(self) -> None:
+        import threading
+        import urllib.error
+
+        sys.path.insert(0, str(ROOT / "tools" / "rog-baker"))
+        from chaos_vr_baker import companion_server
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cert_dir = root / "companion-tls"
+            movies_dir = root / "movies"
+            exp_dir = root / "experiences"
+            thumbs_dir = root / "thumbs"
+            movies_dir.mkdir()
+            exp_dir.mkdir()
+
+            cert_path, _key_path, _pin = companion_server.ensure_pinned_tls_cert(cert_dir, san_ips=["127.0.0.1"])
+            self.assertEqual(cert_path.name, "leaf-cert.pem")
+            self.assertTrue(cert_path.is_file())
+            self.assertFalse((cert_dir / "cert.pem").exists())
+
+            srv = companion_server.CompanionServer(
+                movies_dir,
+                exp_dir,
+                host="127.0.0.1",
+                port=0,
+                cert_dir=cert_dir,
+                thumbs_dir=thumbs_dir,
+            )
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                health_url = f"https://127.0.0.1:{srv.port}/api/v1/health"
+                # Real pinned TLSv1.3 probe using leaf-cert.pem + token.hex succeeds with HTTP 200.
+                status = rc._probe_companion_health(health_url, companion_tls_dir=cert_dir)
+                self.assertEqual(status, 200)
+
+                # Without companion_tls_dir, self-signed leaf cert fails closed (TLS verification active).
+                with self.assertRaises(urllib.error.URLError):
+                    rc._probe_companion_health(health_url, companion_tls_dir=None)
+
+                # Symlink leaf-cert.pem fails closed and triggers upgrade_local_baker symlink rollback.
+                sym_tls = root / "sym-tls"
+                sym_tls.mkdir()
+                (sym_tls / "leaf-cert.pem").symlink_to(cert_path)
+                (sym_tls / "token.hex").write_text(srv.token + "\n", encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    rc._probe_companion_health(health_url, companion_tls_dir=sym_tls)
+
+                dist = _make_fake_dist(root, version="1.20270101.7", sealed=True)
+                bzip = dist / "chaos-vr-rog-baker-v1.20270101.7.zip"
+                opt_dir = root / "opt"
+                opt_dir.mkdir()
+                prev_dir = opt_dir / "chaos-vr-baker-v1.20261231.14"
+                prev_dir.mkdir()
+                cur_link = opt_dir / "chaos-vr-baker-current"
+                os.symlink(str(prev_dir), str(cur_link))
+
+                with mock.patch.object(
+                    rc.subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess([], 0, "Linger=yes\n", ""),
+                ):
+                    with self.assertRaises(RuntimeError) as ctx_rb:
+                        rc.upgrade_local_baker(
+                            bzip,
+                            opt_dir=opt_dir,
+                            restart_service=True,
+                            health_url=health_url,
+                            companion_tls_dir=sym_tls,
+                        )
+                    self.assertIn("rolled back current symlink", str(ctx_rb.exception))
+                self.assertEqual(Path(os.readlink(cur_link)), prev_dir)
+            finally:
+                srv.shutdown()
+                th.join(timeout=5)
+
+    def test_preflight_enforces_0600_signing_file_modes_and_gitignore_idsig(self) -> None:
+        gitignore_lines = {
+            line.strip()
+            for line in (ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        }
+        self.assertIn("*.idsig", gitignore_lines, ".gitignore must exclude apksigner *.idsig sidecars")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            jdk_dir = root / "jdk-21"
+            (jdk_dir / "bin").mkdir(parents=True)
+            javac_bin = jdk_dir / "bin" / "javac"
+            javac_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            javac_bin.chmod(0o755)
+
+            sdk = root / "sdk" / "build-tools" / "35.0.0"
+            sdk.mkdir(parents=True)
+            for tool in ("aapt2", "zipalign", "apksigner"):
+                t = sdk / tool
+                t.write_text("#!/bin/sh\n", encoding="utf-8")
+                t.chmod(0o755)
+
+            sec_dir = root / "secrets"
+            sec_dir.mkdir(mode=0o700)
+            p12 = sec_dir / "chaos-vr-release.p12"
+            pw = sec_dir / "chaos-vr-release.pass"
+            fp = sec_dir / "chaos-vr-release.sha256"
+            p12.write_bytes(b"p12")
+            pw.write_text("pass\n", encoding="utf-8")
+            fp.write_text("a" * 64 + "\n", encoding="utf-8")
+
+            env_patch = {
+                "JAVA_HOME": str(jdk_dir),
+                "ANDROID_HOME": str(root / "sdk"),
+                "ANDROID_SDK_ROOT": "",
+                "SIGNING_P12_PATH": str(p12),
+                "SIGNING_PASS_FILE": str(pw),
+                "SIGNING_FP_FILE": str(fp),
+            }
+
+            if os.name == "posix":
+                for good_mode in (0o600, 0o400):
+                    for f in (p12, pw, fp):
+                        os.chmod(f, good_mode)
+                    with mock.patch.dict(os.environ, env_patch, clear=False):
+                        res = rc.run_preflight(ROOT, version="1.20270101.8", skip_signing_check=False)
+                    self.assertTrue(res["ok"])
+                    self.assertTrue(res["signing_configured"])
+                    self.assertTrue(res["signing_permissions_ok"])
+
+                for bad_mode in (0o644, 0o660, 0o700):
+                    for f in (p12, pw, fp):
+                        os.chmod(f, 0o600)
+                    os.chmod(pw, bad_mode)
+                    with mock.patch.dict(os.environ, env_patch, clear=False):
+                        with self.assertRaises(PermissionError):
+                            rc.run_preflight(ROOT, version="1.20270101.8", skip_signing_check=False)
+                for f in (p12, pw, fp):
+                    os.chmod(f, 0o600)
 
 
 if __name__ == "__main__":

@@ -23,6 +23,7 @@ if str(BAKER_ROOT) not in sys.path:
 from chaos_vr_baker.companion_server import (
     CloudflaredTunnelManager,
     CompanionState,
+    MAX_SPL_DBA,
     SUPPORTED_VIDEO_EXTS,
     TUNNEL_LOG_RING_MAXLEN,
     TUNNEL_STATE_FILENAME,
@@ -32,6 +33,8 @@ from chaos_vr_baker.companion_server import (
     compute_server_proof,
     detect_stereo_mode,
     ensure_pinned_tls_cert,
+    estimate_spl_dba,
+    limit_pcm_82_dba,
     read_tunnel_state,
     redact_tunnel_output,
     thumbnail_crop_filter,
@@ -1726,6 +1729,281 @@ class CompanionServerTest(unittest.TestCase):
             for raw_tok in (dotless_cf_tok, std_b64_tok, early_slash_tok):
                 red = redact_tunnel_output(f"ERR auth failed {raw_tok} end")
                 self.assertEqual(red, "ERR auth failed <REDACTED> end")
+
+    def test_e2e_137_http_baker_atomic_tunnel_82dba_limiter_dad_copilot_and_voxel_emerald(self) -> None:
+        """Real #137 E2E: pinned TLS leaf-cert.pem -> atomic tunnel JSON -> <=82 dBA -> Dad Co-Pilot -> Voxel Emerald."""
+        import math
+        import secrets
+
+        repo_root = Path(__file__).resolve().parents[1]
+        for extra_dir in (repo_root / "scripts" / "release", repo_root / "scripts" / "ci"):
+            if str(extra_dir) not in sys.path:
+                sys.path.insert(0, str(extra_dir))
+
+        import check_coppa_zero_egress
+        import release_contract
+        from chaos_vr_baker import caliber_baker_theme, vr_spatial_design_md_compiler
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cert_dir = root / "companion-tls"
+            movies_dir = root / "movies"
+            exp_dir = root / "experiences"
+            thumbs_dir = root / "thumbs"
+            movies_dir.mkdir()
+            exp_dir.mkdir()
+
+            # 1. Seed stale previous-day cloudflared-tunnel.json and start real pinned TLSv1.3 Baker.
+            cert_path, _key_path, spki_pin = ensure_pinned_tls_cert(cert_dir, san_ips=["127.0.0.1"])
+            self.assertEqual(cert_path.name, "leaf-cert.pem")
+            self.assertFalse((cert_dir / "cert.pem").exists())
+
+            stale_ts = "2020-01-01T00:00:00Z"
+            state_path = cert_dir / TUNNEL_STATE_FILENAME
+            state_path.write_text(
+                json.dumps({
+                    "tunnel_url": "https://stale-prev-day.trycloudflare.com",
+                    "mode": "quick",
+                    "ready": True,
+                    "last_event": "stale",
+                    "updated_utc": stale_ts,
+                    "pid": 999999,
+                }),
+                encoding="utf-8",
+            )
+
+            fresh_url = "https://live-e2e-137.trycloudflare.com"
+
+            class _FakeTunnelProc:
+                def __init__(self, *args, **kwargs) -> None:
+                    self.pid = 65432
+                    self._done = threading.Event()
+                    self._rc: int | None = None
+                    self.stdout = self._lines()
+
+                def _lines(self):
+                    yield f"INF |  {fresh_url}  |\n"
+                    self._done.wait(timeout=5.0)
+
+                def poll(self) -> int | None:
+                    return self._rc
+
+                def wait(self, timeout: float | None = None) -> int:
+                    self._done.wait(timeout=timeout if timeout is not None else 2.0)
+                    if self._rc is None:
+                        self._rc = 0
+                    return self._rc
+
+                def terminate(self) -> None:
+                    self._rc = 0
+                    self._done.set()
+
+                def kill(self) -> None:
+                    self._rc = -9
+                    self._done.set()
+
+            tunnel_mgr = CloudflaredTunnelManager(8765, cert_dir=cert_dir, quick_tunnel=True)
+            try:
+                with mock.patch("chaos_vr_baker.companion_server._is_live_cloudflared_pid", return_value=False), \
+                     mock.patch("chaos_vr_baker.companion_server.subprocess.Popen", side_effect=_FakeTunnelProc):
+                    got_url = tunnel_mgr.start(timeout_s=3.0)
+                self.assertEqual(got_url, fresh_url)
+                synced = read_tunnel_state(cert_dir)
+                self.assertEqual(synced["tunnel_url"], fresh_url)
+                self.assertTrue(synced["ready"])
+                self.assertEqual(synced["pid"], 65432)
+                self.assertNotEqual(synced["updated_utc"], stale_ts)
+                if os.name == "posix":
+                    self.assertEqual(stat.S_IMODE(os.lstat(state_path).st_mode), 0o600)
+
+                # Symlink attack on cloudflared-tunnel.json fails closed without touching victim.
+                if os.name == "posix":
+                    sym_dir = root / "sym-tunnel-dir"
+                    sym_dir.mkdir(mode=0o700)
+                    victim = root / "victim.json"
+                    victim.write_text('{"keep": true}\n', encoding="utf-8")
+                    (sym_dir / TUNNEL_STATE_FILENAME).symlink_to(victim)
+                    with self.assertRaises(OSError):
+                        write_tunnel_state(sym_dir, fresh_url, "quick", ready=True, pid=os.getpid())
+                    self.assertEqual(victim.read_text(encoding="utf-8"), '{"keep": true}\n')
+
+                srv = CompanionServer(
+                    movies_dir,
+                    exp_dir,
+                    host="127.0.0.1",
+                    port=0,
+                    cert_dir=cert_dir,
+                    thumbs_dir=thumbs_dir,
+                )
+                th = threading.Thread(target=srv.serve_forever, daemon=True)
+                th.start()
+                try:
+                    base = f"https://127.0.0.1:{srv.port}"
+
+                    # 2. Real pinned TLS health probe via release_contract against leaf-cert.pem.
+                    self.assertEqual(
+                        release_contract._probe_companion_health(
+                            f"{base}/api/v1/health",
+                            companion_tls_dir=cert_dir,
+                        ),
+                        200,
+                    )
+
+                    ctx = ssl.create_default_context(cafile=str(cert_path))
+                    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+
+                    # Unauthenticated copilot status MUST fail closed (401).
+                    with self.assertRaises(urllib.error.HTTPError) as unauth_ctx:
+                        urllib.request.urlopen(f"{base}/api/v1/copilot/status", context=ctx, timeout=5)
+                    self.assertEqual(unauth_ctx.exception.code, 401)
+
+                    def _authed_json(path: str, payload: dict[str, object] | None = None) -> dict[str, object]:
+                        nonce = secrets.token_hex(16)
+                        hdrs = {
+                            "X-ChaosVR-Token": srv.token,
+                            "X-ChaosVR-Nonce": nonce,
+                        }
+                        data = None
+                        method = "GET"
+                        if payload is not None:
+                            data = json.dumps(payload).encode("utf-8")
+                            hdrs["Content-Type"] = "application/json"
+                            method = "POST"
+                        req = urllib.request.Request(f"{base}{path}", data=data, headers=hdrs, method=method)
+                        with urllib.request.urlopen(req, context=ctx, timeout=5) as resp:
+                            self.assertEqual(resp.status, 200)
+                            self.assertEqual(
+                                resp.headers.get("X-ChaosVR-Server-Proof"),
+                                compute_server_proof(srv.token, spki_pin, nonce, path),
+                            )
+                            return json.loads(resp.read().decode("utf-8"))
+
+                    health = _authed_json("/api/v1/health")
+                    self.assertEqual(health["status"], "ok")
+                    self.assertEqual(health["tunnel_url"], fresh_url)
+                    self.assertTrue(health["tunnel_ready"])
+                    self.assertEqual(health["coppa_egress_bytes"], 0)
+                    self.assertLessEqual(float(health["audio_cap_dba"]), MAX_SPL_DBA)
+                    self.assertFalse(health["copilot_paused"])
+
+                    # 3. Non-bypassable <= 82.0 dBA audio limiter on hot + poisoned PCM & HTTP cap validation.
+                    hot_pcm = [1.0, -1.0, float("nan"), float("inf"), float("-inf"), 0.95] * 64
+                    limited_82 = limit_pcm_82_dba(hot_pcm, max_spl_dba=float(health["audio_cap_dba"]))
+                    self.assertTrue(all(math.isfinite(s) for s in limited_82))
+                    self.assertLessEqual(estimate_spl_dba(limited_82), MAX_SPL_DBA + 1e-6)
+
+                    # Exceeding 82.0 dBA via Dad Co-Pilot MUST fail closed (HTTP 400).
+                    bad_cap_req = urllib.request.Request(
+                        f"{base}/api/v1/copilot/command",
+                        data=json.dumps({"command": "audio.set_volume_cap", "arg": "85.0", "sequence": 1}).encode("utf-8"),
+                        headers={"X-ChaosVR-Token": srv.token, "Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as cap_err:
+                        urllib.request.urlopen(bad_cap_req, context=ctx, timeout=5)
+                    self.assertEqual(cap_err.exception.code, 400)
+
+                    # Lowering cap to 75.0 dBA succeeds and drives limiter <= 75.0 dBA.
+                    cap_ok = _authed_json(
+                        "/api/v1/copilot/command",
+                        {"command": "audio.set_volume_cap", "arg": "75.0", "sequence": 1},
+                    )
+                    self.assertEqual(cap_ok["max_spl_dba"], 75.0)
+                    self.assertEqual(cap_ok["coppa_egress_bytes"], 0)
+                    limited_75 = limit_pcm_82_dba(hot_pcm, max_spl_dba=float(cap_ok["max_spl_dba"]))
+                    self.assertLessEqual(estimate_spl_dba(limited_75), 75.0 + 1e-6)
+
+                    # 4. Real Dad Co-Pilot pause -> replay rejection -> resume -> rest-lock round-trip.
+                    paused = _authed_json(
+                        "/api/v1/copilot/command",
+                        {"command": "media.transport", "arg": "pause", "sequence": 2},
+                    )
+                    self.assertTrue(paused["paused"])
+                    self.assertEqual(paused["transport_state"], "paused")
+                    self.assertEqual(paused["coppa_egress_bytes"], 0)
+                    status_paused = _authed_json("/api/v1/copilot/status")
+                    self.assertTrue(status_paused["paused"])
+                    self.assertEqual(status_paused["coppa_egress_bytes"], 0)
+
+                    # Replay of sequence=2 MUST fail closed with HTTP 409.
+                    replay_req = urllib.request.Request(
+                        f"{base}/api/v1/copilot/command",
+                        data=json.dumps({"command": "media.transport", "arg": "pause", "sequence": 2}).encode("utf-8"),
+                        headers={"X-ChaosVR-Token": srv.token, "Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as replay_err:
+                        urllib.request.urlopen(replay_req, context=ctx, timeout=5)
+                    self.assertEqual(replay_err.exception.code, 409)
+
+                    resumed = _authed_json(
+                        "/api/v1/copilot/command",
+                        {"command": "media.transport", "arg": "play", "sequence": 3},
+                    )
+                    self.assertFalse(resumed["paused"])
+                    self.assertEqual(resumed["transport_state"], "playing")
+                    self.assertEqual(resumed["coppa_egress_bytes"], 0)
+
+                    # 20-20-20 Rest Sanctuary locks transport play fail-closed (HTTP 409).
+                    rest_res = _authed_json(
+                        "/api/v1/copilot/command",
+                        {"command": "safety.trigger_rest", "arg": "", "sequence": 4},
+                    )
+                    self.assertTrue(rest_res["rest_break_active"])
+                    self.assertTrue(rest_res["paused"])
+                    play_in_rest = urllib.request.Request(
+                        f"{base}/api/v1/copilot/command",
+                        data=json.dumps({"command": "media.transport", "arg": "play", "sequence": 5}).encode("utf-8"),
+                        headers={"X-ChaosVR-Token": srv.token, "Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as rest_err:
+                        urllib.request.urlopen(play_in_rest, context=ctx, timeout=5)
+                    self.assertEqual(rest_err.exception.code, 409)
+                finally:
+                    srv.shutdown()
+                    th.join(timeout=5)
+            finally:
+                tunnel_mgr.stop()
+
+        # 5. Caliber v2.1 Voxel Emerald contrast + reduced-motion + CaliberAsyncAction + COPPA zero-egress.
+        hud = vr_spatial_design_md_compiler.compile_vr_spatial_hud_manifest(
+            {"color": {"cta": {"$value": "#3C8527"}, "beacon": {"$value": "#4ADE32"}}},
+            refresh_hz=90,
+            pulse_hz=2.0,
+            audio_dba=82.0,
+            coppa_egress_bytes=0,
+            prefers_reduced_motion=True,
+        )
+        self.assertEqual(hud["palette"]["dark_canvas"], "#0F172A")
+        self.assertEqual(hud["palette"]["cta_bg"], "#3C8527")
+        self.assertEqual(hud["palette"]["cta_on_text"], "#FFFFFF")
+        self.assertEqual(hud["palette"]["beacon"], "#4ADE32")
+        self.assertGreaterEqual(hud["palette"]["cta_contrast_ratio"], 4.5)
+        self.assertGreaterEqual(hud["palette"]["beacon_contrast_ratio"], 4.5)
+        self.assertEqual(hud["pulse_hz"], 0.0)
+        self.assertEqual(hud["caliber_async_action"]["phases"], ["idle", "loading", "success", "error"])
+        self.assertEqual(hud["caliber_async_action"]["optical_swap_ms"], 0)
+        self.assertEqual(hud["caliber_async_action"]["confirm_pulse_ms"], 0)
+        self.assertEqual(hud["coppa_egress_bytes"], 0)
+
+        # #4ADE32 text on #3C8527 MUST fail closed.
+        with self.assertRaises(ValueError):
+            vr_spatial_design_md_compiler.validate_voxel_emerald_pair("#4ADE32", "#3C8527", role="cta")
+
+        # #64748B WCAG 2.2 SC 1.4.11 focus/control border on #0F172A >= 3.0:1 (~3.75:1) + surface tiers.
+        focus_ratio = vr_spatial_design_md_compiler.contrast_ratio("#64748B", "#0F172A")
+        self.assertGreaterEqual(focus_ratio, 3.0)
+        self.assertEqual(caliber_baker_theme.DARK_BG_L0, "#0F172A")
+        self.assertEqual(caliber_baker_theme.DARK_SURFACE_L1, "#162033")
+        self.assertEqual(caliber_baker_theme.DARK_SURFACE_L2, "#1E293B")
+        self.assertEqual(caliber_baker_theme.BORDER_INTERACTIVE, "#64748B")
+        colors_xml = (repo_root / "app/src/main/res/values/colors.xml").read_text(encoding="utf-8")
+        for token in ("#0F172A", "#162033", "#1E293B", "#64748B", "#3C8527", "#4ADE32"):
+            self.assertIn(token, colors_xml)
+
+        # COPPA zero-egress repository gate MUST pass with 0 findings.
+        self.assertEqual(check_coppa_zero_egress.audit_repo(repo_root), [])
 
 
 if __name__ == "__main__":

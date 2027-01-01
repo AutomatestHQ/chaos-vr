@@ -100,6 +100,25 @@ def _check_signing_files_readable() -> list[str]:
     return missing
 
 
+def _check_signing_files_mode() -> list[str]:
+    """Verify owner signing files have strict 0600/0400 permissions on POSIX (no group/other/exec bits)."""
+    if os.name != "posix":
+        return []
+    insecure: list[str] = []
+    uid = os.getuid()
+    for req in _signing_paths():
+        try:
+            st = os.lstat(req)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        mode = stat.S_IMODE(st.st_mode)
+        if st.st_uid != uid or mode not in (0o600, 0o400):
+            insecure.append(f"{req} (mode={oct(mode)}, uid={st.st_uid})")
+    return insecure
+
+
 def run_preflight(
     repo_root: Path = ROOT,
     *,
@@ -138,8 +157,13 @@ def run_preflight(
     apksigner = build_v1_release._find_build_tool("apksigner")
 
     missing_signing = _check_signing_files_readable()
+    insecure_signing = _check_signing_files_mode()
     if missing_signing and not skip_signing_check:
         raise FileNotFoundError(f"Missing or unreadable owner signing file(s): {', '.join(missing_signing)}")
+    if insecure_signing and not skip_signing_check:
+        raise PermissionError(
+            f"Owner signing file(s) must be mode 0600/0400 owned by current uid: {', '.join(insecure_signing)}"
+        )
 
     return {
         "ok": True,
@@ -153,7 +177,8 @@ def run_preflight(
         "aapt2": str(aapt2),
         "zipalign": str(zipalign),
         "apksigner": str(apksigner),
-        "signing_configured": len(missing_signing) == 0,
+        "signing_configured": len(missing_signing) == 0 and len(insecure_signing) == 0,
+        "signing_permissions_ok": len(insecure_signing) == 0,
     }
 
 
@@ -536,7 +561,7 @@ def _read_text_nofollow(path: Path) -> str:
 
 
 def _probe_companion_health(health_url: str, *, companion_tls_dir: Path | None = None) -> int:
-    """Probe companion /api/v1/health using pinned cert.pem and X-ChaosVR-Token when available."""
+    """Probe companion /api/v1/health using pinned leaf-cert.pem (or legacy cert.pem) and X-ChaosVR-Token."""
     clean_url = health_url.strip()
     parsed = urllib.parse.urlsplit(clean_url)
     headers: dict[str, str] = {}
@@ -544,13 +569,27 @@ def _probe_companion_health(health_url: str, *, companion_tls_dir: Path | None =
 
     if companion_tls_dir is not None:
         tls_raw = companion_tls_dir.expanduser()
-        if not tls_raw.is_symlink() and tls_raw.is_dir():
+        if tls_raw.is_symlink():
+            raise ValueError(f"Refusing symlink companion_tls_dir: {tls_raw}")
+        if tls_raw.is_dir():
             if parsed.scheme.lower() == "https":
-                cert_pem = tls_raw / "cert.pem"
-                if cert_pem.is_file() and not cert_pem.is_symlink():
+                leaf_cert = tls_raw / "leaf-cert.pem"
+                legacy_cert = tls_raw / "cert.pem"
+                cert_pem: Path | None = None
+                if leaf_cert.is_symlink():
+                    raise ValueError(f"Refusing symlink TLS certificate: {leaf_cert}")
+                if leaf_cert.is_file():
+                    cert_pem = leaf_cert
+                elif legacy_cert.is_symlink():
+                    raise ValueError(f"Refusing symlink TLS certificate: {legacy_cert}")
+                elif legacy_cert.is_file():
+                    cert_pem = legacy_cert
+                if cert_pem is not None:
                     ssl_ctx = ssl.create_default_context(cafile=str(cert_pem))
             token_path = tls_raw / "token.hex"
-            if token_path.is_file() and not token_path.is_symlink():
+            if token_path.is_symlink():
+                raise ValueError(f"Refusing symlink companion token: {token_path}")
+            if token_path.is_file():
                 token = _read_text_nofollow(token_path).strip()
                 if token:
                     headers["X-ChaosVR-Token"] = token
@@ -683,6 +722,7 @@ def upgrade_local_baker(
                 )
         except (
             OSError,
+            ValueError,
             urllib.error.URLError,
             subprocess.CalledProcessError,
             subprocess.TimeoutExpired,
