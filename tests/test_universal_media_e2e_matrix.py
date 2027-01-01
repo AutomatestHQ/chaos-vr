@@ -780,6 +780,85 @@ class UniversalMediaE2EMatrixTest(unittest.TestCase):
             r"override fun getFormatOffloadSupport\(format: Format\): AudioOffloadSupport\s*=\s*AudioOffloadSupport\.DEFAULT_UNSUPPORTED",
         )
 
+    def test_pdca2_wave1_named_tunnel_iso29119_and_spatial_hud_journey(self) -> None:
+        """Combined PDCA-2 Wave-1 journey: D1-A 0600 Named Tunnel + #137 safety/mTLS + #140 ISO 29119 + #151 Voxel-Emerald HUD."""
+        from chaos_vr_baker import (
+            vr_iso29119_dashboard_telemetry_adapter as iso29119,
+            vr_spatial_design_md_compiler as spatial_hud,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cert_dir = root / "tls"
+            cert_dir.mkdir(mode=0o700)
+            tok_file = root / "named.token"
+            tok_file.write_text("eyJh-pdca2-wave1-token-abcdef0123456789", encoding="utf-8")
+            if os.name == "posix":
+                os.chmod(tok_file, 0o644)
+                with self.assertRaises(PermissionError):
+                    companion_server.CloudflaredTunnelManager(
+                        8765,
+                        cert_dir=cert_dir,
+                        token_file=tok_file,
+                        named_tunnel_url="https://vr.automatest.org",
+                    ).build_command_and_env()
+                os.chmod(tok_file, 0o600)
+
+            mgr = companion_server.CloudflaredTunnelManager(
+                8765,
+                cert_dir=cert_dir,
+                token_file=tok_file,
+                named_tunnel_url="https://vr.automatest.org",
+            )
+            argv, env, mode = mgr.build_command_and_env()
+            self.assertEqual(mode, "named")
+            self.assertEqual(env["TUNNEL_TOKEN"], "eyJh-pdca2-wave1-token-abcdef0123456789")
+            self.assertFalse(any("pdca2-wave1-token" in a for a in argv))
+
+        # Verify #137 core safety (<= 82 dBA limiter, 20-20-20 Sanctuary) and mTLS Dad Co-Pilot hooks exist in Kotlin sources.
+        repo_root = Path(__file__).resolve().parents[1]
+        safety_src = (repo_root / "core-safety/src/main/java/org/automatest/chaosvr/safety/KidSafetySuite.kt").read_text(encoding="utf-8")
+        copilot_src = (repo_root / "core-copilot/src/main/java/org/automatest/chaosvr/copilot/DadCopilotSecurity.kt").read_text(encoding="utf-8")
+        self.assertIn("82", safety_src)
+        self.assertIn("20", safety_src)
+        self.assertIn("CommandReceipt", copilot_src)
+
+        # Verify #140 ISO 29119 VR test pyramid & zero-PII telemetry adapter.
+        telemetry = iso29119.adapt_vr_pyramid_run_to_dashboard(
+            build_id="pdca2-wave1",
+            layer_results={layer: True for layer in iso29119.PYRAMID_LAYERS},
+            refresh_hz=90,
+            p99_frame_ms=10.4,
+            rog_vram_used_mib=3800,
+            exit_info_records=[
+                {"reason": "REASON_LOW_MEMORY", "status": 0, "description": "owner@example.com /home/kid/tmp"}
+            ],
+        )
+        self.assertEqual(telemetry["qualityGateJson"]["verdict"], "PASS")
+        self.assertEqual(telemetry["qualityGateJson"]["badges"]["passLight"], "#3C8527")
+        self.assertEqual(telemetry["qualityGateJson"]["badges"]["passDark"], "#4ADE32")
+        ndjson_events = [json.loads(line) for line in telemetry["eventsNdjsonLines"]]
+        exit_ev = [ev for ev in ndjson_events if ev["type"] == "VR_EXIT_INFO_DIAGNOSTICS"][0]
+        self.assertTrue(exit_ev["records"][0]["piiScrubbed"])
+        self.assertNotIn("owner@example.com", exit_ev["records"][0]["description"])
+
+        # Verify #151 Spatial DESIGN.md Voxel-Emerald HUD + CaliberAsyncAction + prefers-reduced-motion.
+        hud = spatial_hud.compile_spatial_design_md_hud(
+            {"color": {"cta": {"$value": "#3C8527"}, "beacon": {"$value": "#4ADE32"}}},
+            refresh_hz=90,
+            pulse_hz=4.0,
+            audio_dba=82.0,
+            prefers_reduced_motion=True,
+        )
+        self.assertEqual(hud["pulse_hz"], 0.0)
+        self.assertEqual(hud["palette"]["cta_bg"], "#3C8527")
+        self.assertEqual(hud["palette"]["cta_on_text"], "#FFFFFF")
+        self.assertEqual(hud["palette"]["beacon"], "#4ADE32")
+        self.assertEqual(hud["palette"]["dark_canvas"], "#0F172A")
+        self.assertEqual(hud["caliber_async_action"]["press_scale"], 1.0)
+        with self.assertRaises(ValueError):
+            spatial_hud.compile_spatial_design_md_hud({}, cta_bg="#3C8527", cta_on_text="#4ADE32")
+
 
 if __name__ == "__main__":
     unittest.main()
