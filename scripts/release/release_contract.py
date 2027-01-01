@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -11,6 +12,7 @@ import pwd
 import re
 import secrets
 import shutil
+import ssl
 import stat
 import subprocess
 import sys
@@ -40,7 +42,8 @@ _VERSION_IN_NAME_RE = re.compile(r"-v(\d+\.\d{8}\.\d+)(?:-[^.]+)?\.(?:apk|zip)$"
 _LEGACY_VERSION_DIR_RE = re.compile(r"^v\d+\.\d{8}\.\d+$")
 _FLAT_REMOTE_VERSION_TAIL_RE = re.compile(r"/v\d+\.\d{8}\.\d+/?$")
 _SAFE_SUBDIR_RE = re.compile(r"^[A-Za-z0-9._-]+$")
-_MANAGED_DRIVE_ASSET_RE = re.compile(r"^chaos-vr(?:-rog-baker)?-v\d+\.\d{8}\.\d+.*\.(?:apk|zip)$")
+_SERVICE_NAME_RE = re.compile(r"^[A-Za-z0-9@._:-]+$")
+_MANAGED_DRIVE_ASSET_RE = re.compile(r"^chaos-vr(?:-rog-baker)?-v\d+\.\d{8}\.\d+[^/\\]*\.(?:apk|zip)$")
 
 
 def _emit(payload: dict[str, Any], *, as_json: bool, summary: str) -> None:
@@ -344,7 +347,7 @@ def publish_flat_drive(
     active_names = {fresh_apk_name, fresh_zip_name, "RELEASE_META.json", "SHA256SUMS.txt"}
     superseded_files = sorted(
         name for name in existing_names
-        if name not in active_names and _MANAGED_DRIVE_ASSET_RE.fullmatch(name)
+        if name not in active_names and ".." not in name and _MANAGED_DRIVE_ASSET_RE.fullmatch(name)
     )
     archive_moves: list[dict[str, str]] = []
     for old_name in superseded_files:
@@ -435,7 +438,7 @@ def publish_flat_drive(
             )
     for mv in legacy_dir_moves:
         mv_proc = subprocess.run(
-            ["rclone", "move", mv["src"], mv["dst"]],
+            ["rclone", "move", "--delete-empty-src-dirs", mv["src"], mv["dst"]],
             capture_output=True,
             text=True,
             check=False,
@@ -518,6 +521,45 @@ def _atomic_symlink_swap(link_path: Path, target_dir: Path) -> None:
         raise
 
 
+def _read_text_nofollow(path: Path) -> str:
+    fd = os.open(str(path), os.O_RDONLY | _O_NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Refusing non-regular file: {path}")
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = -1
+            return fh.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _probe_companion_health(health_url: str, *, companion_tls_dir: Path | None = None) -> int:
+    """Probe companion /api/v1/health using pinned cert.pem and X-ChaosVR-Token when available."""
+    clean_url = health_url.strip()
+    parsed = urllib.parse.urlsplit(clean_url)
+    headers: dict[str, str] = {}
+    ssl_ctx: ssl.SSLContext | None = None
+
+    if companion_tls_dir is not None:
+        tls_raw = companion_tls_dir.expanduser()
+        if not tls_raw.is_symlink() and tls_raw.is_dir():
+            if parsed.scheme.lower() == "https":
+                cert_pem = tls_raw / "cert.pem"
+                if cert_pem.is_file() and not cert_pem.is_symlink():
+                    ssl_ctx = ssl.create_default_context(cafile=str(cert_pem))
+            token_path = tls_raw / "token.hex"
+            if token_path.is_file() and not token_path.is_symlink():
+                token = _read_text_nofollow(token_path).strip()
+                if token:
+                    headers["X-ChaosVR-Token"] = token
+
+    req = urllib.request.Request(clean_url, headers=headers)
+    with urllib.request.urlopen(req, context=ssl_ctx, timeout=5) as resp:
+        return int(getattr(resp, "status", 200))
+
+
 def upgrade_local_baker(
     baker_zip: Path,
     *,
@@ -527,12 +569,19 @@ def upgrade_local_baker(
     restart_service: bool = False,
     service_name: str = DEFAULT_SERVICE_NAME,
     health_url: str | None = None,
+    companion_tls_dir: Path | None = build_v1_release.DEFAULT_COMPANION_TLS_DIR,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Install baker zip into ~/.local/opt/chaos-vr-baker-v<calver> and atomically swap -current symlink."""
-    zip_resolved = baker_zip.expanduser().resolve()
-    if zip_resolved.is_symlink() or not zip_resolved.is_file():
+    raw_zip = baker_zip.expanduser()
+    if raw_zip.is_symlink():
+        raise ValueError(f"Refusing symlink baker zip: {baker_zip}")
+    if not raw_zip.is_file():
         raise FileNotFoundError(f"Invalid or missing baker zip: {baker_zip}")
+    zip_resolved = raw_zip.resolve()
+
+    if not service_name or service_name.startswith("-") or not _SERVICE_NAME_RE.fullmatch(service_name):
+        raise ValueError(f"Invalid --service-name: {service_name!r}")
 
     if health_url is not None:
         parsed_health = urllib.parse.urlsplit(health_url.strip())
@@ -623,20 +672,30 @@ def upgrade_local_baker(
             timeout=15,
         )
         linger_ok = "Linger=yes" in (linger_proc.stdout or "")
-        subprocess.run(["systemctl", "--user", "enable", service_name], check=True, timeout=30)
-        subprocess.run(["systemctl", "--user", "restart", service_name], check=True, timeout=30)
-        service_status = {"restarted": True, "service": service_name, "linger_yes": linger_ok}
-        if health_url:
-            try:
-                with urllib.request.urlopen(health_url.strip(), timeout=5) as resp:
-                    service_status["health_status"] = int(getattr(resp, "status", 200))
-            except (OSError, urllib.error.URLError) as exc:
-                if prev_link_target is not None:
-                    _atomic_symlink_swap(current_link, Path(prev_link_target))
-                    subprocess.run(["systemctl", "--user", "restart", service_name], check=False, timeout=30)
-                raise RuntimeError(
-                    f"Post-upgrade health check failed for {health_url} (rolled back current symlink): {exc}"
-                ) from exc
+        try:
+            subprocess.run(["systemctl", "--user", "enable", "--", service_name], check=True, timeout=30)
+            subprocess.run(["systemctl", "--user", "restart", "--", service_name], check=True, timeout=30)
+            service_status = {"restarted": True, "service": service_name, "linger_yes": linger_ok}
+            if health_url:
+                service_status["health_status"] = _probe_companion_health(
+                    health_url,
+                    companion_tls_dir=companion_tls_dir,
+                )
+        except (
+            OSError,
+            urllib.error.URLError,
+            subprocess.CalledProcessError,
+            subprocess.TimeoutExpired,
+        ) as exc:
+            if prev_link_target is not None:
+                _atomic_symlink_swap(current_link, Path(prev_link_target))
+                subprocess.run(["systemctl", "--user", "restart", "--", service_name], check=False, timeout=30)
+                rollback_note = "rolled back current symlink"
+            else:
+                rollback_note = "no previous current symlink to roll back"
+            raise RuntimeError(
+                f"Post-upgrade service/health step failed ({rollback_note}): {exc}"
+            ) from exc
 
     return {
         "ok": True,
@@ -699,6 +758,7 @@ def main(argv: list[str] | None = None) -> int:
     p_upg.add_argument("--restart-service", action="store_true")
     p_upg.add_argument("--service-name", default=DEFAULT_SERVICE_NAME)
     p_upg.add_argument("--health-url", default=None)
+    p_upg.add_argument("--companion-tls-dir", type=Path, default=build_v1_release.DEFAULT_COMPANION_TLS_DIR)
     p_upg.add_argument("--dry-run", action="store_true")
     p_upg.add_argument("--json", action="store_true")
 
@@ -728,15 +788,21 @@ def main(argv: list[str] | None = None) -> int:
                 build_argv += ["--companion-port", str(args.companion_port)]
                 if args.companion_host:
                     build_argv += ["--companion-host", args.companion_host]
-                if args.companion_relay_url:
-                    build_argv += ["--companion-relay-url", args.companion_relay_url]
+            if args.companion_relay_url is not None:
+                build_argv += ["--companion-relay-url", args.companion_relay_url]
             build_argv += ["--baseline-version-code", str(args.baseline_version_code)]
             if args.known_drive_names is not None:
                 build_argv += ["--known-drive-names", str(args.known_drive_names)]
             if args.skip_gradle:
                 build_argv.append("--skip-gradle")
-            rc = build_v1_release.main(build_argv)
+            if args.json:
+                with contextlib.redirect_stdout(sys.stderr):
+                    rc = build_v1_release.main(build_argv)
+            else:
+                rc = build_v1_release.main(build_argv)
             if rc != 0:
+                if args.json:
+                    print(json.dumps({"ok": False, "command": "build-sealed", "error": f"build_v1_release exited with code {rc}"}, indent=2, sort_keys=True))
                 return rc
             meta = _read_json_nofollow(args.dist_dir.resolve() / "RELEASE_META.json")
             res = {"ok": True, "action": "build-sealed", "dist_dir": str(args.dist_dir.resolve()), "meta": meta}
@@ -780,6 +846,7 @@ def main(argv: list[str] | None = None) -> int:
                 restart_service=args.restart_service,
                 service_name=args.service_name,
                 health_url=args.health_url,
+                companion_tls_dir=args.companion_tls_dir,
                 dry_run=args.dry_run,
             )
             _emit(

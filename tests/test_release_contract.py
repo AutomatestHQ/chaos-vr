@@ -307,6 +307,92 @@ class ReleaseContractTest(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertFalse(json.loads(buf.getvalue())["ok"])
 
+    def test_r2_hardening_tls_health_auth_systemctl_rollback_service_flag_symlink_zip_and_build_json(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dist = _make_fake_dist(root, version="1.20270101.6", sealed=True)
+            bzip = dist / "chaos-vr-rog-baker-v1.20270101.6.zip"
+            opt_dir = root / "opt"
+            opt_dir.mkdir()
+
+            # 1. Symlink baker_zip rejected before resolve()
+            sym_bzip = root / "link.zip"
+            sym_bzip.symlink_to(bzip)
+            with self.assertRaises(ValueError):
+                rc.upgrade_local_baker(sym_bzip, opt_dir=opt_dir)
+
+            # 2. Leading-dash service_name rejected
+            with self.assertRaises(ValueError):
+                rc.upgrade_local_baker(bzip, opt_dir=opt_dir, service_name="--root=/tmp")
+
+            # 3. _probe_companion_health attaches X-ChaosVR-Token and cert.pem SSLContext for https
+            tls_dir = root / "tls"
+            tls_dir.mkdir()
+            (tls_dir / "token.hex").write_text("0123456789abcdef0123456789abcdef\n", encoding="utf-8")
+            (tls_dir / "cert.pem").write_text("FAKE-CERT\n", encoding="utf-8")
+            captured: dict[str, object] = {}
+
+            class _FakeResp:
+                status = 200
+
+                def __enter__(self) -> "_FakeResp":
+                    return self
+
+                def __exit__(self, *args: object) -> None:
+                    pass
+
+            fake_ctx = object()
+
+            def fake_urlopen(req: object, *, context: object = None, timeout: float = 0) -> _FakeResp:
+                captured["req"] = req
+                captured["context"] = context
+                return _FakeResp()
+
+            with mock.patch.object(rc.ssl, "create_default_context", return_value=fake_ctx) as ctx_mock, \
+                 mock.patch.object(rc.urllib.request, "urlopen", side_effect=fake_urlopen):
+                status = rc._probe_companion_health(
+                    "https://127.0.0.1:8765/api/v1/health",
+                    companion_tls_dir=tls_dir,
+                )
+            self.assertEqual(status, 200)
+            ctx_mock.assert_called_once_with(cafile=str(tls_dir / "cert.pem"))
+            self.assertIs(captured["context"], fake_ctx)
+            req_obj = captured["req"]
+            self.assertEqual(req_obj.get_header("X-chaosvr-token"), "0123456789abcdef0123456789abcdef")
+
+            # 4. systemctl failure triggers symlink rollback to previous version
+            prev_dir = opt_dir / "chaos-vr-baker-v1.20261231.14"
+            prev_dir.mkdir()
+            cur_link = opt_dir / "chaos-vr-baker-current"
+            os.symlink(str(prev_dir), str(cur_link))
+
+            def fake_sys_fail(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+                if cmd[:2] == ["loginctl", "show-user"]:
+                    return subprocess.CompletedProcess(cmd, 0, "Linger=yes\n", "")
+                if cmd[:3] == ["systemctl", "--user", "restart"] and kwargs.get("check"):
+                    raise subprocess.CalledProcessError(1, cmd)
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with mock.patch.object(rc.subprocess, "run", side_effect=fake_sys_fail):
+                with self.assertRaises(RuntimeError) as ctx_sys:
+                    rc.upgrade_local_baker(bzip, opt_dir=opt_dir, restart_service=True)
+                self.assertIn("rolled back current symlink", str(ctx_sys.exception))
+            self.assertEqual(Path(os.readlink(cur_link)), prev_dir)
+
+            # 5. build-sealed --companion-relay-url without --seal-owner-companion fails closed with valid JSON
+            buf = io.StringIO()
+            err = io.StringIO()
+            with redirect_stdout(buf), mock.patch.object(sys, "stderr", err):
+                code = rc.main([
+                    "build-sealed",
+                    "--version", "1.20270101.6",
+                    "--companion-relay-url", "https://relay.example.com",
+                    "--json",
+                ])
+            self.assertEqual(code, 2)
+            parsed = json.loads(buf.getvalue())
+            self.assertFalse(parsed["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

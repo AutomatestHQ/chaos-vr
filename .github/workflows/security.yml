@@ -124,7 +124,12 @@ jobs:
           ZERO_SHA="0000000000000000000000000000000000000000"
           CHANGED=""
           if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE_SHA" ]; then
-            CHANGED="$(git diff --name-only "${PR_BASE_SHA}...${HEAD_SHA}")"
+            if git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+              CHANGED="$(git diff --name-only "${PR_BASE_SHA}...${HEAD_SHA}")"
+            else
+              echo "swift_changed=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
           elif [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "$ZERO_SHA" ]; then
             if git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
               CHANGED="$(git diff --name-only "${PUSH_BEFORE}..${HEAD_SHA}")"

@@ -1401,6 +1401,20 @@ class CompanionServerTest(unittest.TestCase):
             self.assertEqual(preserved["tunnel_url"], old_url)
             self.assertEqual(preserved["pid"], 65432)
 
+            # R2 regression: RendezvousBeaconPublisher.clear_tunnel_url() clears target so dead URLs stop rebroadcasting.
+            from chaos_vr_baker.rendezvous_beacon import RendezvousBeaconPublisher
+            pub = RendezvousBeaconPublisher(
+                "0123456789abcdef0123456789abcdef",
+                "a" * 64,
+                interval_s=3600.0,
+                publish_fn=lambda *a, **kw: (True, "ok"),
+            )
+            pub._target_url = old_url
+            pub._dirty = True
+            pub.clear_tunnel_url()
+            self.assertEqual(pub._target_url, "")
+            self.assertFalse(pub._dirty)
+
 
 if __name__ == "__main__":
     unittest.main()

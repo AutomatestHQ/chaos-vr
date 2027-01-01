@@ -612,9 +612,11 @@ class CloudflaredTunnelManager:
             if adopted_url:
                 watchdog_to_start: threading.Thread | None = None
                 active_url = ""
+                stopped = False
                 with self._lock:
+                    stopped = self._stop_event.is_set()
                     if (
-                        not self._stop_event.is_set()
+                        not stopped
                         and self._adopted_tunnel
                         and self._adopted_pid is not None
                         and self.tunnel_url == adopted_url
@@ -628,12 +630,13 @@ class CloudflaredTunnelManager:
                                 daemon=True,
                             )
                             self._watchdog_thread = watchdog_to_start
-                if not active_url:
+                if stopped:
                     return ""
-                if watchdog_to_start is not None:
-                    watchdog_to_start.start()
-                self._notify_beacon(active_url, force=True)
-                return active_url
+                if active_url:
+                    if watchdog_to_start is not None:
+                        watchdog_to_start.start()
+                    self._notify_beacon(active_url, force=True)
+                    return active_url
         with self._lock:
             self._adopted_tunnel = False
             self._adopted_pid = None
