@@ -794,7 +794,7 @@ class UniversalMediaE2EMatrixTest(unittest.TestCase):
             tok_file = root / "named.token"
             tok_file.write_text("eyJh-pdca2-wave1-token-abcdef0123456789", encoding="utf-8")
             if os.name == "posix":
-                os.chmod(tok_file, 0o644)
+                os.chmod(tok_file, 0o700)
                 with self.assertRaises(PermissionError):
                     companion_server.CloudflaredTunnelManager(
                         8765,

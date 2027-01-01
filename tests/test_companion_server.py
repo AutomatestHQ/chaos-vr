@@ -1430,21 +1430,48 @@ class CompanionServerTest(unittest.TestCase):
             tok_file.write_text(tok_value + "\n", encoding="utf-8")
 
             if os.name == "posix":
-                # 1. Permissive modes MUST fail closed.
-                for bad_mode in (0o644, 0o640, 0o604, 0o700, 0o777):
-                    os.chmod(tok_file, bad_mode)
-                    mgr_bad = CloudflaredTunnelManager(
-                        8765,
-                        cert_dir=cert_dir,
-                        quick_tunnel=True,
-                        token_file=tok_file,
-                        named_tunnel_url="https://vr.automatest.org",
+                # 1. Non-0600/0400 modes MUST fail closed (real 0o700 on disk + lstat checks for group/world bits
+                # so test fixtures never create world-readable files on disk).
+                os.chmod(tok_file, 0o700)
+                mgr_exec = CloudflaredTunnelManager(
+                    8765,
+                    cert_dir=cert_dir,
+                    quick_tunnel=True,
+                    token_file=tok_file,
+                    named_tunnel_url="https://vr.automatest.org",
+                )
+                with self.assertRaises(PermissionError, msg="mode 0o700 must fail"):
+                    mgr_exec.build_command_and_env()
+
+                os.chmod(tok_file, 0o600)
+                base_st = os.lstat(tok_file)
+                for bad_mode in (0o644, 0o640, 0o604, 0o777):
+                    bad_st = os.stat_result(
+                        (
+                            stat.S_IFREG | bad_mode,
+                            base_st.st_ino,
+                            base_st.st_dev,
+                            base_st.st_nlink,
+                            base_st.st_uid,
+                            base_st.st_gid,
+                            base_st.st_size,
+                            base_st.st_atime,
+                            base_st.st_mtime,
+                            base_st.st_ctime,
+                        )
                     )
-                    with self.assertRaises(PermissionError, msg=f"mode {oct(bad_mode)} must fail"):
-                        mgr_bad.build_command_and_env()
+                    with mock.patch("chaos_vr_baker.companion_server.os.lstat", return_value=bad_st):
+                        mgr_bad = CloudflaredTunnelManager(
+                            8765,
+                            cert_dir=cert_dir,
+                            quick_tunnel=True,
+                            token_file=tok_file,
+                            named_tunnel_url="https://vr.automatest.org",
+                        )
+                        with self.assertRaises(PermissionError, msg=f"mode {oct(bad_mode)} must fail"):
+                            mgr_bad.build_command_and_env()
 
                 # 2. Symlink target MUST fail closed even if target file itself is 0600.
-                os.chmod(tok_file, 0o600)
                 sym_tok = root / "symlink.token"
                 os.symlink(tok_file, sym_tok)
                 mgr_sym = CloudflaredTunnelManager(
@@ -1557,7 +1584,7 @@ class CompanionServerTest(unittest.TestCase):
                     self.assertNotIn("CHAOSVR_CLOUDFLARED_TOKEN_FILE", env_out)
                     self.assertFalse(any(tok_value in arg for arg in argv_env))
 
-                os.chmod(tok_file, 0o644)
+                os.chmod(tok_file, 0o700)
                 with mock.patch.dict(
                     os.environ,
                     {"CHAOSVR_CLOUDFLARED_TOKEN_FILE": str(tok_file)},
@@ -1571,7 +1598,7 @@ class CompanionServerTest(unittest.TestCase):
                             named_tunnel_url="https://vr.automatest.org",
                         ).build_command_and_env()
 
-                # 7. CLI --serve fails closed with exit code 2 when token file is 0644.
+                # 7. CLI --serve fails closed with exit code 2 when token file is not 0600/0400.
                 rc = baker_cli.main(
                     [
                         "--serve",
