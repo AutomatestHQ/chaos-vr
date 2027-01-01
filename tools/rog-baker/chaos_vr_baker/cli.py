@@ -16,6 +16,8 @@ from .companion_server import (
     CloudflaredTunnelManager,
     CompanionServer,
     DEFAULT_CERT_DIR,
+    _read_owner_token_file,
+    _validate_tunnel_token_value,
 )
 from .rendezvous_beacon import (
     BEACON_PUBLISH_INTERVAL_S,
@@ -196,7 +198,18 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.serve:
-        raw_public_url = args.public_url if args.public_url != "" else args.tunnel_url
+        raw_public_url = (
+            args.public_url
+            if args.public_url != ""
+            else (
+                args.tunnel_url
+                if args.tunnel_url != ""
+                else (
+                    os.environ.get("CHAOSVR_NAMED_TUNNEL_URL", "").strip()
+                    or os.environ.get("CHAOSVR_PUBLIC_URL", "").strip()
+                )
+            )
+        )
         eff_public_url = ""
         if raw_public_url != "":
             try:
@@ -209,6 +222,23 @@ def main(argv: list[str] | None = None) -> int:
                     "(no userinfo, path, query, fragment, or control chars)",
                     file=sys.stderr,
                 )
+                return 2
+        env_token_file = os.environ.get("CHAOSVR_CLOUDFLARED_TOKEN_FILE", "").strip()
+        eff_token_file = args.cloudflared_token_file if args.cloudflared_token_file is not None else (
+            Path(env_token_file) if env_token_file else None
+        )
+        env_token = os.environ.get("CHAOSVR_CLOUDFLARED_TOKEN", "").strip()
+        if eff_token_file is not None:
+            try:
+                _read_owner_token_file(eff_token_file)
+            except (OSError, ValueError) as exc:
+                print(f"[ERROR] Invalid Named Tunnel token file: {exc}", file=sys.stderr)
+                return 2
+        elif env_token:
+            try:
+                _validate_tunnel_token_value(env_token, "CHAOSVR_CLOUDFLARED_TOKEN")
+            except ValueError as exc:
+                print(f"[ERROR] Invalid Named Tunnel token: {exc}", file=sys.stderr)
                 return 2
         eff_relay = validate_relay_url(args.beacon_relay_url) if not args.no_beacon else ""
         eff_beacon_interval = (
@@ -226,15 +256,21 @@ def main(argv: list[str] | None = None) -> int:
         tunnel_mgr = CloudflaredTunnelManager(
             local_port=server.port,
             cert_dir=args.cert_dir,
-            quick_tunnel=bool(args.internet_tunnel and not eff_public_url),
-            token_file=args.cloudflared_token_file,
+            quick_tunnel=bool(args.internet_tunnel and not eff_public_url and eff_token_file is None and not env_token),
+            token_file=eff_token_file,
             named_tunnel_url=eff_public_url,
             beacon_enabled=not args.no_beacon,
             beacon_relay_url=eff_relay or DEFAULT_BEACON_RELAY_URL,
             beacon_interval_s=eff_beacon_interval,
         )
         server.attach_tunnel_manager(tunnel_mgr)
-        tunnel_url = tunnel_mgr.start(timeout_s=25.0)
+        try:
+            tunnel_url = tunnel_mgr.start(timeout_s=25.0)
+        except (OSError, ValueError) as exc:
+            print(f"[ERROR] Failed to start tunnel manager: {exc}", file=sys.stderr)
+            tunnel_mgr.stop()
+            server.shutdown()
+            return 2
         ver_info = resolve_baker_version(Path(__file__))
         relay_suffix = (
             f"&relay={urllib.parse.quote(eff_relay, safe='')}"

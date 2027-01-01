@@ -64,6 +64,7 @@ DEFAULT_THUMBS_DIR = Path.home() / ".cache" / "chaos-vr" / "thumbs"
 MAX_THUMB_BYTES = 512 * 1024
 MAX_THUMB_CACHE_FILES = 128
 THUMB_FAIL_TTL_S = 60.0
+MAX_TUNNEL_TOKEN_FILE_BYTES = 16 * 1024
 TUNNEL_STATE_FILENAME = "cloudflared-tunnel.json"
 TUNNEL_LOG_RING_MAXLEN = 40
 ADOPTED_TUNNEL_POLL_INTERVAL_S = 5.0
@@ -167,6 +168,7 @@ _TUNNEL_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     (re.compile(r"(?i)(--token|Bearer)\s+(\S+)"), r"\1 <REDACTED>"),
     (re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_.-]+"), "<REDACTED>"),
+    (re.compile(r"(?<![A-Za-z0-9_+/-])eyJ[A-Za-z0-9_+/-]{24,}={0,2}(?![A-Za-z0-9_+/=-])"), "<REDACTED>"),
     (re.compile(r"\b[0-9a-fA-F]{32,}\b"), "<REDACTED>"),
 )
 
@@ -358,14 +360,88 @@ def write_tunnel_state(
     return path
 
 
+def _validate_tunnel_token_value(raw: str, source_desc: str) -> str:
+    tok = raw.strip()
+    if len(tok) < 16:
+        raise ValueError(f"Cloudflared token too short ({source_desc})")
+    if any(not (33 <= ord(ch) <= 126) for ch in tok):
+        raise ValueError(
+            f"Cloudflared token must contain only printable ASCII non-whitespace characters ({source_desc})"
+        )
+    return tok
+
+
 def _read_owner_token_file(token_file: Path) -> str:
-    p = token_file.expanduser().resolve()
-    if not p.is_file():
-        raise FileNotFoundError(f"Cloudflared token file not found: {p}")
-    raw = p.read_text(encoding="utf-8").strip()
-    if len(raw) < 16:
-        raise ValueError(f"Cloudflared token file too short: {p}")
-    return raw
+    """Fail-closed reader for a 0600/0400 owner-only regular Named Tunnel token file (D1-A).
+
+    Trust boundary: enforces leaf non-symlink via lstat + O_NOFOLLOW + post-open fstat
+    (regular file, current UID, 0600/0400, <= 16 KiB) while preserving standard OS parent
+    path resolution (e.g. /tmp -> /private/tmp on macOS).
+    """
+    if isinstance(token_file, str) and not token_file.strip():
+        raise ValueError("Cloudflared token file path must not be empty")
+    raw_path = Path(token_file).expanduser()
+    if not str(raw_path).strip():
+        raise ValueError("Cloudflared token file path must not be empty")
+    try:
+        lstat_res = os.lstat(raw_path)
+    except FileNotFoundError:
+        raise FileNotFoundError(f"Cloudflared token file not found: {raw_path}") from None
+    if stat.S_ISLNK(lstat_res.st_mode):
+        raise PermissionError(f"Refusing symlink cloudflared token file: {raw_path}")
+    if not stat.S_ISREG(lstat_res.st_mode):
+        raise PermissionError(f"Cloudflared token file must be a regular file: {raw_path}")
+    if os.name == "posix":
+        if lstat_res.st_uid != os.getuid():
+            raise PermissionError(
+                f"Cloudflared token file must be owned by current uid {os.getuid()} (got {lstat_res.st_uid}): {raw_path}"
+            )
+        mode_bits = stat.S_IMODE(lstat_res.st_mode)
+        if mode_bits not in (0o600, 0o400):
+            raise PermissionError(
+                f"Cloudflared token file permissions too permissive (got {oct(mode_bits)}, require 0o600 or 0o400): {raw_path}"
+            )
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(raw_path), open_flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise PermissionError(f"Refusing symlink cloudflared token file: {raw_path}") from exc
+        raise
+    try:
+        fstat_res = os.fstat(fd)
+        if not stat.S_ISREG(fstat_res.st_mode):
+            raise PermissionError(f"Cloudflared token file must be a regular file: {raw_path}")
+        if os.name == "posix":
+            if fstat_res.st_uid != os.getuid():
+                raise PermissionError(
+                    f"Cloudflared token file must be owned by current uid {os.getuid()} (got {fstat_res.st_uid}): {raw_path}"
+                )
+            fmode_bits = stat.S_IMODE(fstat_res.st_mode)
+            if fmode_bits not in (0o600, 0o400):
+                raise PermissionError(
+                    f"Cloudflared token file permissions too permissive (got {oct(fmode_bits)}, require 0o600 or 0o400): {raw_path}"
+                )
+        if fstat_res.st_size > MAX_TUNNEL_TOKEN_FILE_BYTES:
+            raise ValueError(
+                f"Cloudflared token file exceeds {MAX_TUNNEL_TOKEN_FILE_BYTES} bytes: {raw_path}"
+            )
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_TUNNEL_TOKEN_FILE_BYTES:
+                raise ValueError(
+                    f"Cloudflared token file exceeds {MAX_TUNNEL_TOKEN_FILE_BYTES} bytes: {raw_path}"
+                )
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+    raw = b"".join(chunks).decode("utf-8")
+    return _validate_tunnel_token_value(raw, str(raw_path))
 
 
 class CloudflaredTunnelManager:
@@ -510,13 +586,20 @@ class CloudflaredTunnelManager:
     def build_command_and_env(self) -> tuple[list[str], dict[str, str], str]:
         """Return (argv, env, mode) — never places tunnel tokens on argv."""
         env = dict(os.environ)
+        env_tok_file = env.get("CHAOSVR_CLOUDFLARED_TOKEN_FILE", "").strip()
         env_tok = env.get("CHAOSVR_CLOUDFLARED_TOKEN", "").strip()
-        if self.token_file is not None or env_tok:
-            tok = _read_owner_token_file(self.token_file) if self.token_file is not None else env_tok
+        eff_token_file = self.token_file if self.token_file is not None else (Path(env_tok_file) if env_tok_file else None)
+        if eff_token_file is not None or env_tok:
+            tok = (
+                _read_owner_token_file(eff_token_file)
+                if eff_token_file is not None
+                else _validate_tunnel_token_value(env_tok, "CHAOSVR_CLOUDFLARED_TOKEN")
+            )
             with self._lock:
                 self._active_token = tok
             env["TUNNEL_TOKEN"] = tok
             env.pop("CHAOSVR_CLOUDFLARED_TOKEN", None)
+            env.pop("CHAOSVR_CLOUDFLARED_TOKEN_FILE", None)
             cmd = [self.cloudflared_bin, "tunnel", "--no-autoupdate", "run"]
             return cmd, env, "named"
         if self.quick_tunnel:
@@ -661,7 +744,7 @@ class CloudflaredTunnelManager:
                 self._last_event = "quick tunnel starting"
             else:
                 self.mode = mode
-        if mode == "named" and self.named_tunnel_url:
+        if mode == "named":
             with self._lock:
                 try:
                     write_tunnel_state(
@@ -680,7 +763,6 @@ class CloudflaredTunnelManager:
                     return ""
                 self.tunnel_url = self.named_tunnel_url
                 self._last_event = "named tunnel starting"
-            self._notify_beacon(self.named_tunnel_url, force=True)
         threading.Thread(
             target=self._supervise,
             args=(cmd, env, mode),
@@ -760,10 +842,12 @@ class CloudflaredTunnelManager:
                 with self._lock:
                     if not self._stop_event.is_set():
                         self.mode = "error"
+                        self.tunnel_url = ""
                         try:
                             write_tunnel_state(self.cert_dir, "", "error", ready=False, last_event=ev)
                         except OSError:
                             pass
+                self._clear_beacon_url()
                 self._ready_event.set()
                 return
             with self._lock:

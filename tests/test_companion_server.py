@@ -185,6 +185,8 @@ class CompanionServerTest(unittest.TestCase):
                     validate_tunnel_url("http://insecure.example.com")
                 tok_file = root / "cf.token"
                 tok_file.write_text("eyJh-secret-tunnel-token-123456789", encoding="utf-8")
+                if os.name == "posix":
+                    os.chmod(tok_file, 0o600)
                 mgr = CloudflaredTunnelManager(8765, cert_dir=cert_dir, token_file=tok_file, named_tunnel_url="https://vr.example.com")
                 argv, env, mode = mgr.build_command_and_env()
                 self.assertEqual(mode, "named")
@@ -1414,6 +1416,316 @@ class CompanionServerTest(unittest.TestCase):
             pub.clear_tunnel_url()
             self.assertEqual(pub._target_url, "")
             self.assertFalse(pub._dirty)
+
+    def test_d1a_named_tunnel_token_file_0600_symlink_and_quick_fallback(self) -> None:
+        """D1-A parity: Named Tunnel enforces 0600/0400 + O_NOFOLLOW + UID; Quick Tunnel fallback preserved."""
+        from chaos_vr_baker import cli as baker_cli
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cert_dir = root / "tls"
+            cert_dir.mkdir(mode=0o700)
+            tok_file = root / "named-tunnel.token"
+            tok_value = "eyJh-d1a-named-tunnel-secret-9876543210"
+            tok_file.write_text(tok_value + "\n", encoding="utf-8")
+
+            if os.name == "posix":
+                # 1. Non-0600/0400 modes MUST fail closed (real 0o700 on disk + lstat checks for group/world bits
+                # so test fixtures never create world-readable files on disk).
+                os.chmod(tok_file, 0o700)
+                mgr_exec = CloudflaredTunnelManager(
+                    8765,
+                    cert_dir=cert_dir,
+                    quick_tunnel=True,
+                    token_file=tok_file,
+                    named_tunnel_url="https://vr.automatest.org",
+                )
+                with self.assertRaises(PermissionError, msg="mode 0o700 must fail"):
+                    mgr_exec.build_command_and_env()
+
+                os.chmod(tok_file, 0o600)
+                base_st = os.lstat(tok_file)
+                for bad_mode in (0o644, 0o640, 0o604, 0o777):
+                    bad_st = os.stat_result(
+                        (
+                            stat.S_IFREG | bad_mode,
+                            base_st.st_ino,
+                            base_st.st_dev,
+                            base_st.st_nlink,
+                            base_st.st_uid,
+                            base_st.st_gid,
+                            base_st.st_size,
+                            base_st.st_atime,
+                            base_st.st_mtime,
+                            base_st.st_ctime,
+                        )
+                    )
+                    with mock.patch("chaos_vr_baker.companion_server.os.lstat", return_value=bad_st):
+                        mgr_bad = CloudflaredTunnelManager(
+                            8765,
+                            cert_dir=cert_dir,
+                            quick_tunnel=True,
+                            token_file=tok_file,
+                            named_tunnel_url="https://vr.automatest.org",
+                        )
+                        with self.assertRaises(PermissionError, msg=f"mode {oct(bad_mode)} must fail"):
+                            mgr_bad.build_command_and_env()
+
+                # 2. Symlink target MUST fail closed even if target file itself is 0600.
+                sym_tok = root / "symlink.token"
+                os.symlink(tok_file, sym_tok)
+                mgr_sym = CloudflaredTunnelManager(
+                    8765,
+                    cert_dir=cert_dir,
+                    token_file=sym_tok,
+                    named_tunnel_url="https://vr.automatest.org",
+                )
+                with self.assertRaises(PermissionError):
+                    mgr_sym.build_command_and_env()
+
+                # 3. Directory MUST fail closed.
+                dir_tok = root / "dir.token"
+                dir_tok.mkdir(mode=0o700)
+                with self.assertRaises(PermissionError):
+                    CloudflaredTunnelManager(8765, cert_dir=cert_dir, token_file=dir_tok).build_command_and_env()
+
+                # 4. UID mismatch (lstat AND post-open fstat TOCTOU) and fstat mode swap MUST fail closed.
+                fake_st = os.lstat(tok_file)
+                fake_uid_st = os.stat_result(
+                    (
+                        fake_st.st_mode,
+                        fake_st.st_ino,
+                        fake_st.st_dev,
+                        fake_st.st_nlink,
+                        os.getuid() + 1,
+                        fake_st.st_gid,
+                        fake_st.st_size,
+                        fake_st.st_atime,
+                        fake_st.st_mtime,
+                        fake_st.st_ctime,
+                    )
+                )
+                with mock.patch("chaos_vr_baker.companion_server.os.lstat", return_value=fake_uid_st):
+                    with self.assertRaises(PermissionError):
+                        CloudflaredTunnelManager(8765, cert_dir=cert_dir, token_file=tok_file).build_command_and_env()
+                with mock.patch("chaos_vr_baker.companion_server.os.fstat", return_value=fake_uid_st):
+                    with self.assertRaises(PermissionError):
+                        CloudflaredTunnelManager(8765, cert_dir=cert_dir, token_file=tok_file).build_command_and_env()
+                fake_fmode_st = os.stat_result(
+                    (
+                        stat.S_IFREG | 0o644,
+                        fake_st.st_ino,
+                        fake_st.st_dev,
+                        fake_st.st_nlink,
+                        fake_st.st_uid,
+                        fake_st.st_gid,
+                        fake_st.st_size,
+                        fake_st.st_atime,
+                        fake_st.st_mtime,
+                        fake_st.st_ctime,
+                    )
+                )
+                with mock.patch("chaos_vr_baker.companion_server.os.fstat", return_value=fake_fmode_st):
+                    with self.assertRaises(PermissionError):
+                        CloudflaredTunnelManager(8765, cert_dir=cert_dir, token_file=tok_file).build_command_and_env()
+
+                # 4b. Invalid UTF-8, >16 KiB, whitespace/non-ASCII, and short tokens MUST fail closed.
+                bad_utf8 = root / "bad-utf8.token"
+                bad_utf8.write_bytes(b"\xff\xfe" * 20)
+                os.chmod(bad_utf8, 0o600)
+                with self.assertRaises(ValueError):
+                    CloudflaredTunnelManager(8765, cert_dir=cert_dir, token_file=bad_utf8).build_command_and_env()
+
+                huge_tok = root / "huge.token"
+                huge_tok.write_text("A" * (17 * 1024), encoding="utf-8")
+                os.chmod(huge_tok, 0o600)
+                with self.assertRaises(ValueError):
+                    CloudflaredTunnelManager(8765, cert_dir=cert_dir, token_file=huge_tok).build_command_and_env()
+
+                ws_tok = root / "ws.token"
+                ws_tok.write_text("eyJh-bad token\u200b1234567890", encoding="utf-8")
+                os.chmod(ws_tok, 0o600)
+                with self.assertRaises(ValueError):
+                    CloudflaredTunnelManager(8765, cert_dir=cert_dir, token_file=ws_tok).build_command_and_env()
+
+                # 5. Both 0600 and 0400 owner-only files succeed with zero-argv TUNNEL_TOKEN.
+                for good_mode in (0o600, 0o400):
+                    os.chmod(tok_file, good_mode)
+                    mgr_ok = CloudflaredTunnelManager(
+                        8765,
+                        cert_dir=cert_dir,
+                        token_file=tok_file,
+                        named_tunnel_url="https://vr.automatest.org",
+                    )
+                    argv, env, mode = mgr_ok.build_command_and_env()
+                    self.assertEqual(mode, "named")
+                    self.assertEqual(env["TUNNEL_TOKEN"], tok_value)
+                    self.assertNotIn("CHAOSVR_CLOUDFLARED_TOKEN", env)
+                    self.assertNotIn("CHAOSVR_CLOUDFLARED_TOKEN_FILE", env)
+                    self.assertFalse(any(tok_value in arg for arg in argv))
+                    self.assertEqual(argv[-3:], ["tunnel", "--no-autoupdate", "run"])
+                os.chmod(tok_file, 0o600)
+
+                # 6. Env-var parity (CHAOSVR_CLOUDFLARED_TOKEN_FILE) honors 0600 and fails closed on 0644.
+                with mock.patch.dict(
+                    os.environ,
+                    {"CHAOSVR_CLOUDFLARED_TOKEN_FILE": str(tok_file)},
+                    clear=False,
+                ):
+                    mgr_env = CloudflaredTunnelManager(
+                        8765,
+                        cert_dir=cert_dir,
+                        quick_tunnel=True,
+                        named_tunnel_url="https://vr.automatest.org",
+                    )
+                    argv_env, env_out, mode_env = mgr_env.build_command_and_env()
+                    self.assertEqual(mode_env, "named")
+                    self.assertEqual(env_out["TUNNEL_TOKEN"], tok_value)
+                    self.assertNotIn("CHAOSVR_CLOUDFLARED_TOKEN_FILE", env_out)
+                    self.assertFalse(any(tok_value in arg for arg in argv_env))
+
+                os.chmod(tok_file, 0o700)
+                with mock.patch.dict(
+                    os.environ,
+                    {"CHAOSVR_CLOUDFLARED_TOKEN_FILE": str(tok_file)},
+                    clear=False,
+                ):
+                    with self.assertRaises(PermissionError):
+                        CloudflaredTunnelManager(
+                            8765,
+                            cert_dir=cert_dir,
+                            quick_tunnel=True,
+                            named_tunnel_url="https://vr.automatest.org",
+                        ).build_command_and_env()
+
+                # 7. CLI --serve fails closed with exit code 2 when token file is not 0600/0400.
+                rc = baker_cli.main(
+                    [
+                        "--serve",
+                        "--cert-dir",
+                        str(cert_dir),
+                        "--cloudflared-token-file",
+                        str(tok_file),
+                        "--public-url",
+                        "https://vr.automatest.org",
+                    ]
+                )
+                self.assertEqual(rc, 2)
+                os.chmod(tok_file, 0o600)
+
+            # 8. Quick Tunnel fallback is preserved cleanly when no Named Tunnel token is configured.
+            with mock.patch.dict(
+                os.environ,
+                {"CHAOSVR_CLOUDFLARED_TOKEN": "", "CHAOSVR_CLOUDFLARED_TOKEN_FILE": ""},
+                clear=False,
+            ):
+                q_mgr = CloudflaredTunnelManager(8765, cert_dir=cert_dir, quick_tunnel=True)
+                q_argv, q_env, q_mode = q_mgr.build_command_and_env()
+                self.assertEqual(q_mode, "quick")
+                self.assertIn("--url", q_argv)
+                self.assertIn("https://127.0.0.1:8765", q_argv)
+                self.assertNotIn("TUNNEL_TOKEN", q_env)
+
+            # 9. Named Tunnel start() + registered tunnel connection writes 0600 atomic state without racing stop().
+            class _FakeNamedProc:
+                def __init__(self) -> None:
+                    self.pid = 88888
+                    self._closed = threading.Event()
+                    self.stdout = self._gen()
+
+                def _gen(self):
+                    yield "INF Registered tunnel connection connIndex=0\n"
+                    self._closed.wait(timeout=5.0)
+
+                def poll(self) -> int | None:
+                    return 0 if self._closed.is_set() else None
+
+                def wait(self, timeout: float | None = None) -> int:
+                    self._closed.wait(timeout=timeout or 1.0)
+                    return 0
+
+                def terminate(self) -> None:
+                    self._closed.set()
+
+                def kill(self) -> None:
+                    self._closed.set()
+
+            beacon_mock = mock.MagicMock()
+            mgr_live = CloudflaredTunnelManager(
+                8765,
+                cert_dir=cert_dir,
+                token_file=tok_file,
+                named_tunnel_url="https://vr.automatest.org",
+                beacon_enabled=True,
+                beacon_publisher=beacon_mock,
+            )
+            with mock.patch("chaos_vr_baker.companion_server.subprocess.Popen", return_value=_FakeNamedProc()):
+                try:
+                    url = mgr_live.start(timeout_s=2.0)
+                    self.assertEqual(url, "https://vr.automatest.org")
+                    self.assertEqual(mgr_live.mode, "named")
+                    disk_state = read_tunnel_state(cert_dir)
+                    self.assertEqual(disk_state["tunnel_url"], "https://vr.automatest.org")
+                    self.assertEqual(disk_state["mode"], "named")
+                    self.assertTrue(disk_state["ready"])
+                    self.assertEqual(disk_state["pid"], 88888)
+                    if os.name == "posix":
+                        self.assertEqual(stat.S_IMODE(os.stat(cert_dir / TUNNEL_STATE_FILENAME).st_mode), 0o600)
+                    beacon_mock.notify_tunnel_url.assert_called_once_with("https://vr.automatest.org", force=True)
+                finally:
+                    mgr_live.stop()
+
+            # 10. Named Tunnel spawn OSError clears tunnel_url, does NOT publish beacon, and returns "".
+            beacon_err = mock.MagicMock()
+            mgr_err = CloudflaredTunnelManager(
+                8765,
+                cert_dir=cert_dir,
+                token_file=tok_file,
+                named_tunnel_url="https://vr.automatest.org",
+                beacon_enabled=True,
+                beacon_publisher=beacon_err,
+            )
+            with mock.patch("chaos_vr_baker.companion_server.subprocess.Popen", side_effect=OSError("missing binary")):
+                try:
+                    err_url = mgr_err.start(timeout_s=2.0)
+                    self.assertEqual(err_url, "")
+                    self.assertEqual(mgr_err.mode, "error")
+                    beacon_err.notify_tunnel_url.assert_not_called()
+                    beacon_err.clear_tunnel_url.assert_called()
+                finally:
+                    mgr_err.stop()
+
+            # 11. Named Tunnel with empty named_tunnel_url clears stale prior tunnel state on disk.
+            write_tunnel_state(cert_dir, "https://stale-old.trycloudflare.com", "quick", ready=True, pid=12345)
+            mgr_empty_url = CloudflaredTunnelManager(
+                8765,
+                cert_dir=cert_dir,
+                token_file=tok_file,
+                named_tunnel_url="",
+                beacon_enabled=False,
+            )
+            with mock.patch("chaos_vr_baker.companion_server.subprocess.Popen", return_value=_FakeNamedProc()):
+                try:
+                    mgr_empty_url.start(timeout_s=2.0)
+                    cleared_disk = read_tunnel_state(cert_dir)
+                    self.assertEqual(cleared_disk["tunnel_url"], "")
+                    self.assertEqual(cleared_disk["mode"], "named")
+                    self.assertFalse(cleared_disk["ready"])
+                finally:
+                    mgr_empty_url.stop()
+
+            # 12. Standard & URL-safe base64 JSON Cloudflare tunnel tokens (+, /, ==) are fully redacted.
+            import base64
+            dotless_cf_tok = "eyJhIjoiMTIzNDU2Nzg5MCIsInQiOiJhYmNkZWZnaGlqa2xtbm9wIiwicyI6InNlY3JldCJ9"
+            std_b64_tok = base64.b64encode(
+                b'{"a":"0123456789abcdef0123456789abcdef","t":"11111111-2222-3333-4444-555555555555","s":"???>>>~~~secret1234567890"}'
+            ).decode("ascii")
+            early_slash_tok = base64.b64encode(
+                b'{"a":"?>?","t":"11111111-2222-3333-4444-555555555555","s":"superSecretKey999999"}'
+            ).decode("ascii")
+            for raw_tok in (dotless_cf_tok, std_b64_tok, early_slash_tok):
+                red = redact_tunnel_output(f"ERR auth failed {raw_tok} end")
+                self.assertEqual(red, "ERR auth failed <REDACTED> end")
 
 
 if __name__ == "__main__":
