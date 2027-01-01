@@ -654,7 +654,11 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(f"[RELEASE-FAIL] preflight failed: {exc}", file=sys.stderr)
             return 2
-        missing_signing = [str(req) for req in (p12_path, pass_file, fp_file) if not req.is_file() or not os.access(req, os.R_OK)]
+        missing_signing = [
+            str(req)
+            for req in (p12_path, pass_file, fp_file)
+            if req.is_symlink() or not req.is_file() or not os.access(req, os.R_OK)
+        ]
         if missing_signing and not args.skip_signing_check:
             msg = f"missing or unreadable external signing file(s): {', '.join(missing_signing)}"
             if args.json:
@@ -684,8 +688,16 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     for req in (p12_path, pass_file, fp_file):
-        if not req.is_file():
+        if req.is_symlink() or not req.is_file() or not os.access(req, os.R_OK):
             print(f"[RELEASE-FAIL] missing external signing file: {req}", file=sys.stderr)
+            return 2
+
+    jdk_home: Path | None = None
+    if not args.skip_gradle:
+        try:
+            jdk_home = find_valid_jdk()
+        except FileNotFoundError as exc:
+            print(f"[RELEASE-FAIL] {exc}", file=sys.stderr)
             return 2
 
     dist_dir = args.dist_dir.resolve()
@@ -712,11 +724,7 @@ def main(argv: list[str] | None = None) -> int:
                 relay_url=clean_relay,
             )
         if not args.skip_gradle:
-            try:
-                jdk_home = find_valid_jdk()
-            except FileNotFoundError as exc:
-                print(f"[RELEASE-FAIL] {exc}", file=sys.stderr)
-                return 2
+            assert jdk_home is not None
             subprocess.run(
                 [
                     "./gradlew",

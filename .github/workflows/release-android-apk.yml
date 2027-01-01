@@ -127,6 +127,9 @@ jobs:
             )
             APK_NAME="chaos-vr-v${CALVER}-android-arm64.apk"
             SIGNING_MODE="release"
+          elif [ -n "${ANDROID_RELEASE_KEYSTORE_B64}" ] || [ -n "${ANDROID_RELEASE_KEYSTORE_PASS}" ]; then
+            echo "ERROR: Partial release keystore configuration (only one of ANDROID_RELEASE_KEYSTORE_B64 / ANDROID_RELEASE_KEYSTORE_PASS is set)." >&2
+            exit 1
           else
             (
               umask 077
@@ -248,6 +251,10 @@ jobs:
           fi
           if [ "$SIGNING_MODE" = "template-debug" ] && [[ "$APK_NAME" != *-template-debug-signed.apk ]]; then
             echo "ERROR: template-debug mode requires *-template-debug-signed.apk filename, got ${APK_NAME}." >&2
+            exit 1
+          fi
+          if [ "$SIGNING_MODE" = "release" ] && [[ "$APK_NAME" == *-template-debug-signed.apk ]]; then
+            echo "ERROR: release mode cannot publish *-template-debug-signed.apk, got ${APK_NAME}." >&2
             exit 1
           fi
           python3 scripts/release/verify_release_artifacts.py \

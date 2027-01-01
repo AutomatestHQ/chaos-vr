@@ -546,6 +546,8 @@ class CloudflaredTunnelManager:
             return ""
         ev = f"adopted live cloudflared tunnel pid={saved_pid}"
         with self._lock:
+            if self._stop_event.is_set():
+                return ""
             try:
                 write_tunnel_state(
                     self.cert_dir,
@@ -608,20 +610,30 @@ class CloudflaredTunnelManager:
         if mode == "quick":
             adopted_url = self._try_adopt_live_quick_tunnel()
             if adopted_url:
+                watchdog_to_start: threading.Thread | None = None
+                active_url = ""
                 with self._lock:
-                    adopted_pid = self._adopted_pid
-                self._notify_beacon(adopted_url, force=True)
-                if adopted_pid is not None and not self._stop_event.is_set():
-                    watchdog = threading.Thread(
-                        target=self._watch_adopted_and_supervise,
-                        args=(adopted_pid, cmd, env, mode),
-                        name="cloudflared-adopted-watchdog",
-                        daemon=True,
-                    )
-                    with self._lock:
-                        self._watchdog_thread = watchdog
-                    watchdog.start()
-                return adopted_url
+                    if (
+                        not self._stop_event.is_set()
+                        and self._adopted_tunnel
+                        and self._adopted_pid is not None
+                        and self.tunnel_url == adopted_url
+                    ):
+                        active_url = adopted_url
+                        if self._watchdog_thread is None or not self._watchdog_thread.is_alive():
+                            watchdog_to_start = threading.Thread(
+                                target=self._watch_adopted_and_supervise,
+                                args=(self._adopted_pid, cmd, env, mode),
+                                name="cloudflared-adopted-watchdog",
+                                daemon=True,
+                            )
+                            self._watchdog_thread = watchdog_to_start
+                if not active_url:
+                    return ""
+                if watchdog_to_start is not None:
+                    watchdog_to_start.start()
+                self._notify_beacon(active_url, force=True)
+                return active_url
         with self._lock:
             self._adopted_tunnel = False
             self._adopted_pid = None

@@ -283,6 +283,8 @@ class ReleasePipelineAndCiDecouplingTest(unittest.TestCase):
         self.assertIn("SHA256SUMS.txt", rel_unified)
         self.assertIn("-template-debug-signed.apk", rel_unified)
         self.assertIn('SIGNING_MODE="template-debug"', rel_unified)
+        self.assertIn("Partial release keystore configuration", rel_unified)
+        self.assertIn("release mode cannot publish *-template-debug-signed.apk", rel_unified)
 
         rel_android = (ROOT / ".github" / "workflows" / "release-android-apk.yml").read_text(encoding="utf-8")
         self.assertIn("chaosVrVersionName", rel_android)
@@ -293,6 +295,8 @@ class ReleasePipelineAndCiDecouplingTest(unittest.TestCase):
         self.assertIn("publish-release:", rel_android)
         self.assertIn("-template-debug-signed.apk", rel_android)
         self.assertIn('SIGNING_MODE="template-debug"', rel_android)
+        self.assertIn("Partial release keystore configuration", rel_android)
+        self.assertIn("release mode cannot publish *-template-debug-signed.apk", rel_android)
 
         # Path-filtered CodeQL Swift SAST on macos-15 (#155)
         sec_wf = (ROOT / ".github" / "workflows" / "security.yml").read_text(encoding="utf-8")
@@ -300,6 +304,7 @@ class ReleasePipelineAndCiDecouplingTest(unittest.TestCase):
         self.assertIn("needs: [detect-swift-changes]", sec_wf)
         self.assertIn("needs.detect-swift-changes.outputs.swift_changed == 'true'", sec_wf)
         self.assertIn('cron: "0 4 * * 1"', sec_wf)
+        self.assertIn("git diff-tree --root", sec_wf)
 
         # Live dry-run JSON output carries Caliber v2.1 Space-Separated Title Case "Chaos VR"
         buf = io.StringIO()

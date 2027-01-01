@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import json
 import os
+import pwd
 import re
 import secrets
 import shutil
@@ -15,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -34,7 +36,7 @@ DEFAULT_OPT_DIR = Path.home() / ".local" / "opt"
 DEFAULT_SERVICE_NAME = "chaos-vr-companion.service"
 
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
-_VERSION_IN_NAME_RE = re.compile(r"-v(\d+\.\d{8}\.\d+)(?:-[0-9a-f]{6,64})?\.(?:apk|zip)$", re.IGNORECASE)
+_VERSION_IN_NAME_RE = re.compile(r"-v(\d+\.\d{8}\.\d+)(?:-[^.]+)?\.(?:apk|zip)$", re.IGNORECASE)
 _LEGACY_VERSION_DIR_RE = re.compile(r"^v\d+\.\d{8}\.\d+$")
 _FLAT_REMOTE_VERSION_TAIL_RE = re.compile(r"/v\d+\.\d{8}\.\d+/?$")
 _SAFE_SUBDIR_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -175,6 +177,8 @@ def verify_baker_zip(zip_path: Path, expected_version: str) -> dict[str, Any]:
         if root_meta_bytes != pkg_meta_bytes:
             raise RuntimeError(f"Baker zip {zip_path.name} has drifted root vs chaos_vr_baker/RELEASE_META.json")
         meta = json.loads(root_meta_bytes.decode("utf-8"))
+        if not isinstance(meta, dict):
+            raise ValueError(f"Baker zip {zip_path.name} RELEASE_META.json must be a JSON object")
         if str(meta.get("version", "")) != expected_version:
             raise RuntimeError(
                 f"Baker zip RELEASE_META.json version {meta.get('version')!r} != expected {expected_version!r}"
@@ -266,14 +270,14 @@ def _infer_calver_from_filename(name: str) -> str:
 
 def _validate_flat_remote(remote: str, archive_subdir: str) -> tuple[str, str]:
     clean_remote = remote.strip().rstrip("/")
-    if not clean_remote or ":" not in clean_remote:
+    if not clean_remote or clean_remote.startswith("-") or ":" not in clean_remote:
         raise ValueError(f"Invalid rclone remote: {remote!r}")
     if _FLAT_REMOTE_VERSION_TAIL_RE.search(clean_remote):
         raise ValueError(
             f"D25-A requires flat-latest remote (e.g. 'gdrive:chaos-vr'), refusing versioned path: {remote!r}"
         )
     clean_sub = archive_subdir.strip().strip("/")
-    if not clean_sub or not _SAFE_SUBDIR_RE.fullmatch(clean_sub) or clean_sub in (".", ".."):
+    if not clean_sub or clean_sub.startswith("-") or not _SAFE_SUBDIR_RE.fullmatch(clean_sub) or clean_sub in (".", ".."):
         raise ValueError(f"Invalid archive_subdir: {archive_subdir!r}")
     return clean_remote, clean_sub
 
@@ -313,11 +317,17 @@ def publish_flat_drive(
 
     apk_src = _find_single_artifact(d, f"chaos-vr-v{ver}*.apk", "APK")
     zip_src = _find_single_artifact(d, f"chaos-vr-rog-baker-v{ver}*.zip", "baker zip")
+    verify_baker_zip(zip_src, ver)
     verify_release_artifacts.verify_sha256sums(
         d / "SHA256SUMS.txt",
         expected_files=[apk_src.name, zip_src.name, "RELEASE_META.json"],
         reject_unlisted=True,
     )
+    leaks = verify_release_artifacts.scan_for_secret_leaks([p for p in d.iterdir()])
+    expected_owner_entry = f"{apk_src.name}: forbidden archive entry 'assets/owner-companion.uri'"
+    leaks = [item for item in leaks if item != expected_owner_entry]
+    if leaks:
+        raise RuntimeError("Secret/policy leak detected before Drive upload: " + "; ".join(leaks))
 
     apk_sha = verify_release_artifacts.sha256_file(apk_src)
     zip_sha = verify_release_artifacts.sha256_file(zip_src)
@@ -410,7 +420,7 @@ def publish_flat_drive(
             )
 
     # Archive superseded assets strictly AFTER rclone check --one-way passes.
-    for mv in archive_moves + legacy_dir_moves:
+    for mv in archive_moves:
         mv_proc = subprocess.run(
             ["rclone", "moveto", mv["src"], mv["dst"]],
             capture_output=True,
@@ -421,6 +431,19 @@ def publish_flat_drive(
         if mv_proc.returncode != 0:
             raise RuntimeError(
                 f"rclone moveto {mv['src']} -> {mv['dst']} failed (rc={mv_proc.returncode}): "
+                f"{(mv_proc.stderr or mv_proc.stdout).strip()}"
+            )
+    for mv in legacy_dir_moves:
+        mv_proc = subprocess.run(
+            ["rclone", "move", mv["src"], mv["dst"]],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=120,
+        )
+        if mv_proc.returncode != 0:
+            raise RuntimeError(
+                f"rclone move {mv['src']} -> {mv['dst']} failed (rc={mv_proc.returncode}): "
                 f"{(mv_proc.stderr or mv_proc.stdout).strip()}"
             )
 
@@ -511,10 +534,17 @@ def upgrade_local_baker(
     if zip_resolved.is_symlink() or not zip_resolved.is_file():
         raise FileNotFoundError(f"Invalid or missing baker zip: {baker_zip}")
 
+    if health_url is not None:
+        parsed_health = urllib.parse.urlsplit(health_url.strip())
+        if parsed_health.scheme.lower() not in ("http", "https") or not parsed_health.hostname:
+            raise ValueError(f"Invalid --health-url (expected http:// or https://): {health_url!r}")
+
     with verify_release_artifacts._open_regular_nofollow(zip_resolved) as fh, zipfile.ZipFile(fh, "r") as zf:
         if "RELEASE_META.json" not in zf.namelist():
             raise RuntimeError(f"Baker zip {zip_resolved.name} missing RELEASE_META.json")
         meta = json.loads(zf.read("RELEASE_META.json").decode("utf-8"))
+    if not isinstance(meta, dict):
+        raise ValueError(f"Baker zip {zip_resolved.name} RELEASE_META.json must be a JSON object")
     ver = str(meta.get("version", "")).strip().removeprefix("v")
     if not build_v1_release._BARE_CALVER_RE.fullmatch(ver):
         raise ValueError(f"Invalid CalVer in baker zip RELEASE_META.json: {ver!r}")
@@ -524,6 +554,10 @@ def upgrade_local_baker(
     opt_root = opt_dir.expanduser().resolve()
     target_dir = opt_root / f"chaos-vr-baker-v{ver}"
     current_link = opt_root / "chaos-vr-baker-current"
+    if target_dir.is_symlink():
+        raise ValueError(f"Refusing symlink target_dir: {target_dir}")
+    if os.path.lexists(current_link) and not current_link.is_symlink():
+        raise ValueError(f"Refusing to overwrite non-symlink {current_link}")
     shared_venv = _resolve_shared_venv(opt_root, venv_path)
 
     if dry_run:
@@ -540,7 +574,7 @@ def upgrade_local_baker(
         }
 
     opt_root.mkdir(parents=True, exist_ok=True)
-    if target_dir.exists() and not force:
+    if os.path.lexists(target_dir) and not force:
         raise FileExistsError(
             f"Versioned baker dir already exists: {target_dir} (pass --force to replace)"
         )
@@ -560,7 +594,7 @@ def upgrade_local_baker(
         if shared_venv is not None:
             os.symlink(str(shared_venv), str(staging / ".venv"))
 
-        if target_dir.exists() and force:
+        if os.path.lexists(target_dir) and force:
             backup = opt_root / f".chaos-vr-baker-v{ver}.{os.getpid()}.{secrets.token_hex(4)}.old"
             os.replace(str(target_dir), str(backup))
             try:
@@ -575,11 +609,12 @@ def upgrade_local_baker(
         shutil.rmtree(staging, ignore_errors=True)
         raise
 
+    prev_link_target = os.readlink(current_link) if current_link.is_symlink() else None
     _atomic_symlink_swap(current_link, target_dir)
 
     service_status: dict[str, Any] = {"restarted": False}
     if restart_service:
-        user = os.environ.get("USER", "")
+        user = os.environ.get("USER") or pwd.getpwuid(os.getuid()).pw_name
         linger_proc = subprocess.run(
             ["loginctl", "show-user", user, "-p", "Linger"],
             capture_output=True,
@@ -593,10 +628,15 @@ def upgrade_local_baker(
         service_status = {"restarted": True, "service": service_name, "linger_yes": linger_ok}
         if health_url:
             try:
-                with urllib.request.urlopen(health_url, timeout=5) as resp:
+                with urllib.request.urlopen(health_url.strip(), timeout=5) as resp:
                     service_status["health_status"] = int(getattr(resp, "status", 200))
             except (OSError, urllib.error.URLError) as exc:
-                raise RuntimeError(f"Post-upgrade health check failed for {health_url}: {exc}") from exc
+                if prev_link_target is not None:
+                    _atomic_symlink_swap(current_link, Path(prev_link_target))
+                    subprocess.run(["systemctl", "--user", "restart", service_name], check=False, timeout=30)
+                raise RuntimeError(
+                    f"Post-upgrade health check failed for {health_url} (rolled back current symlink): {exc}"
+                ) from exc
 
     return {
         "ok": True,
@@ -748,7 +788,14 @@ def main(argv: list[str] | None = None) -> int:
                 summary=f"PASS: upgrade-local v{res['version']} -> {res['current_link']} (dry_run={res['dry_run']})",
             )
             return 0
-    except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
+    except (
+        OSError,
+        RuntimeError,
+        ValueError,
+        subprocess.CalledProcessError,
+        subprocess.TimeoutExpired,
+        zipfile.BadZipFile,
+    ) as exc:
         if getattr(args, "json", False):
             print(json.dumps({"ok": False, "command": args.command, "error": str(exc)}, indent=2, sort_keys=True))
         else:

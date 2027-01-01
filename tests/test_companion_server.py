@@ -1379,6 +1379,28 @@ class CompanionServerTest(unittest.TestCase):
                 finally:
                     mgr.stop()
 
+            # R1 race regression: double start() reuses existing watchdog without spawning duplicate threads,
+            # and stop() during live adoption preserves cloudflared-tunnel.json.
+            write_tunnel_state(cert_dir, old_url, "quick", ready=True, last_event="registered", pid=65432)
+            mgr_dup = CloudflaredTunnelManager(
+                8765,
+                cert_dir=cert_dir,
+                quick_tunnel=True,
+                adopted_poll_interval_s=1.0,
+            )
+            with mock.patch("chaos_vr_baker.companion_server._is_live_cloudflared_pid", return_value=True):
+                try:
+                    self.assertEqual(mgr_dup.start(timeout_s=1.0), old_url)
+                    first_watchdog = mgr_dup._watchdog_thread
+                    self.assertIsNotNone(first_watchdog)
+                    self.assertEqual(mgr_dup.start(timeout_s=1.0), old_url)
+                    self.assertIs(mgr_dup._watchdog_thread, first_watchdog)
+                finally:
+                    mgr_dup.stop()
+            preserved = read_tunnel_state(cert_dir)
+            self.assertEqual(preserved["tunnel_url"], old_url)
+            self.assertEqual(preserved["pid"], 65432)
+
 
 if __name__ == "__main__":
     unittest.main()

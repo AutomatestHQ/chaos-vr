@@ -171,9 +171,11 @@ class ReleaseContractTest(unittest.TestCase):
             copy_idx = next(i for i, c in enumerate(commands) if c[:2] == ["rclone", "copy"])
             check_idx = next(i for i, c in enumerate(commands) if c[:3] == ["rclone", "check", "--one-way"])
             moveto_indices = [i for i, c in enumerate(commands) if c[:2] == ["rclone", "moveto"]]
+            move_indices = [i for i, c in enumerate(commands) if c[:2] == ["rclone", "move"]]
             self.assertLess(copy_idx, check_idx)
-            self.assertEqual(len(moveto_indices), 3)  # 2 superseded files + 1 legacy v1.20261231.14 dir
-            self.assertTrue(all(idx > check_idx for idx in moveto_indices))
+            self.assertEqual(len(moveto_indices), 2)  # 2 superseded files
+            self.assertEqual(len(move_indices), 1)    # 1 legacy v1.20261231.14 dir
+            self.assertTrue(all(idx > check_idx for idx in moveto_indices + move_indices))
             self.assertFalse(any("movies" in " ".join(c) for c in commands))
 
             # If rclone check --one-way fails, ZERO moveto archive commands may execute!
@@ -252,6 +254,58 @@ class ReleaseContractTest(unittest.TestCase):
                 zf.writestr(zi, "/etc/passwd")
             with self.assertRaises(RuntimeError):
                 rc.upgrade_local_baker(sym_zip, opt_dir=opt_dir)
+
+    def test_r1_hardening_symlink_target_remote_injection_calver_suffix_badzip_and_health_rollback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dist = _make_fake_dist(root, version="1.20270101.5", sealed=True)
+
+            # 1. Leading-dash rclone flag injection rejected & -android-arm64.apk CalVer suffix parsed cleanly
+            with self.assertRaises(ValueError):
+                rc.publish_flat_drive(dist, remote="-flag:evil", dry_run=True)
+            self.assertEqual(
+                rc._infer_calver_from_filename("chaos-vr-v1.20261231.14-android-arm64.apk"),
+                "1.20261231.14",
+            )
+
+            # 2. Symlink target_dir & invalid health-url scheme fail closed
+            opt_dir = root / "opt"
+            opt_dir.mkdir()
+            bzip = dist / "chaos-vr-rog-baker-v1.20270101.5.zip"
+            sym_target = opt_dir / "chaos-vr-baker-v1.20270101.5"
+            sym_target.symlink_to(root / "nonexistent")
+            with self.assertRaises(ValueError):
+                rc.upgrade_local_baker(bzip, opt_dir=opt_dir, force=True)
+            sym_target.unlink()
+
+            with self.assertRaises(ValueError):
+                rc.upgrade_local_baker(bzip, opt_dir=opt_dir, health_url="file:///etc/passwd")
+
+            # 3. Failed post-restart health probe rolls back chaos-vr-baker-current symlink
+            prev_dir = opt_dir / "chaos-vr-baker-v1.20261231.14"
+            prev_dir.mkdir()
+            cur_link = opt_dir / "chaos-vr-baker-current"
+            os.symlink(str(prev_dir), str(cur_link))
+            with mock.patch.object(rc.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "Linger=yes\n", "")), \
+                 mock.patch.object(rc.urllib.request, "urlopen", side_effect=OSError("connection refused")):
+                with self.assertRaises(RuntimeError) as ctx:
+                    rc.upgrade_local_baker(
+                        bzip,
+                        opt_dir=opt_dir,
+                        restart_service=True,
+                        health_url="http://127.0.0.1:8765/health",
+                    )
+                self.assertIn("rolled back", str(ctx.exception))
+            self.assertEqual(Path(os.readlink(cur_link)), prev_dir)
+
+            # 4. Corrupt zip exits cleanly via CLI main() (rc=1, no unhandled traceback)
+            bad_zip = root / "corrupt.zip"
+            bad_zip.write_bytes(b"not-a-zip")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                code = rc.main(["upgrade-local", "--baker-zip", str(bad_zip), "--opt-dir", str(opt_dir), "--json"])
+            self.assertEqual(code, 1)
+            self.assertFalse(json.loads(buf.getvalue())["ok"])
 
 
 if __name__ == "__main__":
