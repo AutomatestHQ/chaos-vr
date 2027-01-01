@@ -1196,17 +1196,20 @@ class CompanionServerTest(unittest.TestCase):
             live_url = "https://adopted-dies-vr.trycloudflare.com"
             write_tunnel_state(cert_dir, live_url, "quick", ready=True, pid=77777)
             mgr_adopt = CloudflaredTunnelManager(8765, cert_dir=cert_dir, quick_tunnel=True)
-            with mock.patch("chaos_vr_baker.companion_server._is_live_cloudflared_pid", return_value=True):
-                self.assertEqual(mgr_adopt.start(timeout_s=1.0), live_url)
-            with mock.patch("chaos_vr_baker.companion_server._is_live_cloudflared_pid", return_value=False):
-                diag = mgr_adopt.diagnostics()
-            self.assertFalse(diag["tunnel_ready"])
-            self.assertEqual(diag["tunnel_url"], "")
-            self.assertEqual(diag["tunnel_mode"], "error")
-            dead_disk = read_tunnel_state(cert_dir)
-            self.assertFalse(dead_disk["ready"])
-            self.assertEqual(dead_disk["tunnel_url"], "")
-            self.assertEqual(dead_disk["mode"], "error")
+            try:
+                with mock.patch("chaos_vr_baker.companion_server._is_live_cloudflared_pid", return_value=True):
+                    self.assertEqual(mgr_adopt.start(timeout_s=1.0), live_url)
+                with mock.patch("chaos_vr_baker.companion_server._is_live_cloudflared_pid", return_value=False):
+                    diag = mgr_adopt.diagnostics()
+                self.assertFalse(diag["tunnel_ready"])
+                self.assertEqual(diag["tunnel_url"], "")
+                self.assertEqual(diag["tunnel_mode"], "error")
+                dead_disk = read_tunnel_state(cert_dir)
+                self.assertFalse(dead_disk["ready"])
+                self.assertEqual(dead_disk["tunnel_url"], "")
+                self.assertEqual(dead_disk["mode"], "error")
+            finally:
+                mgr_adopt.stop()
 
             # 6. Uniform OSError handling: adopt/static/named never flip ready/tunnel_url on failed write.
             write_tunnel_state(cert_dir, live_url, "quick", ready=True, pid=88888)
@@ -1285,6 +1288,96 @@ class CompanionServerTest(unittest.TestCase):
             mgr_stopped._stop_event.set()
             mgr_stopped._notify_beacon("https://after-stop.trycloudflare.com", force=True)
             named_pub.notify_tunnel_url.assert_not_called()
+
+    def test_adopted_quick_tunnel_watchdog_detects_exit_clears_ready_and_respawns_165(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cert_dir = Path(tmp) / "tls"
+            cert_dir.mkdir(mode=0o700)
+            old_url = "https://adopted-old-vr.trycloudflare.com"
+            new_url = "https://respawned-new-vr.trycloudflare.com"
+            write_tunnel_state(cert_dir, old_url, "quick", ready=True, last_event="registered", pid=65432)
+
+            alive_flag = {"alive": True}
+            respawn_ready = threading.Event()
+            observed_states: list[tuple[bool, str, str]] = []
+            real_write = write_tunnel_state
+
+            def tracking_write(cdir: Path, url: str, mode: str, **kwargs: object) -> Path:
+                p = real_write(cdir, url, mode, **kwargs)
+                observed_states.append((bool(kwargs.get("ready")), url, str(kwargs.get("last_event", ""))))
+                if url == new_url and kwargs.get("ready") is True:
+                    respawn_ready.set()
+                return p
+
+            class _RespawnProc:
+                def __init__(self, *args: object, **kwargs: object) -> None:
+                    self.pid = 77777
+                    self._gate = threading.Event()
+                    self.stdout = self._iter_lines()
+
+                def _iter_lines(self):
+                    yield f"INF |  {new_url}  |\n"
+                    self._gate.wait(timeout=5.0)
+
+                def poll(self) -> int | None:
+                    return 0 if self._gate.is_set() else None
+
+                def wait(self, timeout: float | None = None) -> int:
+                    self._gate.wait(timeout=timeout or 5.0)
+                    return 0
+
+                def terminate(self) -> None:
+                    self._gate.set()
+
+                def kill(self) -> None:
+                    self._gate.set()
+
+            beacon_mock = mock.Mock()
+            mgr = CloudflaredTunnelManager(
+                8765,
+                cert_dir=cert_dir,
+                quick_tunnel=True,
+                beacon_publisher=beacon_mock,
+                adopted_poll_interval_s=0.02,
+            )
+
+            with mock.patch(
+                "chaos_vr_baker.companion_server._is_live_cloudflared_pid",
+                side_effect=lambda pid, port: alive_flag["alive"] and pid == 65432,
+            ), mock.patch(
+                "chaos_vr_baker.companion_server.write_tunnel_state",
+                side_effect=tracking_write,
+            ), mock.patch(
+                "chaos_vr_baker.companion_server.subprocess.Popen",
+                side_effect=_RespawnProc,
+            ) as popen_mock:
+                try:
+                    self.assertEqual(mgr.start(timeout_s=1.0), old_url)
+                    self.assertTrue(mgr._adopted_tunnel)
+                    popen_mock.assert_not_called()
+                    beacon_mock.notify_tunnel_url.assert_called_once_with(old_url, force=True)
+
+                    # Simulate adopted cloudflared process exiting silently overnight (#165).
+                    alive_flag["alive"] = False
+                    self.assertTrue(respawn_ready.wait(timeout=3.0), f"watchdog did not respawn: {observed_states}")
+
+                    self.assertEqual(popen_mock.call_count, 1)
+                    self.assertFalse(mgr._adopted_tunnel)
+                    self.assertIsNone(mgr._adopted_pid)
+                    beacon_mock.clear_tunnel_url.assert_called()
+                    beacon_mock.notify_tunnel_url.assert_any_call(new_url, force=True)
+
+                    # Verify intermediate ready=False state was written before respawn succeeded.
+                    self.assertTrue(
+                        any(ready is False and url == "" and "exited; respawning" in ev for ready, url, ev in observed_states),
+                        observed_states,
+                    )
+                    final_disk = read_tunnel_state(cert_dir)
+                    self.assertTrue(final_disk["ready"])
+                    self.assertEqual(final_disk["tunnel_url"], new_url)
+                    self.assertEqual(final_disk["pid"], 77777)
+                finally:
+                    mgr.stop()
 
 
 if __name__ == "__main__":

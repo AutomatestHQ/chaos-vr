@@ -144,6 +144,74 @@ def _is_executable_tool(path: Path) -> bool:
     return path.is_file() and os.access(path, os.X_OK)
 
 
+def _javac_binary_for_home(jdk_home: Path) -> Path:
+    name = "javac.exe" if os.name == "nt" else "javac"
+    return jdk_home / "bin" / name
+
+
+def _is_valid_jdk_home(jdk_home: Path) -> bool:
+    return jdk_home.is_dir() and _is_executable_tool(_javac_binary_for_home(jdk_home))
+
+
+def find_valid_jdk() -> Path:
+    """Locate a full JDK containing executable bin/javac (rejects JRE-only JAVA_HOME)."""
+    rejected_env: str | None = None
+    env_java_home = (os.environ.get("JAVA_HOME") or "").strip()
+    if env_java_home:
+        env_path = Path(env_java_home).expanduser()
+        if _is_valid_jdk_home(env_path):
+            return env_path
+        rejected_env = env_java_home
+
+    home = Path.home()
+    candidates: list[Path] = [
+        home / ".jdks" / "temurin-21",
+        home / ".jdks" / "temurin-17",
+        Path("/usr/lib/jvm/temurin-21-jdk-amd64"),
+        Path("/usr/lib/jvm/java-21-openjdk-amd64"),
+        Path("/usr/lib/jvm/java-17-openjdk-amd64"),
+    ]
+    jdks_dir = home / ".jdks"
+    if jdks_dir.is_dir():
+        for entry in sorted(jdks_dir.iterdir(), reverse=True):
+            if entry.is_dir() and entry not in candidates:
+                candidates.append(entry)
+
+    seen: set[Path] = set()
+    for cand in candidates:
+        if cand in seen:
+            continue
+        seen.add(cand)
+        if _is_valid_jdk_home(cand):
+            return cand
+
+    which_javac = shutil.which("javac")
+    if which_javac:
+        resolved_home = Path(which_javac).resolve().parent.parent
+        if _is_valid_jdk_home(resolved_home):
+            return resolved_home
+
+    detail = f" (JAVA_HOME={rejected_env!r} lacks executable bin/javac)" if rejected_env else ""
+    raise FileNotFoundError(
+        f"cannot locate full JDK with executable bin/javac{detail}; "
+        "install JDK 21 (e.g. ~/.jdks/temurin-21) or set JAVA_HOME to a JDK"
+    )
+
+
+def build_gradle_env(jdk_home: Path) -> dict[str, str]:
+    """Return environment dict with JAVA_HOME, JDK bin on PATH, and ANDROID_HOME fallback."""
+    env = dict(os.environ)
+    env["JAVA_HOME"] = str(jdk_home)
+    jdk_bin = str(jdk_home / "bin")
+    existing_path = env.get("PATH", "")
+    env["PATH"] = f"{jdk_bin}{os.pathsep}{existing_path}" if existing_path else jdk_bin
+    if not env.get("ANDROID_HOME") and not env.get("ANDROID_SDK_ROOT"):
+        default_sdk = Path.home() / "Android" / "Sdk"
+        if default_sdk.is_dir():
+            env["ANDROID_HOME"] = str(default_sdk)
+    return env
+
+
 def _sdk_root_candidates() -> list[Path]:
     env_roots = [
         raw.strip()
@@ -495,6 +563,21 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional newline or JSON file listing previously uploaded Drive filenames to prevent cache collisions",
     )
+    parser.add_argument(
+        "--preflight-only",
+        action="store_true",
+        help="Validate CalVer, javac-capable JDK, Android build-tools, and signing files without building",
+    )
+    parser.add_argument(
+        "--skip-signing-check",
+        action="store_true",
+        help="With --preflight-only, report signing presence without failing if owner keystore files are absent",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON output for --preflight-only",
+    )
     args = parser.parse_args(argv)
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools" / "rog-baker"))
@@ -559,6 +642,47 @@ def main(argv: list[str] | None = None) -> int:
     pass_file = Path(os.environ.get("SIGNING_PASS_FILE", str(secrets_dir / "chaos-vr-release.pass")))
     fp_file = Path(os.environ.get("SIGNING_FP_FILE", str(secrets_dir / "chaos-vr-release.sha256")))
 
+    if args.preflight_only:
+        try:
+            jdk_home = find_valid_jdk()
+            zipalign = _find_build_tool("zipalign")
+            apksigner = _find_build_tool("apksigner")
+            aapt2 = _find_build_tool("aapt2")
+        except FileNotFoundError as exc:
+            if args.json:
+                print(json.dumps({"ok": False, "error": str(exc)}, indent=2, sort_keys=True))
+            else:
+                print(f"[RELEASE-FAIL] preflight failed: {exc}", file=sys.stderr)
+            return 2
+        missing_signing = [str(req) for req in (p12_path, pass_file, fp_file) if not req.is_file() or not os.access(req, os.R_OK)]
+        if missing_signing and not args.skip_signing_check:
+            msg = f"missing or unreadable external signing file(s): {', '.join(missing_signing)}"
+            if args.json:
+                print(json.dumps({"ok": False, "error": msg}, indent=2, sort_keys=True))
+            else:
+                print(f"[RELEASE-FAIL] {msg}", file=sys.stderr)
+            return 2
+        report = {
+            "ok": True,
+            "version": version_str,
+            "version_code": version_code,
+            "commit_sha": str(release_meta.get("commit_sha", "")),
+            "jdk_home": str(jdk_home),
+            "javac": str(_javac_binary_for_home(jdk_home)),
+            "aapt2": str(aapt2),
+            "zipalign": str(zipalign),
+            "apksigner": str(apksigner),
+            "signing_configured": len(missing_signing) == 0,
+        }
+        if args.json:
+            print(json.dumps(report, indent=2, sort_keys=True))
+        else:
+            print(
+                f"PASS: Release preflight v{version_str} (versionCode={version_code}) "
+                f"JDK={jdk_home} signing_configured={report['signing_configured']}"
+            )
+        return 0
+
     for req in (p12_path, pass_file, fp_file):
         if not req.is_file():
             print(f"[RELEASE-FAIL] missing external signing file: {req}", file=sys.stderr)
@@ -588,6 +712,11 @@ def main(argv: list[str] | None = None) -> int:
                 relay_url=clean_relay,
             )
         if not args.skip_gradle:
+            try:
+                jdk_home = find_valid_jdk()
+            except FileNotFoundError as exc:
+                print(f"[RELEASE-FAIL] {exc}", file=sys.stderr)
+                return 2
             subprocess.run(
                 [
                     "./gradlew",
@@ -598,6 +727,7 @@ def main(argv: list[str] | None = None) -> int:
                     ":app:assembleRelease",
                 ],
                 cwd=ROOT,
+                env=build_gradle_env(jdk_home),
                 check=True,
             )
     finally:
@@ -627,7 +757,7 @@ def main(argv: list[str] | None = None) -> int:
     strip_idsig_files(dist_dir)
 
     verify_proc = subprocess.run(
-        [str(apksigner), "verify", "--print-certs", str(signed_apk)],
+        [str(apksigner), "verify", "--min-sdk-version", "24", "--print-certs", str(signed_apk)],
         capture_output=True,
         text=True,
         check=True,

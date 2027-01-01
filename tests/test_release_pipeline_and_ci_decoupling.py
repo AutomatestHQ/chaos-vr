@@ -273,7 +273,7 @@ class ReleasePipelineAndCiDecouplingTest(unittest.TestCase):
         self.assertIn("timeout-minutes: 35", ios_wf)
         self.assertIn("actions/cache@", ios_wf)
 
-        # Unified CalVer release workflow + standalone Android CalVer APK release workflow (#119)
+        # Unified CalVer release workflow + standalone Android CalVer APK release workflow (#119, D21-A #166)
         rel_unified = (ROOT / ".github" / "workflows" / "release-ios-ipa.yml").read_text(encoding="utf-8")
         self.assertIn("build-android-apk:", rel_unified)
         self.assertIn("build-ios-ipa:", rel_unified)
@@ -281,7 +281,8 @@ class ReleasePipelineAndCiDecouplingTest(unittest.TestCase):
         self.assertIn("chaosVrVersionCode", rel_unified)
         self.assertIn("--generate-sbom", rel_unified)
         self.assertIn("SHA256SUMS.txt", rel_unified)
-        self.assertIn("Refusing to publish ephemeral-signed APK", rel_unified)
+        self.assertIn("-template-debug-signed.apk", rel_unified)
+        self.assertIn('SIGNING_MODE="template-debug"', rel_unified)
 
         rel_android = (ROOT / ".github" / "workflows" / "release-android-apk.yml").read_text(encoding="utf-8")
         self.assertIn("chaosVrVersionName", rel_android)
@@ -290,7 +291,15 @@ class ReleasePipelineAndCiDecouplingTest(unittest.TestCase):
         self.assertIn("--generate-sbom", rel_android)
         self.assertIn("SHA256SUMS.txt", rel_android)
         self.assertIn("publish-release:", rel_android)
-        self.assertIn("Refusing to publish ephemeral-signed APK", rel_android)
+        self.assertIn("-template-debug-signed.apk", rel_android)
+        self.assertIn('SIGNING_MODE="template-debug"', rel_android)
+
+        # Path-filtered CodeQL Swift SAST on macos-15 (#155)
+        sec_wf = (ROOT / ".github" / "workflows" / "security.yml").read_text(encoding="utf-8")
+        self.assertIn("detect-swift-changes:", sec_wf)
+        self.assertIn("needs: [detect-swift-changes]", sec_wf)
+        self.assertIn("needs.detect-swift-changes.outputs.swift_changed == 'true'", sec_wf)
+        self.assertIn('cron: "0 4 * * 1"', sec_wf)
 
         # Live dry-run JSON output carries Caliber v2.1 Space-Separated Title Case "Chaos VR"
         buf = io.StringIO()

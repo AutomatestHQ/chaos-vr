@@ -226,7 +226,7 @@ def verify_android_apk(
     if require_signature:
         tool_signer = apksigner_bin if apksigner_bin is not None else build_v1_release._find_build_tool("apksigner")
         sign_proc = subprocess.run(
-            [str(tool_signer), "verify", "--verbose", "--print-certs", str(apk_path)],
+            [str(tool_signer), "verify", "--min-sdk-version", "24", "--verbose", "--print-certs", str(apk_path)],
             capture_output=True,
             text=True,
             check=False,

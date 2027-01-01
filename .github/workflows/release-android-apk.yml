@@ -135,12 +135,12 @@ jobs:
                 -keystore "$KS_FILE" \
                 -storetype PKCS12 \
                 -storepass:file "$PASS_FILE" \
-                -alias chaosvr-ci \
+                -alias chaosvr-template-debug \
                 -keyalg RSA -keysize 2048 -validity 2 \
-                -dname "CN=Chaos VR Ephemeral CI,O=AutomatestHQ,C=US"
+                -dname "CN=Chaos VR Template Debug CI,O=AutomatestHQ,C=US"
             )
-            APK_NAME="chaos-vr-v${CALVER}-android-arm64-ephemeral.apk"
-            SIGNING_MODE="ephemeral"
+            APK_NAME="chaos-vr-v${CALVER}-android-arm64-template-debug-signed.apk"
+            SIGNING_MODE="template-debug"
           fi
           APK_OUT="$STAGE/${APK_NAME}"
 
@@ -199,7 +199,7 @@ jobs:
           retention-days: 14
 
   publish-release:
-    name: Publish Android CalVer Release (Main Only, Fail-Closed Signing)
+    name: Publish Android CalVer Release (Main Only, D21-A Policy)
     needs: build-android-release
     if: inputs.publish_release == true && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
@@ -224,7 +224,7 @@ jobs:
           name: chaos-vr-android-calver-release
           path: ${{ runner.temp }}/publish-stage
 
-      - name: Enforce Release Keystore, Re-Verify SHA256SUMS.txt & Publish GitHub Release
+      - name: Enforce D21-A Policy, Re-Verify SHA256SUMS.txt & Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
@@ -238,8 +238,16 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          if [ "$SIGNING_MODE" != "release" ] || compgen -G "$STAGE_DIR/*-ephemeral.apk" >/dev/null; then
-            echo "ERROR: Refusing to publish ephemeral-signed APK to GitHub Release; configure ANDROID_RELEASE_KEYSTORE_B64 and ANDROID_RELEASE_KEYSTORE_PASS secrets." >&2
+          if [ "$SIGNING_MODE" != "release" ] && [ "$SIGNING_MODE" != "template-debug" ]; then
+            echo "ERROR: Unsupported signing mode '${SIGNING_MODE}'." >&2
+            exit 1
+          fi
+          if compgen -G "$STAGE_DIR/*-ephemeral.apk" >/dev/null; then
+            echo "ERROR: Refusing unlabeled *-ephemeral.apk; D21-A requires *-template-debug-signed.apk." >&2
+            exit 1
+          fi
+          if [ "$SIGNING_MODE" = "template-debug" ] && [[ "$APK_NAME" != *-template-debug-signed.apk ]]; then
+            echo "ERROR: template-debug mode requires *-template-debug-signed.apk filename, got ${APK_NAME}." >&2
             exit 1
           fi
           python3 scripts/release/verify_release_artifacts.py \
@@ -261,8 +269,12 @@ jobs:
           if [ "$IS_PRERELEASE" = "true" ]; then
             EXTRA+=("--prerelease")
           fi
+          if [ "$SIGNING_MODE" = "template-debug" ]; then
+            EXTRA+=("--notes" "Zero-secret public template build (${APK_NAME}, signed with an ephemeral CI debug key per D21-A; contains zero owner-companion.uri credentials). Permanent owner-sealed RSA-4096 fleet APKs are built locally and distributed privately.")
+          else
+            EXTRA+=("--generate-notes")
+          fi
           gh release create "$TAG" "$STAGE_DIR"/* \
             --target "$TARGET_SHA" \
             --title "Chaos VR ${TAG}" \
-            --generate-notes \
             "${EXTRA[@]}"
