@@ -819,8 +819,10 @@ class UniversalMediaE2EMatrixTest(unittest.TestCase):
         repo_root = Path(__file__).resolve().parents[1]
         safety_src = (repo_root / "core-safety/src/main/java/org/automatest/chaosvr/safety/KidSafetySuite.kt").read_text(encoding="utf-8")
         copilot_src = (repo_root / "core-copilot/src/main/java/org/automatest/chaosvr/copilot/DadCopilotSecurity.kt").read_text(encoding="utf-8")
-        self.assertIn("82", safety_src)
-        self.assertIn("20", safety_src)
+        self.assertIn("const val MAX_SPL_DBA = 82.0", safety_src)
+        self.assertIn("const val WORK_INTERVAL_S = 20L * 60L", safety_src)
+        self.assertIn("const val REST_DURATION_S = 20L", safety_src)
+        self.assertIn("const val HOLD_THRESHOLD_MS = 5_000L", safety_src)
         self.assertIn("CommandReceipt", copilot_src)
 
         # Verify #140 ISO 29119 VR test pyramid & zero-PII telemetry adapter.

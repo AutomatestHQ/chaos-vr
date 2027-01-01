@@ -12,6 +12,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools" / "rog-baker"))
 
 from chaos_vr_baker.vr_iso29119_dashboard_telemetry_adapter import (  # noqa: E402
+    DARK_CANVAS,
     GARNET_ERROR_BG,
     GARNET_ERROR_BORDER,
     PYRAMID_LAYERS,
@@ -48,25 +49,64 @@ class TestVrIso29119DashboardTelemetryAdapter(unittest.TestCase):
 
     def test_exit_info_scrubs_pii_and_emits_deterministic_error_fp(self) -> None:
         rec = {
-            "reason": "REASON_LOW_MEMORY",
-            "status": 0,
+            "reason": "REASON_LOW_MEMORY owner@example.com /home/bob/app",
+            "status": -9,
             "pssKb": 512000,
             "rssKb": 614400,
             "description": (
-                "crash user tester@example.com from 10.0.0.42 token=secret999 "
-                "Bearer jwt_tok_123 at /home/alice/vr/scene.vk"
+                'crash user tester@example.com from 10.0.0.42 and [fe80::1]:8443 '
+                'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig '
+                'Authorization: Basic dXNlcjpwYXNz '
+                '{"access_token": "accSecret1", "password": "pwSecret2"} '
+                "C:/Users/alice/vr/scene.vk at /home/alice/vr/scene.vk"
             ),
         }
         mapped = map_application_exit_info(rec)
         self.assertTrue(mapped["piiScrubbed"])
-        self.assertNotIn("tester@example.com", str(mapped["description"]))
-        self.assertNotIn("10.0.0.42", str(mapped["description"]))
-        self.assertNotIn("secret999", str(mapped["description"]))
-        self.assertNotIn("jwt_tok_123", str(mapped["description"]))
-        self.assertNotIn("alice", str(mapped["description"]))
+        self.assertEqual(mapped["status"], -9)
+        for leaked in (
+            "owner@example.com",
+            "bob",
+            "tester@example.com",
+            "10.0.0.42",
+            "fe80::1",
+            "eyJhbGciOiJIUzI1NiJ9",
+            "dXNlcjpwYXNz",
+            "accSecret1",
+            "pwSecret2",
+            "alice",
+        ):
+            self.assertNotIn(leaked, str(mapped["description"]))
+            self.assertNotIn(leaked, str(mapped["reason"]))
         fp = map_exit_info_to_error_fp(rec)
         self.assertEqual(len(fp), 16)
         self.assertEqual(mapped["errorFp"], fp)
+
+        # Standalone JWT and reason-only PII also scrubbed and flagged.
+        reason_only = map_application_exit_info({"reason": "fail user@example.com", "description": "eyJhbGciOiJIUzI1NiJ9.abc.def"})
+        self.assertTrue(reason_only["piiScrubbed"])
+        self.assertNotIn("user@example.com", str(reason_only["reason"]))
+        self.assertNotIn("eyJhbGciOiJIUzI1NiJ9", str(reason_only["description"]))
+
+    def test_unknown_layer_and_non_mapping_exit_records_fail_closed(self) -> None:
+        with self.assertRaises(ValueError):
+            build_vr_dashboard_telemetry(
+                build_id="vr-build-unknown",
+                layer_results={**{layer: True for layer in PYRAMID_LAYERS}, "L5_SECURITY": False},
+                refresh_hz=90,
+                p99_frame_ms=9.5,
+                rog_vram_used_mib=2500,
+            )
+        for bad_exits in ("bad-string", ["not-a-mapping"]):
+            with self.assertRaises(ValueError):
+                build_vr_dashboard_telemetry(
+                    build_id="vr-build-bad-exit",
+                    layer_results={layer: True for layer in PYRAMID_LAYERS},
+                    refresh_hz=90,
+                    p99_frame_ms=9.5,
+                    rog_vram_used_mib=2500,
+                    exit_info_records=bad_exits,  # type: ignore[arg-type]
+                )
 
     def test_passing_vr_telemetry_emits_voxel_emerald_badges(self) -> None:
         out = adapt_vr_pyramid_run_to_dashboard(
@@ -80,10 +120,12 @@ class TestVrIso29119DashboardTelemetryAdapter(unittest.TestCase):
         self.assertEqual(qg["verdict"], "PASS")
         self.assertEqual(qg["badges"]["passLight"], VOXEL_EMERALD_LIGHT)
         self.assertEqual(qg["badges"]["passDark"], VOXEL_EMERALD_DARK)
+        self.assertEqual(qg["badges"]["passDarkSurface"], DARK_CANVAS)
         self.assertEqual(qg["badges"]["failBg"], GARNET_ERROR_BG)
         self.assertEqual(qg["badges"]["failBorder"], GARNET_ERROR_BORDER)
         first = json.loads(out["eventsNdjsonLines"][0])
         self.assertEqual(first["badgeColor"], VOXEL_EMERALD_DARK)
+        self.assertEqual(first["badgeBorder"], DARK_CANVAS)
 
     def test_vram_ceiling_violation_and_negative_vram_guards(self) -> None:
         out = build_vr_dashboard_telemetry(

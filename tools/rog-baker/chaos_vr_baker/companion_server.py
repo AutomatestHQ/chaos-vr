@@ -168,6 +168,7 @@ _TUNNEL_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     (re.compile(r"(?i)(--token|Bearer)\s+(\S+)"), r"\1 <REDACTED>"),
     (re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_.-]+"), "<REDACTED>"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{24,}={0,2}\b"), "<REDACTED>"),
     (re.compile(r"\b[0-9a-fA-F]{32,}\b"), "<REDACTED>"),
 )
 
@@ -363,13 +364,22 @@ def _validate_tunnel_token_value(raw: str, source_desc: str) -> str:
     tok = raw.strip()
     if len(tok) < 16:
         raise ValueError(f"Cloudflared token too short ({source_desc})")
-    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in tok):
-        raise ValueError(f"Cloudflared token contains whitespace or control characters ({source_desc})")
+    if any(not (33 <= ord(ch) <= 126) for ch in tok):
+        raise ValueError(
+            f"Cloudflared token must contain only printable ASCII non-whitespace characters ({source_desc})"
+        )
     return tok
 
 
 def _read_owner_token_file(token_file: Path) -> str:
-    """Fail-closed reader for a 0600/0400 owner-only regular Named Tunnel token file (D1-A)."""
+    """Fail-closed reader for a 0600/0400 owner-only regular Named Tunnel token file (D1-A).
+
+    Trust boundary: enforces leaf non-symlink via lstat + O_NOFOLLOW + post-open fstat
+    (regular file, current UID, 0600/0400, <= 16 KiB) while preserving standard OS parent
+    path resolution (e.g. /tmp -> /private/tmp on macOS).
+    """
+    if isinstance(token_file, str) and not token_file.strip():
+        raise ValueError("Cloudflared token file path must not be empty")
     raw_path = Path(token_file).expanduser()
     if not str(raw_path).strip():
         raise ValueError("Cloudflared token file path must not be empty")
@@ -734,7 +744,7 @@ class CloudflaredTunnelManager:
                 self._last_event = "quick tunnel starting"
             else:
                 self.mode = mode
-        if mode == "named" and self.named_tunnel_url:
+        if mode == "named":
             with self._lock:
                 try:
                     write_tunnel_state(
@@ -753,7 +763,6 @@ class CloudflaredTunnelManager:
                     return ""
                 self.tunnel_url = self.named_tunnel_url
                 self._last_event = "named tunnel starting"
-            self._notify_beacon(self.named_tunnel_url, force=True)
         threading.Thread(
             target=self._supervise,
             args=(cmd, env, mode),
@@ -833,10 +842,12 @@ class CloudflaredTunnelManager:
                 with self._lock:
                     if not self._stop_event.is_set():
                         self.mode = "error"
+                        self.tunnel_url = ""
                         try:
                             write_tunnel_state(self.cert_dir, "", "error", ready=False, last_event=ev)
                         except OSError:
                             pass
+                self._clear_beacon_url()
                 self._ready_event.set()
                 return
             with self._lock:

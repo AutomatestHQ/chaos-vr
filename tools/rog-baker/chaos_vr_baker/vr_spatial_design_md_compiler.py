@@ -15,9 +15,9 @@ from typing import Any, Mapping
 
 VALID_REFRESH_HZ = frozenset({72, 90, 120})
 FRAME_BUDGET_MS: dict[int, float] = {
-    72: 13.89,
-    90: 11.11,
-    120: 8.33,
+    72: round(1000.0 / 72, 3),
+    90: round(1000.0 / 90, 3),
+    120: round(1000.0 / 120, 3),
 }
 
 VOXEL_EMERALD: dict[str, str] = {
@@ -43,7 +43,11 @@ CALIBER_OPTICAL_SWAP_MS = 180
 CALIBER_CONFIRM_PULSE_MS = 220
 CALIBER_SETTLED_SUCCESS_RESET_MS = 1200
 
-_HEX_RGB_SCAN_RE = re.compile(r"(?:#(?:[0-9A-Fa-f]{2})?|\b0[xX](?:[0-9A-Fa-f]{2})?)([0-9A-Fa-f]{6})(?![0-9A-Fa-f])")
+_HEX_8_SCAN_RE = re.compile(r"(?:#|\b0[xX])([0-9A-Fa-f]{8})(?![0-9A-Fa-f])")
+_HEX_6_SCAN_RE = re.compile(r"(?:#|\b0[xX])([0-9A-Fa-f]{6})(?![0-9A-Fa-f])")
+_RGB_FUNC_RE = re.compile(
+    r"(?i)\brgba?\(\s*(\d{1,3})\s*[,\s]\s*(\d{1,3})\s*[,\s]\s*(\d{1,3})(?:\s*[,/]\s*[^)]+)?\s*\)"
+)
 _HEX_6_RE = re.compile(r"\A#?([0-9A-Fa-f]{6})\Z")
 
 # Full 34-color forbidden palette (legacy sapphire + 33 legacy Caliber hexes) encoded as RGB tuples
@@ -134,13 +138,27 @@ def contrast_ratio(fg_hex: str, bg_hex: str) -> float:
     return (hi + 0.05) / (lo + 0.05)
 
 
+def _check_hex6_forbidden(hx: str) -> None:
+    rgb = (int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16))
+    if rgb in _FORBIDDEN_RGB_TUPLES:
+        raise ValueError(f"Legacy or forbidden palette color #{hx.upper()} rejected in VR diegetic palette")
+
+
 def _reject_forbidden_hex_in_obj(obj: object) -> None:
     if isinstance(obj, str):
-        for m in _HEX_RGB_SCAN_RE.finditer(obj):
-            hx = m.group(1)
-            rgb = (int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16))
-            if rgb in _FORBIDDEN_RGB_TUPLES:
-                raise ValueError(f"Legacy or forbidden palette color #{hx.upper()} rejected in VR diegetic palette")
+        for m in _HEX_8_SCAN_RE.finditer(obj):
+            hx8 = m.group(1)
+            # Check both CSS #RRGGBBAA ([0:6]) and Android #AARRGGBB ([2:8]).
+            _check_hex6_forbidden(hx8[0:6])
+            _check_hex6_forbidden(hx8[2:8])
+        for m in _HEX_6_SCAN_RE.finditer(obj):
+            _check_hex6_forbidden(m.group(1))
+        for m in _RGB_FUNC_RE.finditer(obj):
+            r, g, b = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            if (r, g, b) in _FORBIDDEN_RGB_TUPLES:
+                raise ValueError(
+                    f"Legacy or forbidden rgb({r}, {g}, {b}) rejected in VR diegetic palette"
+                )
         return
     if isinstance(obj, Mapping):
         for k, v in obj.items():
@@ -152,10 +170,48 @@ def _reject_forbidden_hex_in_obj(obj: object) -> None:
             _reject_forbidden_hex_in_obj(item)
 
 
+def _unwrap_dtcg_color(value: object, role: str) -> str:
+    if isinstance(value, Mapping):
+        if "$value" not in value:
+            raise ValueError(f"{role} mapping must contain '$value'")
+        value = value["$value"]
+    if not isinstance(value, str):
+        raise ValueError(f"{role} must be a 6-digit hex color string, got {type(value).__name__}")
+    return value
+
+
+def _validate_nested_pairs(obj: object, *, path: str = "dtcg", in_pairs: bool = False) -> None:
+    if isinstance(obj, Mapping):
+        has_fg = "fg" in obj
+        has_bg = "bg" in obj
+        if has_fg and has_bg:
+            fg_raw = _unwrap_dtcg_color(obj["fg"], f"{path}.fg")
+            bg_raw = _unwrap_dtcg_color(obj["bg"], f"{path}.bg")
+            validate_voxel_emerald_pair(fg_raw, bg_raw, role=path)
+            return
+        if has_fg ^ has_bg:
+            raise ValueError(f"{path} declares only one of 'fg'/'bg'; both are required for contrast verification")
+        for key, val in obj.items():
+            key_str = str(key)
+            child_path = f"{path}.{key_str}"
+            if key_str == "pairs":
+                if not isinstance(val, Mapping):
+                    raise ValueError(f"{child_path} must be a mapping of named fg/bg color pairs")
+                _validate_nested_pairs(val, path=child_path, in_pairs=True)
+            elif in_pairs and not isinstance(val, Mapping):
+                raise ValueError(f"{child_path} must be a mapping with 'fg' and 'bg' keys")
+            else:
+                _validate_nested_pairs(val, path=child_path, in_pairs=in_pairs)
+        return
+    if isinstance(obj, (list, tuple)):
+        for idx, item in enumerate(obj):
+            _validate_nested_pairs(item, path=f"{path}[{idx}]", in_pairs=in_pairs)
+
+
 def validate_voxel_emerald_pair(fg_hex: str, bg_hex: str, *, role: str = "text") -> float:
     """Enforce Voxel-Emerald HUD pairing rules and WCAG 2.2 AA (>= 4.5:1) contrast.
 
-    Hard-blocks #4ADE32 text on #3C8527 background (~2.16:1) and any forbidden legacy hex.
+    Hard-blocks #4ADE32 text on #3C8527 background (~2.57:1) and any forbidden legacy hex.
     """
     fg = _normalize_hex(fg_hex, f"{role}.fg")
     bg = _normalize_hex(bg_hex, f"{role}.bg")
@@ -254,15 +310,11 @@ def compile_vr_spatial_hud_manifest(
     cta_contrast = validate_voxel_emerald_pair(norm_cta_on_text, norm_cta_bg, role="cta")
     beacon_contrast = validate_voxel_emerald_pair(norm_beacon_fg, norm_dark_canvas, role="beacon")
 
-    # Also inspect any explicit foreground/background token pair declared inside dtcg_tokens.
-    pairs = dtcg_tokens.get("pairs")
-    if isinstance(pairs, Mapping):
-        for pair_name, pair_val in pairs.items():
-            if isinstance(pair_val, Mapping) and "fg" in pair_val and "bg" in pair_val:
-                validate_voxel_emerald_pair(str(pair_val["fg"]), str(pair_val["bg"]), role=f"dtcg.pairs.{pair_name}")
+    # Recursively inspect all fg/bg pairs (including nested DTCG $value wrappers) and reject malformed pairs.
+    _validate_nested_pairs(dtcg_tokens)
 
     clamped_pulse_hz = 0.0 if prefers_reduced_motion else min(pulse, MAX_PULSE_HZ)
-    frame_budget_ms = round(1000.0 / hz, 3)
+    frame_budget_ms = FRAME_BUDGET_MS[hz]
 
     return {
         "section": "Spatial & Diegetic Comfort",

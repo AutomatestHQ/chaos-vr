@@ -22,6 +22,7 @@ PYRAMID_LAYERS: tuple[str, ...] = (
     "L3_SCENE_90HZ",
     "L4_DEVICE_ATW",
 )
+_PYRAMID_LAYER_SET: frozenset[str] = frozenset(PYRAMID_LAYERS)
 
 QUEST3_FRAME_BUDGETS_MS: dict[int, float] = {
     72: 13.89,
@@ -32,17 +33,27 @@ QUEST3_FRAME_BUDGETS_MS: dict[int, float] = {
 ROG_VRAM_CEILING_MIB = 4740
 VOXEL_EMERALD_LIGHT = "#3C8527"
 VOXEL_EMERALD_DARK = "#4ADE32"
+DARK_CANVAS = "#0F172A"
 GARNET_ERROR_BG = "#C4162A"
 GARNET_ERROR_BORDER = "#FFFFFF"
 
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
-_IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b")
-_SECRET_KV_RE = re.compile(
-    r"(?i)\b(authorization|bearer|token|password|passwd|secret|api[_-]?key|cookie)\s*[:=]\s*[^\s,;\"'}]+"
+_AUTH_HEADER_RE = re.compile(
+    r"(?i)([\"']?\b(?:proxy-)?authorization[\"']?\s*[:=]\s*[\"']?(?:Bearer|Basic|Digest|Token)\s+)(?:\"[^\"]*\"|'[^']*'|[^\s,;\"'}]+)"
 )
-_AUTH_SCHEME_RE = re.compile(r"(?i)\b(Bearer|Basic|Token)\s+[^\s,;\"'}]+")
+_AUTH_SCHEME_RE = re.compile(
+    r"(?i)\b(Bearer|Basic|Digest|Token)\s+(?:\"[^\"]*\"|'[^']*'|[^\s,;\"'}]+)"
+)
+_SECRET_KV_RE = re.compile(
+    r"(?i)([\"']?\b(?:access_token|refresh_token|id_token|client_secret|api[_-]?key|password|passwd|secret|token|cookie|sessionid|session|sid|signature|sig)[\"']?\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;\"'}]+)"
+)
+_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?\b")
+_IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b")
+_IPV6_RE = re.compile(
+    r"(?:\[[0-9A-Fa-f:]{2,39}\](?::\d+)?|(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{1,4}:){2,7}[0-9A-Fa-f]{0,4}(?![0-9A-Fa-f:])|(?<![0-9A-Fa-f:])::[0-9A-Fa-f:]{1,37}(?![0-9A-Fa-f:]))"
+)
 _UNIX_HOME_RE = re.compile(r"/(?:home|Users)/[^/\s,;\"']+")
-_WIN_HOME_RE = re.compile(r"[A-Za-z]:\\Users\\[^\\\s,;\"']+")
+_WIN_HOME_RE = re.compile(r"[A-Za-z]:[/\\]Users[/\\][^/\\\s,;\"']+")
 
 
 @dataclass(frozen=True)
@@ -78,26 +89,33 @@ def _require_nonneg_int(value: object, name: str) -> int:
     return value
 
 
-def _coerce_nonneg_int(value: object, default: int = 0) -> int:
+def _coerce_signed_int(value: object, default: int = 0) -> int:
     if isinstance(value, bool):
         return default
     if isinstance(value, int):
-        return max(0, value)
+        return value
     if isinstance(value, str):
         try:
-            return max(0, int(value.strip()))
+            return int(value.strip())
         except ValueError:
             return default
     return default
 
 
+def _coerce_nonneg_int(value: object, default: int = 0) -> int:
+    return max(0, _coerce_signed_int(value, default=default))
+
+
 def _scrub_pii(text: str) -> str:
     cleaned = _EMAIL_RE.sub("[REDACTED_EMAIL]", text)
-    cleaned = _SECRET_KV_RE.sub(r"\1=[REDACTED]", cleaned)
+    cleaned = _AUTH_HEADER_RE.sub(r"\1[REDACTED]", cleaned)
     cleaned = _AUTH_SCHEME_RE.sub(r"\1 [REDACTED]", cleaned)
+    cleaned = _SECRET_KV_RE.sub(r"\1[REDACTED]", cleaned)
+    cleaned = _JWT_RE.sub("[REDACTED_JWT]", cleaned)
     cleaned = _IPV4_RE.sub("[REDACTED_IP]", cleaned)
+    cleaned = _IPV6_RE.sub("[REDACTED_IP]", cleaned)
     cleaned = _UNIX_HOME_RE.sub("/home/[REDACTED]", cleaned)
-    cleaned = _WIN_HOME_RE.sub(r"C:\\Users\\[REDACTED]", cleaned)
+    cleaned = _WIN_HOME_RE.sub(r"C:/Users/[REDACTED]", cleaned)
     return cleaned
 
 
@@ -118,25 +136,32 @@ def evaluate_quest3_frame_budget(refresh_hz: int, p99_frame_ms: float) -> dict[s
 
 def map_exit_info_to_error_fp(exit_record: Mapping[str, object]) -> str:
     """Compute a deterministic zero-PII 16-hex SHA-256 errorFp for an ApplicationExitInfo record."""
-    reason = str(exit_record.get("reason", "UNKNOWN")).strip() or "UNKNOWN"
+    if not isinstance(exit_record, Mapping):
+        raise ValueError(f"exit_record must be a mapping, got {type(exit_record).__name__}")
+    raw_reason = str(exit_record.get("reason", "UNKNOWN"))
+    safe_reason = _scrub_pii(raw_reason).strip() or "UNKNOWN"
     safe_desc = _scrub_pii(str(exit_record.get("description", ""))).strip()
-    payload = f"{reason}|{safe_desc}".encode("utf-8")
+    payload = f"{safe_reason}|{safe_desc}".encode("utf-8")
     return hashlib.sha256(payload).hexdigest()[:16]
 
 
 def map_application_exit_info(exit_record: Mapping[str, object]) -> dict[str, object]:
     """Map Android ApplicationExitInfo into zero-PII ring-diagnostics metadata."""
+    if not isinstance(exit_record, Mapping):
+        raise ValueError(f"exit_record must be a mapping, got {type(exit_record).__name__}")
+    raw_reason = str(exit_record.get("reason", "UNKNOWN"))
+    safe_reason_raw = _scrub_pii(raw_reason)
+    safe_reason = safe_reason_raw.strip() or "UNKNOWN"
     raw_desc = str(exit_record.get("description", ""))
     safe_desc = _scrub_pii(raw_desc)
-    reason = str(exit_record.get("reason", "UNKNOWN")).strip() or "UNKNOWN"
-    error_fp = hashlib.sha256(f"{reason}|{safe_desc.strip()}".encode("utf-8")).hexdigest()[:16]
+    error_fp = hashlib.sha256(f"{safe_reason}|{safe_desc.strip()}".encode("utf-8")).hexdigest()[:16]
     return {
-        "reason": reason,
-        "status": _coerce_nonneg_int(exit_record.get("status", 0)),
+        "reason": safe_reason,
+        "status": _coerce_signed_int(exit_record.get("status", 0)),
         "pssKb": _coerce_nonneg_int(exit_record.get("pssKb", 0)),
         "rssKb": _coerce_nonneg_int(exit_record.get("rssKb", 0)),
         "description": safe_desc,
-        "piiScrubbed": safe_desc != raw_desc,
+        "piiScrubbed": (safe_desc != raw_desc) or (safe_reason_raw != raw_reason),
         "errorFp": error_fp,
     }
 
@@ -148,7 +173,7 @@ def build_vr_dashboard_telemetry(
     refresh_hz: int,
     p99_frame_ms: float,
     rog_vram_used_mib: int,
-    exit_info_records: list[Mapping[str, object]] | None = None,
+    exit_info_records: list[Mapping[str, object]] | tuple[Mapping[str, object], ...] | None = None,
 ) -> dict[str, object]:
     """Emit SHAFT Dashboard events.ndjson and quality-gate.json with Voxel Emerald badges."""
     if not isinstance(build_id, str) or not build_id.strip():
@@ -156,16 +181,31 @@ def build_vr_dashboard_telemetry(
     clean_build_id = build_id.strip()
     if not isinstance(layer_results, Mapping):
         raise ValueError("layer_results must be a mapping")
+    unknown_layers = sorted(str(k) for k in layer_results if k not in _PYRAMID_LAYER_SET)
+    if unknown_layers:
+        raise ValueError(f"Unknown ISO 29119 VR pyramid layer(s): {unknown_layers}")
     for layer_name, passed in layer_results.items():
         if not isinstance(passed, bool):
             raise ValueError(f"layer_results[{layer_name!r}] must be a bool, got {passed!r}")
+
+    if exit_info_records is None:
+        raw_exits: list[Mapping[str, object]] = []
+    elif isinstance(exit_info_records, (list, tuple)):
+        raw_exits = list(exit_info_records)
+        for idx, rec in enumerate(raw_exits):
+            if not isinstance(rec, Mapping):
+                raise ValueError(f"exit_info_records[{idx}] must be a mapping, got {type(rec).__name__}")
+    else:
+        raise ValueError(
+            f"exit_info_records must be a list or tuple of mappings, got {type(exit_info_records).__name__}"
+        )
 
     vram_used = _require_nonneg_int(rog_vram_used_mib, "rog_vram_used_mib")
     missing_layers = [layer for layer in PYRAMID_LAYERS if layer not in layer_results]
     failed_layers = [layer for layer in PYRAMID_LAYERS if layer in layer_results and not layer_results[layer]]
     budget = evaluate_quest3_frame_budget(refresh_hz, p99_frame_ms)
     vram_ok = vram_used <= ROG_VRAM_CEILING_MIB
-    exits = [map_application_exit_info(r) for r in (exit_info_records or [])]
+    exits = [map_application_exit_info(r) for r in raw_exits]
 
     pyramid_ok = len(missing_layers) == 0 and len(failed_layers) == 0
     all_ok = pyramid_ok and bool(budget["withinBudget"]) and vram_ok
@@ -178,7 +218,7 @@ def build_vr_dashboard_telemetry(
             "missingLayers": missing_layers,
             "failedLayers": failed_layers,
             "badgeColor": VOXEL_EMERALD_DARK if pyramid_ok else GARNET_ERROR_BG,
-            "badgeBorder": VOXEL_EMERALD_LIGHT if pyramid_ok else GARNET_ERROR_BORDER,
+            "badgeBorder": DARK_CANVAS if pyramid_ok else GARNET_ERROR_BORDER,
         },
         {
             "type": "VR_FRAME_BUDGET",
@@ -206,6 +246,7 @@ def build_vr_dashboard_telemetry(
         "badges": {
             "passLight": VOXEL_EMERALD_LIGHT,
             "passDark": VOXEL_EMERALD_DARK,
+            "passDarkSurface": DARK_CANVAS,
             "failBg": GARNET_ERROR_BG,
             "failBorder": GARNET_ERROR_BORDER,
         },
@@ -229,7 +270,7 @@ def adapt_vr_pyramid_run_to_dashboard(
     refresh_hz: int,
     p99_frame_ms: float,
     rog_vram_used_mib: int,
-    exit_info_records: list[Mapping[str, object]] | None = None,
+    exit_info_records: list[Mapping[str, object]] | tuple[Mapping[str, object], ...] | None = None,
 ) -> dict[str, object]:
     """Alias matching SDB-CVR-E1 contract symbol for adapting an ISO 29119 VR run."""
     return build_vr_dashboard_telemetry(

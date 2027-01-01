@@ -66,6 +66,20 @@ class TestVrSpatialCompiler(unittest.TestCase):
             vr.compile_vr_spatial_hud_manifest(
                 {"pairs": {"bad_cta": {"fg": "#4ADE32", "bg": "#3C8527"}}},
             )
+        # Nested pairs, DTCG $value wrapped pairs, and non-Mapping pairs MUST be checked fail-closed.
+        with self.assertRaises(ValueError):
+            vr.compile_vr_spatial_hud_manifest(
+                {"hud": {"pairs": {"nested": {"fg": {"$value": "#4ADE32"}, "bg": {"$value": "#3C8527"}}}}},
+            )
+        for bad_pairs in ([{"fg": "#4ADE32", "bg": "#3C8527"}], "bad-pairs"):
+            with self.assertRaises(ValueError):
+                vr.compile_vr_spatial_hud_manifest({"pairs": bad_pairs})  # type: ignore[dict-item]
+        # Valid DTCG $value wrapped pair passes cleanly.
+        ok = vr.compile_vr_spatial_hud_manifest(
+            {"pairs": {"cta": {"fg": {"$value": "#FFFFFF"}, "bg": {"$value": "#3C8527"}}}},
+            refresh_hz=90,
+        )
+        self.assertEqual(ok["frame_budget_ms"], vr.FRAME_BUDGET_MS[90])
 
     def test_vergence_and_disparity_guards(self) -> None:
         for bad_verg in (0.30, 2.60, math.nan, math.inf, True):
@@ -98,12 +112,23 @@ class TestVrSpatialCompiler(unittest.TestCase):
                 vr.compile_vr_spatial_hud_manifest({}, coppa_egress_bytes=bad_egress)  # type: ignore[arg-type]
 
     def test_reject_legacy_blue_and_legacy_33_palette(self) -> None:
-        legacy_sapphire = "#" + bytes((0x00, 0x55, 0x96)).hex()
-        legacy_cyan = "#" + bytes((0x06, 0xB6, 0xD4)).hex()
-        with self.assertRaises(ValueError):
-            vr.compile_vr_spatial_hud_manifest({"color": {"bad": {"$value": legacy_sapphire}}})
-        with self.assertRaises(ValueError):
-            vr.compile_vr_spatial_hud_manifest({"color": {"nested": [{"$value": legacy_cyan}]}})
+        # All 34 forbidden RGB tuples rejected in 6-hex, 8-hex CSS RRGGBBAA, Android AARRGGBB, and rgb()/rgba().
+        for r, g, b in vr._FORBIDDEN_RGB_TUPLES:
+            hx6 = "#" + bytes((r, g, b)).hex()
+            with self.assertRaises(ValueError, msg=f"6-hex {hx6} must fail"):
+                vr.compile_vr_spatial_hud_manifest({"color": {"bad": {"$value": hx6}}})
+        sapphire_hex = bytes((0x00, 0x55, 0x96)).hex()
+        cyan_hex = bytes((0x06, 0xB6, 0xD4)).hex()
+        for variant in (
+            f"#{sapphire_hex}FF",
+            f"#FF{sapphire_hex}",
+            f"0x{sapphire_hex}80",
+            f"#{cyan_hex}80",
+            "rgb(0, 85, 150)",
+            "rgba(6, 182, 212, 0.5)",
+        ):
+            with self.assertRaises(ValueError, msg=f"variant {variant} must fail"):
+                vr.compile_vr_spatial_hud_manifest({"color": {"nested": [{"$value": variant}]}})
 
 
 if __name__ == "__main__":
