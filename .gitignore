@@ -17,6 +17,7 @@ local.properties
 *.jks
 *.keystore
 *.pass
+*.idsig
 *.pem
 *.key
 .env
