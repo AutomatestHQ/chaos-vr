@@ -15,7 +15,7 @@ try:
         deaccent_lower,
         decode_escapes_fixed_point,
         fold_alnum,
-        has_invisible_format_chars,
+        has_control_chars,
         require_bool,
         require_bounded_int,
         require_finite_real,
@@ -29,7 +29,7 @@ except ImportError:
         deaccent_lower,
         decode_escapes_fixed_point,
         fold_alnum,
-        has_invisible_format_chars,
+        has_control_chars,
         require_bool,
         require_bounded_int,
         require_finite_real,
@@ -91,12 +91,17 @@ def clamp_vergence_depth_m(depth_m: float) -> float:
 
 
 def _has_watermark_or_firewalled_source(watermark_text: str) -> bool:
-    if has_invisible_format_chars(watermark_text):
+    if has_control_chars(watermark_text):
         return True
-    decoded = decode_escapes_fixed_point(watermark_text)
-    if _FIREWALLED_MARKER in deaccent_lower(decoded):
+    try:
+        decoded_raw = decode_escapes_fixed_point(watermark_text, strip_cf=False)
+    except ValueError:
         return True
-    return _FIREWALLED_MARKER in fold_alnum(decoded)
+    if has_control_chars(decoded_raw):
+        return True
+    if _FIREWALLED_MARKER in deaccent_lower(decoded_raw):
+        return True
+    return _FIREWALLED_MARKER in fold_alnum(decoded_raw)
 
 
 def govern_spatial_globe_and_glass_stack(spec: SpatialGlobeSceneSpec) -> dict[str, Any]:

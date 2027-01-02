@@ -69,8 +69,33 @@ class FgsVr3dgsVorAndStereoGateTests(unittest.TestCase):
         self.assertTrue(validate_fgs_spdx_component("open-3dgs-core", "MIT")["ok"])
         self.assertTrue(validate_fgs_spdx_component("audio2face-onnx-v231", "Apache-2.0")["ok"])
         self.assertTrue(validate_fgs_spdx_component("ku100-hrtf-dataset", "CC-BY-4.0")["ok"])
+        self.assertTrue(
+            validate_fgs_spdx_component(
+                "FLAME 2023 Open", "CC-BY-4.0 (non-defamatory commercial clause)"
+            )["ok"]
+        )
         self.assertTrue(validate_fgs_spdx_component("FLAME 2023 Open", "CC-BY-4.0")["ok"])
-        self.assertFalse(validate_fgs_spdx_component("FLAME", "CC-BY-4.0")["ok"])
+        self.assertTrue(validate_fgs_spdx_component("Audio2Face-v2.3.1-James", "MIT")["ok"])
+        for obfuscated_blocked in (
+            "FLAME",
+            "FLAME (legacy)",
+            "flame-v2020",
+            "FLAME 2017",
+            "Audio2Face-3D-v3.0",
+            "Audio2Face-v3.0",
+            "A2F-v3.0",
+            "L-A-M",
+            "L.A.M.",
+            "B-I-W-I",
+            "D-E-C-A",
+            "M-I-C-A",
+            "d-i-t-t-o",
+            "dittov2",
+            r"\u004c\u0041\u004d",
+            r"\u0044itto",
+        ):
+            with self.subTest(obfuscated_blocked=obfuscated_blocked):
+                self.assertFalse(validate_fgs_spdx_component(obfuscated_blocked, "MIT")["ok"])
         # No false positive on benign word containing 'lam'
         self.assertTrue(validate_fgs_spdx_component("slam-anchor-mesh", "MIT")["ok"])
 

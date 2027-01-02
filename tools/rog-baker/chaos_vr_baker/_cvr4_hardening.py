@@ -66,11 +66,14 @@ FORBIDDEN_LEGACY_HEXES: frozenset[str] = frozenset(
 )
 
 _HEX_RGB_RE = re.compile(
-    r"(?:#(?:[0-9A-Fa-f]{2})?|\b0[xX](?:[0-9A-Fa-f]{2})?)([0-9A-Fa-f]{6})(?![0-9A-Fa-f])"
+    r"(?:#|(?:(?<![0-9A-Za-z])|_)0[xX])([0-9A-Fa-f]{6}(?:[0-9A-Fa-f]{2})?)(?![0-9A-Fa-f])"
 )
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 _NON_LGPL_COPYLEFT_RE = re.compile(r"(?:agpl|sspl|gpl)")
 _STANDALONE_LGPL_RE = re.compile(r"(?<![a-z])lgpl(?=$|[^a-z]|v[0-9])")
+_CC_BY_ANY_RE = re.compile(r"(?<![a-z0-9])cc[\s._-]*by(?![a-z])")
+_CC_BY_40_EXACT_RE = re.compile(r"(?<![a-z0-9])cc[\s._-]*by[\s._-]*4\.0(?![0-9a-z.-])")
+_NON_COMMERCIAL_RE = re.compile(r"(?<![a-z0-9])non[\s._-]*commercial(?![a-z])")
 _ESCAPE_SEQ_RE = re.compile(
     r"\\U([0-9A-Fa-f]{8})|\\u([0-9A-Fa-f]{4})|\\x([0-9A-Fa-f]{2})"
 )
@@ -266,12 +269,19 @@ def assert_spdx_permissive(
         raise ValueError(f"blocked_spdx:{lic!r}")
 
     blocked = list(_DEFAULT_BLOCKED_SPDX)
+    if _NON_COMMERCIAL_RE.search(deaccented):
+        raise ValueError(f"blocked_spdx:{lic}")
+
     if not allow_cc_by_4_notice:
         blocked.append("ccby")
-    elif "ccby" in folded and (
-        "ccby40" not in folded or "nc" in folded or "nd" in folded or "sa" in folded
-    ):
-        raise ValueError(f"blocked_spdx:{lic}")
+    else:
+        cc_by_all = _CC_BY_ANY_RE.findall(deaccented)
+        if cc_by_all:
+            cc_by_40 = _CC_BY_40_EXACT_RE.findall(deaccented)
+            if len(cc_by_all) != len(cc_by_40):
+                raise ValueError(f"blocked_spdx:{lic}")
+        elif "ccby" in folded:
+            raise ValueError(f"blocked_spdx:{lic}")
 
     for raw_tok in extra_blocked:
         ft = fold_alnum(raw_tok)
@@ -297,30 +307,54 @@ def _replace_escape(match: re.Match[str]) -> str:
     return chr(code)
 
 
-def decode_escapes_fixed_point(text: str, *, max_passes: int = 4) -> str:
-    """Strip Cf format chars first, then iteratively decode \\U/\\u/\\x escapes to fixed point."""
+def decode_escapes_fixed_point(
+    text: str,
+    *,
+    max_passes: int = 16,
+    strip_cf: bool = True,
+) -> str:
+    """Iteratively decode \\U/\\u/\\x escapes to a fixed point; fail closed if non-convergent."""
     if not isinstance(text, str):
         raise ValueError("text must be a str")
-    passes = require_bounded_int(max_passes, "max_passes", lo=1, hi=16)
-    cur = strip_cf_chars(text)
+    passes = require_bounded_int(max_passes, "max_passes", lo=1, hi=32)
+    cur = strip_cf_chars(text) if strip_cf else text
     for _ in range(passes):
-        nxt = strip_cf_chars(_ESCAPE_SEQ_RE.sub(_replace_escape, cur))
+        nxt = _ESCAPE_SEQ_RE.sub(_replace_escape, cur)
+        if strip_cf:
+            nxt = strip_cf_chars(nxt)
         if nxt == cur:
-            break
+            return cur
         cur = nxt
+    probe = _ESCAPE_SEQ_RE.sub(_replace_escape, cur)
+    if strip_cf:
+        probe = strip_cf_chars(probe)
+    if probe != cur:
+        raise ValueError("escape_decode_did_not_converge")
     return cur
 
 
+def _extract_forbidden_hexes_from_text(text: str) -> set[str]:
+    hits: set[str] = set()
+    for match in _HEX_RGB_RE.finditer(text):
+        digits = match.group(1).upper()
+        candidates = ("#" + digits,) if len(digits) == 6 else ("#" + digits[:6], "#" + digits[2:])
+        for rgb in candidates:
+            if rgb in FORBIDDEN_LEGACY_HEXES:
+                hits.add(rgb)
+    return hits
+
+
 def find_forbidden_legacy_hexes(text: str) -> list[str]:
-    """Find any legacy forbidden hex colors before or after fixed-point escape decoding."""
+    """Find any legacy forbidden hex colors (6-digit, #AARRGGBB, #RRGGBBAA, 0x) before/after decode."""
     if not isinstance(text, str):
         raise ValueError("text must be a str")
-    found: set[str] = set()
-    for variant in (text, decode_escapes_fixed_point(text)):
-        for match in _HEX_RGB_RE.finditer(variant):
-            rgb = "#" + match.group(1).upper()
-            if rgb in FORBIDDEN_LEGACY_HEXES:
-                found.add(rgb)
+    found = _extract_forbidden_hexes_from_text(text)
+    try:
+        decoded = decode_escapes_fixed_point(text)
+    except ValueError:
+        found.add("ESCAPE_NESTING_LIMIT_EXCEEDED")
+        return sorted(found)
+    found.update(_extract_forbidden_hexes_from_text(decoded))
     return sorted(found)
 
 
@@ -467,6 +501,7 @@ def safe_read_confined_text(
 
     dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
     nofollow = getattr(os, "O_NOFOLLOW", 0)
+    nonblock = getattr(os, "O_NONBLOCK", 0)
     base_fd = os.open(str(root.resolve()), dir_flags)
     cur_fd = base_fd
     try:
@@ -474,7 +509,7 @@ def safe_read_confined_text(
             nxt_fd = os.open(seg, dir_flags | nofollow, dir_fd=cur_fd)
             os.close(cur_fd)
             cur_fd = nxt_fd
-        file_fd = os.open(parts[-1], os.O_RDONLY | nofollow, dir_fd=cur_fd)
+        file_fd = os.open(parts[-1], os.O_RDONLY | nofollow | nonblock, dir_fd=cur_fd)
         try:
             st = os.fstat(file_fd)
             if not stat.S_ISREG(st.st_mode):

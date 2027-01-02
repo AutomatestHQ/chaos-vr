@@ -66,6 +66,28 @@ class TestCvr4Hardening(unittest.TestCase):
             assert_spdx_permissive("CC-BY-4.0", allow_cc_by_4_notice=True),
             "CC-BY-4.0",
         )
+        self.assertEqual(
+            assert_spdx_permissive("CC-BY-4.0 AND MIT", allow_cc_by_4_notice=True),
+            "CC-BY-4.0 AND MIT",
+        )
+        self.assertEqual(
+            assert_spdx_permissive(
+                "CC-BY-4.0 (non-defamatory commercial clause)",
+                allow_cc_by_4_notice=True,
+            ),
+            "CC-BY-4.0 (non-defamatory commercial clause)",
+        )
+        for bad_cc in (
+            "CC-BY-4.00",
+            "CC-BY-4.0-alpha",
+            "CC-BY-2.0 OR CC-BY-4.0",
+            "CC-BY-4.0 OR CC-BY-3.0",
+            "CC-BY-NC-4.0",
+            "CC-BY-4.0-ND",
+        ):
+            with self.subTest(bad_cc=bad_cc):
+                with self.assertRaises(ValueError):
+                    assert_spdx_permissive(bad_cc, allow_cc_by_4_notice=True)
         for bad in (
             "",
             "   ",
@@ -87,6 +109,19 @@ class TestCvr4Hardening(unittest.TestCase):
         obfuscated = "#" + "00\u200b55\\u0039\\x36"
         self.assertEqual(decode_escapes_fixed_point(obfuscated), LEGACY_BLUE_HEX)
         self.assertIn(LEGACY_BLUE_HEX, find_forbidden_legacy_hexes(obfuscated))
+        # CSS #RRGGBBAA, Android #AARRGGBB, 0xRRGGBBAA, and _0x prefix variants
+        css_alpha = "#" + "0055" + "96FF"
+        android_alpha = "#FF" + "0055" + "96"
+        prefixed_hex = "color_0x" + "0055" + "96"
+        hex_alpha = "0x" + "0055" + "9680"
+        for variant in (css_alpha, android_alpha, prefixed_hex, hex_alpha):
+            with self.subTest(variant=variant):
+                self.assertIn(LEGACY_BLUE_HEX, find_forbidden_legacy_hexes(variant))
+        # Deeply nested >16-layer backslash escapes fail closed
+        deep = "\\u005c" + ("u005c" * 20) + "u0039"
+        with self.assertRaises(ValueError):
+            decode_escapes_fixed_point(deep)
+        self.assertIn("ESCAPE_NESTING_LIMIT_EXCEEDED", find_forbidden_legacy_hexes(deep))
         self.assertEqual(find_forbidden_legacy_hexes("#3C8527 #4ADE32"), [])
 
     def test_json_depth_bomb_duplicate_keys_and_non_finite(self) -> None:
@@ -139,6 +174,11 @@ class TestCvr4Hardening(unittest.TestCase):
             os.symlink(target, sym)
             with self.assertRaises(OSError):
                 safe_read_confined_text(root, ("sub", "link.txt"))
+            if hasattr(os, "mkfifo"):
+                fifo = sub / "pipe.txt"
+                os.mkfifo(fifo)
+                with self.assertRaises(ValueError):
+                    safe_read_confined_text(root, ("sub", "pipe.txt"))
 
     def test_periodic_phase_and_scale_normalized_goertzel(self) -> None:
         self.assertEqual(periodic_phase(240_000_000_000_060, 240), 0.25)

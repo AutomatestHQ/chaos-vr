@@ -151,7 +151,9 @@ class TestVrDuplexVoiceAndSpatialDiarizationGovernor(unittest.TestCase):
     def test_audit_catches_obfuscated_legacy_hexes(self) -> None:
         escaped_legacy = "#" + r"\u0030\u0030" + r"\x35\x35" + "96"
         zw_legacy = "#" + "2F\u200b7D" + "FF"
-        for bad_hex in (escaped_legacy, zw_legacy):
+        css_alpha_legacy = "#" + "0055" + "96FF"
+        prefixed_legacy = "color_0x" + "0055" + "96"
+        for bad_hex in (escaped_legacy, zw_legacy, css_alpha_legacy, prefixed_legacy):
             kw = self._base_audit_kwargs()
             kw["pill_palette_hex"] = (bad_hex,)
             res = mod.audit_vr_duplex_voice_comfort_and_safety(**kw)

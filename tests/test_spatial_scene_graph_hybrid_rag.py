@@ -174,6 +174,18 @@ class TestSpatialSceneGraphHybridRag(unittest.TestCase):
         self.assertEqual(res.ranked_ids, ())
         self.assertEqual(res.quality_gate_color, mod.VOXEL_EMERALD_PRIMARY)
 
+    def test_retrieve_enforces_truncated_quest3_budget_ceiling(self) -> None:
+        assets = (
+            mod.SceneAsset("edge_90_ok", "shader", "emerald", 90, 11.11),
+            mod.SceneAsset("edge_90_over", "shader", "emerald", 90, 11.111),
+            mod.SceneAsset("edge_120_ok", "shader", "emerald", 120, 8.33),
+            mod.SceneAsset("edge_120_over", "shader", "emerald", 120, 8.333),
+        )
+        res_90 = mod.retrieve_quest3_assets(query="emerald", assets=assets, target_hz=90, vram_used_mib=1000)
+        self.assertEqual(res_90.ranked_ids, ("edge_90_ok",))
+        res_120 = mod.retrieve_quest3_assets(query="emerald", assets=assets, target_hz=120, vram_used_mib=1000)
+        self.assertEqual(res_120.ranked_ids, ("edge_120_ok",))
+
     def test_duplicate_asset_id_deduplicated_first_wins(self) -> None:
         dup_assets = (
             mod.SceneAsset(

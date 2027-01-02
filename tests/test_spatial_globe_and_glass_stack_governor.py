@@ -163,7 +163,14 @@ class TestSpatialGlobeAndGlassStackGovernor(unittest.TestCase):
         self.assertIn("prompt_watermark_or_firewalled_source_detected", res["reasons"])
 
     def test_accented_and_escaped_uberdesigner_watermark(self) -> None:
-        for wm in ("\u00fcberDesigner", "\\u0075ber\\x64esigner", "UBER_DESIGNER"):
+        for wm in (
+            "\u00fcberDesigner",
+            "\\u0075ber\\x64esigner",
+            "UBER_DESIGNER",
+            r"clean\u200btext",
+            "clean\x00text",
+            r"clean\x00text",
+        ):
             with self.subTest(wm=wm):
                 res = govern_spatial_globe_and_glass_stack(_healthy_spec(watermark_text=wm))
                 self.assertFalse(res["ok"])

@@ -11,6 +11,7 @@ import re
 
 try:
     from ._cvr4_hardening import (
+        QUEST3_REFRESH_BUDGET_MS,
         ROG_MAX_VRAM_MIB,
         VOXEL_EMERALD_BRIGHT,
         VOXEL_EMERALD_PRIMARY as _VOXEL_EMERALD_PRIMARY,
@@ -22,6 +23,7 @@ try:
     )
 except ImportError:
     from _cvr4_hardening import (  # type: ignore[no-redef]
+        QUEST3_REFRESH_BUDGET_MS,
         ROG_MAX_VRAM_MIB,
         VOXEL_EMERALD_BRIGHT,
         VOXEL_EMERALD_PRIMARY as _VOXEL_EMERALD_PRIMARY,
@@ -200,7 +202,7 @@ def retrieve_quest3_assets(
     if isinstance(assets, (str, bytes, bytearray, Mapping)) or not isinstance(assets, Iterable):
         raise ValueError("assets must be a non-mapping iterable of SceneAsset")
 
-    budget_ms = 1000.0 / float(hz)
+    budget_ms = QUEST3_REFRESH_BUDGET_MS[hz]
     seen_ids: set[str] = set()
     eligible: list[tuple[str, str, str]] = []
 

@@ -18,7 +18,9 @@ from chaos_vr_baker._cvr4_hardening import (  # noqa: E402
     ROG_MAX_VRAM_MIB,
     assert_spdx_permissive,
     deaccent_lower,
+    decode_escapes_fixed_point,
     fold_alnum,
+    has_control_chars,
     is_finite_real,
     is_strict_int,
     parse_glb_json_chunk,
@@ -73,11 +75,13 @@ FGS_BLOCKED_COMPONENTS: tuple[str, ...] = (
     "Audio2Face-v3.0-GPU",
 )
 
+def _sep_word_re(word: str) -> re.Pattern[str]:
+    letters = r"[\s._-]*".join(re.escape(ch) for ch in word)
+    return re.compile(rf"(?<![a-z0-9]){letters}(?![a-z0-9])")
+
+
 _SHORT_BOUNDARY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
-    (
-        name,
-        re.compile(rf"(?<![a-z0-9]){re.escape(deaccent_lower(name))}(?![a-z0-9])"),
-    )
+    (name, _sep_word_re(fold_alnum(name)))
     for name in FGS_BLOCKED_COMPONENTS
     if len(fold_alnum(name)) <= 4
 )
@@ -85,13 +89,11 @@ _FOLDED_BLOCKED_COMPONENTS: tuple[tuple[str, str], ...] = tuple(
     (name, fold_alnum(name))
     for name in FGS_BLOCKED_COMPONENTS
     if len(fold_alnum(name)) > 4
+    and name not in ("Classic FLAME", "FLAME-2020", "Ditto", "Audio2Face-v3.0-GPU")
 )
-_WORD_BOUNDARY_EXTRA: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("Classic FLAME", re.compile(r"(?<![a-z0-9])classic[\s._-]*flame(?![a-z0-9])")),
-    ("FLAME-2020", re.compile(r"(?<![a-z0-9])flame[\s._-]*(?:2019|2020|legacy)(?![a-z0-9])")),
-    ("Classic FLAME", re.compile(r"^flame$")),
-    ("Ditto", re.compile(r"(?<![a-z0-9])ditto(?![a-z0-9])")),
-)
+_DITTO_RE = re.compile(r"(?<![a-z0-9])d[\s._-]*i[\s._-]*t[\s._-]*t[\s._-]*o(?=$|[^a-z]|v[0-9])")
+_FLAME_ANY_RE = re.compile(r"(?<![a-z0-9])f[\s._-]*l[\s._-]*a[\s._-]*m[\s._-]*e(?![a-z])")
+_A2F_V3_RE = re.compile(r"(?:audio2face(?:3d)?|a2f)v?30")
 
 
 @dataclass(frozen=True)
@@ -141,18 +143,25 @@ def check(hz: int, d: float, disp: float, eg: int = 0) -> bool:
 
 
 def _match_blocked_component(component_name: str) -> str | None:
-    deacc = deaccent_lower(component_name)
-    folded = fold_alnum(component_name)
+    decoded = decode_escapes_fixed_point(component_name, strip_cf=False)
+    if has_control_chars(decoded):
+        return "control_or_escape_obfuscation"
+    deacc = deaccent_lower(decoded)
+    folded = fold_alnum(decoded)
 
     for canonical, pat in _SHORT_BOUNDARY_PATTERNS:
         if pat.search(deacc) is not None:
             return canonical
-    for canonical, pat in _WORD_BOUNDARY_EXTRA:
-        if pat.search(deacc) is not None:
-            return canonical
+    if _DITTO_RE.search(deacc) is not None:
+        return "Ditto"
+    if _A2F_V3_RE.search(folded) is not None:
+        return "Audio2Face-v3.0-GPU"
+    if _FLAME_ANY_RE.search(deacc) is not None or "flame" in folded:
+        if "flame2023open" not in folded or any(
+            bad in folded for bad in ("classic", "legacy", "2017", "2019", "2020", "noncommercial")
+        ):
+            return "Classic FLAME"
     for canonical, ftok in _FOLDED_BLOCKED_COMPONENTS:
-        if canonical == "Ditto":
-            continue
         if ftok in folded:
             return canonical
     return None
@@ -175,9 +184,13 @@ def validate_fgs_spdx_component(component_name: str, spdx_license: str) -> dict[
         issues.append(f"invalid_spdx_license:{exc}")
 
     if clean_name:
-        hit = _match_blocked_component(clean_name)
-        if hit is not None:
-            issues.append(f"blocked_component:{hit}")
+        try:
+            hit = _match_blocked_component(clean_name)
+        except ValueError as exc:
+            issues.append(f"invalid_component_name:{exc}")
+        else:
+            if hit is not None:
+                issues.append(f"blocked_component:{hit}")
 
     if clean_spdx:
         try:
