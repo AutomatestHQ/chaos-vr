@@ -4,8 +4,18 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
+
+try:
+    from ._cvr4_hardening import assert_spdx_permissive, deaccent_lower, has_control_chars
+except ImportError:
+    from _cvr4_hardening import (  # type: ignore[no-redef]
+        assert_spdx_permissive,
+        deaccent_lower,
+        has_control_chars,
+    )
 
 MAX_ROG_VRAM_MIB = 4740
 ALLOWED_REFRESH_HZ = frozenset({72, 90, 120})
@@ -35,10 +45,6 @@ CRC32_HEX_RE = re.compile(r"\A[0-9A-Fa-f]{8}\Z")
 BANNED_ASSET_EXTS = frozenset({
     ".iso", ".elf", ".irx", ".chd", ".cso", ".zso", ".bios", ".bin", ".rom", ".tm2", ".vag", ".afs",
 })
-BANNED_SPDX_PREFIXES = ("GPL-3.0", "AGPL-3.0", "GPL-2.0", "GPLV", "AGPLV")
-_BANNED_SPDX_RE = re.compile(
-    r"(?:^|[^A-Z0-9])A?GPL(?:[-_\s]*V?[0-9]+(?:\.[0-9]+)?|(?:[^A-Z0-9]|$))"
-)
 
 VALID_MODES = frozenset({
     "BYOD_STATIC_RECOMP_ROG_RELAY",
@@ -86,34 +92,57 @@ def check_process_isolation_firewall(assets: Sequence[Mapping[str, Any]]) -> tup
             continue
         raw_path = asset.get("path", "")
         raw_spdx = asset.get("spdx", "")
-        if not isinstance(raw_path, str) or not raw_path.strip() or any(ord(c) < 32 or ord(c) == 127 for c in raw_path):
+        if not isinstance(raw_path, str) or not raw_path.strip() or has_control_chars(raw_path):
             violations.append(f"invalid asset path at index {idx}")
             continue
-        path = raw_path.strip()
-        if any(ch in path for ch in (":", "?", "#")):
-            violations.append(f"forbidden stream/query/fragment qualifier in asset path: {path}")
+        norm_path = unicodedata.normalize("NFKC", raw_path).strip()
+        if not norm_path or has_control_chars(norm_path):
+            violations.append(f"invalid asset path at index {idx}")
             continue
-        if not isinstance(raw_spdx, str) or not raw_spdx.strip():
-            violations.append(f"missing or invalid spdx for asset: {path}")
-            spdx = ""
-        else:
-            spdx = raw_spdx.strip()
+        if any(ch in norm_path for ch in (":", "?", "#")):
+            violations.append(f"forbidden stream/query/fragment qualifier in asset path: {norm_path}")
+            continue
 
-        basename = re.split(r"[/\\]", path.rstrip(". /\\"))[-1].lower()
-        parts = [p for p in basename.split(".") if p]
-        ext_tokens = parts if basename.startswith(".") else parts[1:]
-        for token in ext_tokens:
-            ext = f".{token}"
-            if ext in BANNED_ASSET_EXTS:
-                violations.append(f"forbidden copyrighted/binary asset ({ext}): {path}")
+        folded_path = deaccent_lower(norm_path).replace("\u3002", ".")
+        trimmed_slashes = folded_path.lstrip("/\\")
+        if not trimmed_slashes:
+            violations.append(f"invalid asset path at index {idx}")
+            continue
+        raw_segments = re.split(r"[/\\]+", trimmed_slashes)
+        clean_segments: list[str] = []
+        path_invalid = False
+        for seg in raw_segments:
+            seg_stripped = seg.strip()
+            if not seg_stripped or not seg_stripped.strip(". "):
+                path_invalid = True
                 break
+            clean_segments.append(seg_stripped)
+        if path_invalid or not clean_segments:
+            violations.append(f"invalid asset path at index {idx}")
+            continue
 
-        spdx_up = spdx.upper()
-        if spdx_up and (
-            any(spdx_up.startswith(p) for p in BANNED_SPDX_PREFIXES)
-            or _BANNED_SPDX_RE.search(spdx_up) is not None
-        ):
-            violations.append(f"forbidden copyleft SPDX ({spdx}): {path}")
+        banned_ext: str | None = None
+        for seg in clean_segments:
+            seg_clean = seg.rstrip(". ")
+            parts = [p.strip() for p in seg_clean.split(".") if p.strip()]
+            ext_tokens = parts if seg_clean.startswith(".") else parts[1:]
+            for token in ext_tokens:
+                ext = f".{token}"
+                if ext in BANNED_ASSET_EXTS:
+                    banned_ext = ext
+                    break
+            if banned_ext is not None:
+                break
+        if banned_ext is not None:
+            violations.append(f"forbidden copyrighted/binary asset ({banned_ext}): {norm_path}")
+
+        if not isinstance(raw_spdx, str) or not raw_spdx.strip():
+            violations.append(f"missing or invalid spdx for asset: {norm_path}")
+        else:
+            try:
+                assert_spdx_permissive(raw_spdx)
+            except ValueError:
+                violations.append(f"forbidden copyleft/unverified SPDX ({raw_spdx.strip()}): {norm_path}")
     return tuple(violations)
 
 

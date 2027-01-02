@@ -127,9 +127,49 @@ class TestByodConsolePortGovernor(unittest.TestCase):
         self.assertEqual(len(compound), 15)
         # LGPL-2.1+ remains permitted (distinct from GPL/AGPL)
         self.assertEqual(
-            check_process_isolation_firewall([{"path": "ffmpeg_bridge.py", "spdx": "LGPL-2.1-or-later"}]),
+            check_process_isolation_firewall([
+                {"path": "ffmpeg_bridge.py", "spdx": "LGPL-2.1-only"},
+                {"path": "ffmpeg_bridge_next.py", "spdx": "LGPL-2.1-or-later"},
+            ]),
             (),
         )
+
+    def test_firewall_blocks_issue_194_unicode_fusion_and_unverified_spdx(self) -> None:
+        bypass_cases = [
+            {"path": "game.iso\uff0etxt", "spdx": "MIT"},
+            {"path": "game.iso\u3002txt", "spdx": "MIT"},
+            {"path": "game.iso\uff61txt", "spdx": "MIT"},
+            {"path": "game.iso\u2024txt", "spdx": "MIT"},
+            {"path": "game.\uff49\uff53\uff4f", "spdx": "MIT"},
+            {"path": "game.i\u0301so.txt", "spdx": "MIT"},
+            {"path": "game.i\u200bso", "spdx": "MIT"},
+            {"path": "game.i\ufe0fso", "spdx": "MIT"},
+            {"path": "game.i\u034fso", "spdx": "MIT"},
+            {"path": "game.iso\ufe0f", "spdx": "MIT"},
+            {"path": "game.iso\uff1aZone.Identifier", "spdx": "MIT"},
+            {"path": "dump.iso/clean.txt", "spdx": "MIT"},
+            {"path": "dir/ .iso", "spdx": "MIT"},
+            {"path": "dir/ .iso.txt", "spdx": "MIT"},
+            {"path": "dir/\u3000.bios", "spdx": "MIT"},
+            {"path": "dir/ . .iso", "spdx": "MIT"},
+            {"path": "../profiles/pad.json", "spdx": "MIT"},
+            {"path": "dir/...", "spdx": "MIT"},
+            {"path": "dir/", "spdx": "MIT"},
+            {"path": "dir/  ", "spdx": "MIT"},
+            {"path": "clean.txt", "spdx": "DUALGPL"},
+            {"path": "clean.txt", "spdx": "DUAL-GPL-3.0"},
+            {"path": "clean.txt", "spdx": "CC-BY-NC-4.0"},
+            {"path": "clean.txt", "spdx": "SSPL-1.0"},
+            {"path": "clean.txt", "spdx": "MIT AND G\u200bPL-3.0"},
+            {"path": "clean.txt", "spdx": "MIT AND G\ufe0fPL-3.0"},
+            {"path": "clean.txt", "spdx": "NOASSERTION"},
+            {"path": "clean.txt", "spdx": "MIT\n"},
+            {"path": "...", "spdx": "MIT"},
+        ]
+        for asset in bypass_cases:
+            with self.subTest(asset=asset):
+                errs = check_process_isolation_firewall([asset])
+                self.assertGreaterEqual(len(errs), 1, msg=f"expected firewall block for {asset!r}")
 
     def test_comfort_and_legacy_blue_violations(self) -> None:
         res = evaluate_vr_play_governor(_base_spec(
