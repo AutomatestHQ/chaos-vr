@@ -83,6 +83,7 @@ class TestVrDiegeticPanelGovernor(unittest.TestCase):
             {"estimated_vram_mib": 3200.0},
             {"estimated_vram_mib": -1},
             {"intra_group_deg": 1e-308, "inter_group_deg": 1e308},
+            {"group_z_depth_step_mm": 10**400},
         ]
         for patch in bad_cases:
             spec = self._valid()

@@ -87,6 +87,8 @@ class TestVrWindowShadeGovernor(unittest.TestCase):
             {"palette_hexes": "#3C8527"},
             {"palette_hexes": b"#3C8527"},
             {"palette_hexes": 123},
+            {"palette_hexes": {"#3C8527": mod.LEGACY_FORBIDDEN_HEX}},
+            {"vergence_depth_m": 10**400},
             {"palette_hexes": []},
             {"palette_hexes": ["#3C8527", "#4ADE32\n"]},
             {"palette_hexes": ["#3C8527", " #4ADE32"]},

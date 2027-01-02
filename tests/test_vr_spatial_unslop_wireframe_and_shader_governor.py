@@ -188,6 +188,9 @@ class TestVrSpatialUnslopGovernor(unittest.TestCase):
         ok, errs = evaluate_vr_spatial_scene(_valid_scene(colors_used=[legacy_other]))
         self.assertFalse(ok)
         self.assertIn("banned_legacy_palette_hex", errs)
+        ok_big, errs_big = evaluate_vr_spatial_scene(_valid_scene(panel_distance_m=10**400))
+        self.assertFalse(ok_big)
+        self.assertTrue(any(e.startswith("vergence_out_of_comfort_zone:") for e in errs_big))
 
 
 if __name__ == "__main__":

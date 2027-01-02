@@ -51,6 +51,7 @@ class TestAibSpatialGazeBeam(unittest.TestCase):
             "ISC",
             "LGPL-2.1+",
             "LGPL-2.1-or-later",
+            "LGPLv2.1",
             "CC0-1.0",
         ):
             with self.subTest(lic=lic):
@@ -81,6 +82,12 @@ class TestAibSpatialGazeBeam(unittest.TestCase):
             "SSPL-1.0",
             "G-P-L-3.0",
             "LGPL-2.1+ AND GPL-3.0",
+            "DUAL-GPL-3.0",
+            "FULL-GPL-3.0",
+            "COMMERCIAL-GPL-2.0",
+            "LINUX-KERNEL-GPL-2.0",
+            "MIT OR OFFICIAL-GPL-3.0",
+            "AL-GPL-3.0",
             "",
             "   ",
             "MIT\x00",
@@ -95,7 +102,7 @@ class TestAibSpatialGazeBeam(unittest.TestCase):
 
     def test_clamp_deg_validation(self) -> None:
         self.assertEqual(math.copysign(1.0, beam.clamp_deg(-0.0)), 1.0)
-        for bad_deg in (True, False, float("nan"), float("inf"), float("-inf"), "0.2"):
+        for bad_deg in (True, False, float("nan"), float("inf"), float("-inf"), 10**400, "0.2"):
             with self.subTest(deg=bad_deg), self.assertRaises(ValueError):
                 beam.clamp_deg(bad_deg)  # type: ignore[arg-type]
         for bad_flag in (0, 1, "false", None):
@@ -107,6 +114,7 @@ class TestAibSpatialGazeBeam(unittest.TestCase):
         self.assertEqual(beam.goertzel_ring((0.0, 0.0, 0.0)), 0.0)
         huge_tone = [1e200 * math.sin(2 * math.pi * 200 * i / 16000) for i in range(160)]
         self.assertEqual(beam.goertzel_ring(huge_tone), 1.0)
+        self.assertGreaterEqual(beam.goertzel_ring([0.5, -0.5, 0.5, -0.5], sr=1e308, f=5e307), 0.0)
         for bad_x in ("abc", b"\x00\x01", bytearray(b"\x00"), {0.1, 0.2}, 42):
             with self.subTest(x=bad_x), self.assertRaises(ValueError):
                 beam.goertzel_ring(bad_x)  # type: ignore[arg-type]
@@ -121,6 +129,8 @@ class TestAibSpatialGazeBeam(unittest.TestCase):
                 beam.goertzel_ring([0.1], sr=16000.0, f=bad_f)  # type: ignore[arg-type]
 
     def test_bake_frame_rejects_invalid_idx_and_vram(self) -> None:
+        huge_idx_frame = beam.bake_frame(10**400, 0.1, [])
+        self.assertEqual(huge_idx_frame["phase"], round(((10**400) % 240) / 240.0, 6))
         for bad_idx in (-1, True, False, 1.5, "0"):
             with self.subTest(idx=bad_idx), self.assertRaises(ValueError):
                 beam.bake_frame(bad_idx, 0.1, [])  # type: ignore[arg-type]

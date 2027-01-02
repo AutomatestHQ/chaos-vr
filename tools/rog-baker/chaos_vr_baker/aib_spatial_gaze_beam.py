@@ -34,6 +34,7 @@ BLOCKED: tuple[str, ...] = (
 
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 _NON_LGPL_COPYLEFT_RE = re.compile(r"(?:agpl|sspl|gpl)")
+_STANDALONE_LGPL_RE = re.compile(r"(?<![a-z])lgpl(?=$|[^a-z]|v[0-9])")
 
 
 def _is_strict_int(value: object) -> bool:
@@ -41,21 +42,25 @@ def _is_strict_int(value: object) -> bool:
 
 
 def _is_finite_real(value: object) -> bool:
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(float(value))
-    )
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
 
 
 def _has_control_chars(text: str) -> bool:
     return any(unicodedata.category(ch)[0] == "C" for ch in text)
 
 
-def _fold_token(text: str) -> str:
+def _deaccent_lower(text: str) -> str:
     nfkd = unicodedata.normalize("NFKD", text)
-    ascii_ish = "".join(ch for ch in nfkd if not unicodedata.combining(ch))
-    return _NON_ALNUM_RE.sub("", ascii_ish.lower())
+    return "".join(ch for ch in nfkd if not unicodedata.combining(ch)).lower()
+
+
+def _fold_token(text: str) -> str:
+    return _NON_ALNUM_RE.sub("", _deaccent_lower(text))
 
 
 _BLOCKED_FOLDED: tuple[str, ...] = tuple(_fold_token(token) for token in BLOCKED)
@@ -65,14 +70,15 @@ def assert_spdx(lic: str) -> None:
     """Validate SPDX license string against firewalled and copyleft tokens."""
     if not isinstance(lic, str) or not lic.strip() or _has_control_chars(lic):
         raise ValueError(f"blocked:{lic!r}")
-    folded = _fold_token(lic)
+    deaccented = _deaccent_lower(lic)
+    folded = _NON_ALNUM_RE.sub("", deaccented)
     if not folded:
         raise ValueError(f"blocked:{lic!r}")
     for blocked in _BLOCKED_FOLDED:
         if blocked in folded:
             raise ValueError(f"blocked:{lic}")
-    folded_without_lgpl = folded.replace("lgpl", "")
-    if _NON_LGPL_COPYLEFT_RE.search(folded_without_lgpl):
+    without_lgpl = _NON_ALNUM_RE.sub("", _STANDALONE_LGPL_RE.sub("", deaccented))
+    if _NON_LGPL_COPYLEFT_RE.search(without_lgpl):
         raise ValueError(f"blocked:{lic}")
 
 
@@ -117,7 +123,7 @@ def goertzel_ring(
     if max_abs == 0.0:
         return 0.0
     n = len(samples)
-    c = 2.0 * math.cos(2.0 * math.pi * int(0.5 + n * f_f / sr_f) / n)
+    c = 2.0 * math.cos(2.0 * math.pi * int(0.5 + n * (f_f / sr_f)) / n)
     s1 = 0.0
     s2 = 0.0
     for fv in samples:
@@ -152,7 +158,7 @@ def bake_frame(
     return {
         "hz": HZ,
         "atw_safe": True,
-        "phase": round(((idx / HZ) % 2.0) / 2.0, 6),
+        "phase": round((idx % 240) / 240.0, 6),
         "wave_deg": wave_deg,
         "voice": voice,
         "vram_mib": vram_mib,

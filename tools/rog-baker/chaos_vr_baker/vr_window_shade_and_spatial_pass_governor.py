@@ -34,11 +34,12 @@ def _is_strict_int(value: object) -> bool:
 
 
 def _is_finite_real(value: object) -> bool:
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(float(value))
-    )
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
 
 
 def _parse_strict_hex_rgb(value: object) -> tuple[int, int, int] | None:
@@ -136,7 +137,7 @@ def evaluate_spatial_window_shade(spec: Mapping[str, Any]) -> dict[str, Any]:
         )
 
     raw_palette = spec.get("palette_hexes", VOXEL_EMERALD_TOKENS)
-    if isinstance(raw_palette, (str, bytes, bytearray)) or not isinstance(raw_palette, Iterable):
+    if isinstance(raw_palette, (str, bytes, bytearray, Mapping)) or not isinstance(raw_palette, Iterable):
         violations.append("palette_hexes must be a non-string iterable of strict #RRGGBB hex strings")
     else:
         valid_hexes: set[str] = set()

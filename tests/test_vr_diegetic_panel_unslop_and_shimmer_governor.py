@@ -79,6 +79,10 @@ class TestVrDiegeticPanelUnslopGovernor(unittest.TestCase):
         self.assertFalse(float_nest.passed)
         self.assertIn("nesting_depth_gt_2", float_nest.violations)
 
+        huge_grain = govern_vr_panel(1, "z0_hud", 10**400, 0.5, 0.0, 100.0)  # type: ignore[arg-type]
+        self.assertFalse(huge_grain.passed)
+        self.assertIn("grain_moire_shimmer", huge_grain.violations)
+
 
 if __name__ == "__main__":
     unittest.main()

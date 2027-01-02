@@ -71,7 +71,7 @@ class TestVrDiegeticGovernor(unittest.TestCase):
         )
 
     def test_card_tilt_guard(self) -> None:
-        for bad_tilt in (6.1, -6.1, float("nan"), float("inf"), True):
+        for bad_tilt in (6.1, -6.1, float("nan"), float("inf"), 10**400, True):
             with self.subTest(tilt=bad_tilt):
                 errs = vr.audit_vr_diegetic_microinteraction(
                     **_baseline(card_tilt_deg=bad_tilt)  # type: ignore[arg-type]

@@ -99,6 +99,7 @@ class TestSpatialSpringPanelAndChartComfortGovernor(unittest.TestCase):
             {"target_subtense_deg": -2.0},
             {"vram_mib": True},
             {"vram_mib": math.inf},
+            {"vram_mib": 10**400},
             {"vram_mib": -1.0},
             {"primary_hex": "#3C8527\n"},
             {"primary_hex": " #3C8527"},

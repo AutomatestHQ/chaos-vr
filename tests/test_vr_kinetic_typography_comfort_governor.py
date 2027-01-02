@@ -56,6 +56,7 @@ class TestVrKineticTypographyComfortGovernor(unittest.TestCase):
             {"depth_m": True},
             {"depth_m": math.nan},
             {"depth_m": math.inf},
+            {"depth_m": 10**400},
             {"depth_m": 2.51},
             {"velocity_mps": True},
             {"velocity_mps": math.nan},
