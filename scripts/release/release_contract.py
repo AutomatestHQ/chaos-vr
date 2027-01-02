@@ -552,11 +552,12 @@ def _atomic_symlink_swap(link_path: Path, target_dir: Path) -> None:
 
 def _read_text_nofollow_in_dir(dir_fd: int | None, dir_path: Path, filename: str) -> str:
     full_path = dir_path / filename
+    open_flags = os.O_RDONLY | _O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
     try:
         if dir_fd is not None:
-            fd = os.open(filename, os.O_RDONLY | _O_NOFOLLOW, dir_fd=dir_fd)
+            fd = os.open(filename, open_flags, dir_fd=dir_fd)
         else:
-            fd = os.open(str(full_path), os.O_RDONLY | _O_NOFOLLOW)
+            fd = os.open(str(full_path), open_flags)
     except OSError as exc:
         if exc.errno == errno.ELOOP:
             raise ValueError(f"Refusing symlink file: {full_path}") from exc
@@ -567,9 +568,12 @@ def _read_text_nofollow_in_dir(dir_fd: int | None, dir_path: Path, filename: str
             raise ValueError(f"Refusing non-regular file: {full_path}")
         if st.st_size > _MAX_TLS_TEXT_BYTES:
             raise ValueError(f"Refusing oversized TLS/token file: {full_path}")
-        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        with os.fdopen(fd, "rb") as fh:
             fd = -1
-            return fh.read(_MAX_TLS_TEXT_BYTES + 1)
+            raw = fh.read(_MAX_TLS_TEXT_BYTES + 1)
+        if len(raw) > _MAX_TLS_TEXT_BYTES:
+            raise ValueError(f"Refusing oversized TLS/token file: {full_path}")
+        return raw.decode("utf-8")
     finally:
         if fd >= 0:
             os.close(fd)
@@ -773,16 +777,16 @@ def upgrade_local_baker(
 
     service_status: dict[str, Any] = {"restarted": False}
     if restart_service:
-        user = os.environ.get("USER") or pwd.getpwuid(os.getuid()).pw_name
-        linger_proc = subprocess.run(
-            ["loginctl", "show-user", user, "-p", "Linger"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=15,
-        )
-        linger_ok = "Linger=yes" in (linger_proc.stdout or "")
         try:
+            user = os.environ.get("USER") or pwd.getpwuid(os.getuid()).pw_name
+            linger_proc = subprocess.run(
+                ["loginctl", "show-user", user, "-p", "Linger"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=15,
+            )
+            linger_ok = "Linger=yes" in (linger_proc.stdout or "")
             subprocess.run(["systemctl", "--user", "enable", "--", service_name], check=True, timeout=30)
             subprocess.run(["systemctl", "--user", "restart", "--", service_name], check=True, timeout=30)
             service_status = {"restarted": True, "service": service_name, "linger_yes": linger_ok}
@@ -793,15 +797,24 @@ def upgrade_local_baker(
                 )
         except (
             OSError,
+            KeyError,
             ValueError,
             http.client.HTTPException,
             urllib.error.URLError,
             subprocess.CalledProcessError,
             subprocess.TimeoutExpired,
         ) as exc:
+            if isinstance(exc, urllib.error.HTTPError):
+                try:
+                    exc.close()
+                except OSError:
+                    pass
             if prev_link_target is not None:
                 _atomic_symlink_swap(current_link, Path(prev_link_target))
-                subprocess.run(["systemctl", "--user", "restart", "--", service_name], check=False, timeout=30)
+                try:
+                    subprocess.run(["systemctl", "--user", "restart", "--", service_name], check=False, timeout=30)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
                 rollback_note = "rolled back current symlink"
             else:
                 rollback_note = "no previous current symlink to roll back"

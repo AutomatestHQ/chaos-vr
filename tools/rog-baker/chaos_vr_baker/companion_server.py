@@ -179,7 +179,8 @@ class DadCopilotSessionState:
         self._max_spl_dba = MAX_SPL_DBA
         self._rest_break_active = False
         self._rest_until_monotonic = 0.0
-        self._rest_duration_s = max(0.0, float(rest_duration_s))
+        rd = _safe_finite_float(rest_duration_s)
+        self._rest_duration_s = rd if (rd is not None and rd >= 0.0) else COPILOT_REST_DURATION_S
         self._clock = clock if callable(clock) else time.monotonic
         self._session_ended = False
         self._last_sequence = 0

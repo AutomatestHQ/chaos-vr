@@ -600,33 +600,80 @@ class ReleaseContractTest(unittest.TestCase):
                     self.assertIn("rolled back current symlink", str(ctx_http.exception))
                 self.assertEqual(Path(os.readlink(cur_link)), prev_dir)
 
-                # 3xx redirect MUST fail closed without forwarding X-ChaosVR-Token.
+                # loginctl OSError also rolls back chaos-vr-baker-current cleanly without masking failure.
+                with mock.patch.object(rc.subprocess, "run", side_effect=OSError("loginctl missing")):
+                    with self.assertRaises(RuntimeError) as ctx_lc:
+                        rc.upgrade_local_baker(
+                            bzip,
+                            opt_dir=opt_dir,
+                            force=True,
+                            restart_service=True,
+                            health_url=health_url,
+                            companion_tls_dir=cert_dir,
+                        )
+                    self.assertIn("rolled back current symlink", str(ctx_lc.exception))
+                self.assertEqual(Path(os.readlink(cur_link)), prev_dir)
+
+                # FIFO at leaf-cert.pem fails closed immediately (O_NONBLOCK) without hanging.
+                if hasattr(os, "mkfifo"):
+                    fifo_tls = root / "fifo-tls"
+                    fifo_tls.mkdir()
+                    os.mkfifo(fifo_tls / "leaf-cert.pem")
+                    with self.assertRaises(ValueError):
+                        rc._probe_companion_health(health_url, companion_tls_dir=fifo_tls)
+
+                # HTTPS 3xx redirect MUST fail closed without forwarding X-ChaosVR-Token to redirect target.
+                import ssl
                 from http.server import BaseHTTPRequestHandler, HTTPServer
+
+                target_hits: list[str] = []
+
+                class _SinkHandler(BaseHTTPRequestHandler):
+                    def do_GET(self) -> None:
+                        target_hits.append(self.headers.get("X-ChaosVR-Token", ""))
+                        self.send_response(200)
+                        self.end_headers()
+
+                    def log_message(self, format: str, *args: object) -> None:
+                        return
+
+                sink_srv = HTTPServer(("127.0.0.1", 0), _SinkHandler)
+                sink_port = sink_srv.server_address[1]
+                sink_th = threading.Thread(target=sink_srv.serve_forever, daemon=True)
+                sink_th.start()
 
                 class _RedirectHandler(BaseHTTPRequestHandler):
                     def do_GET(self) -> None:
                         self.send_response(302)
-                        self.send_header("Location", "http://127.0.0.1:1/steal")
+                        self.send_header("Location", f"http://127.0.0.1:{sink_port}/steal")
                         self.end_headers()
 
                     def log_message(self, format: str, *args: object) -> None:
                         return
 
                 redir_srv = HTTPServer(("127.0.0.1", 0), _RedirectHandler)
+                r_ssl = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                r_ssl.minimum_version = ssl.TLSVersion.TLSv1_3
+                r_ssl.load_cert_chain(certfile=str(cert_path), keyfile=str(_key_path))
+                redir_srv.socket = r_ssl.wrap_socket(redir_srv.socket, server_side=True)
                 r_th = threading.Thread(target=redir_srv.serve_forever, daemon=True)
                 r_th.start()
                 try:
                     with self.assertRaises(urllib.error.HTTPError) as redir_err:
                         rc._probe_companion_health(
-                            f"http://127.0.0.1:{redir_srv.server_address[1]}/api/v1/health",
+                            f"https://127.0.0.1:{redir_srv.server_address[1]}/api/v1/health",
                             companion_tls_dir=cert_dir,
                         )
                     with redir_err.exception as err_fp:
                         self.assertEqual(err_fp.code, 302)
+                    self.assertEqual(target_hits, [])
                 finally:
                     redir_srv.shutdown()
                     redir_srv.server_close()
                     r_th.join(timeout=5)
+                    sink_srv.shutdown()
+                    sink_srv.server_close()
+                    sink_th.join(timeout=5)
             finally:
                 srv.shutdown()
                 th.join(timeout=5)
