@@ -71,6 +71,17 @@ class TestCvr4Hardening(unittest.TestCase):
             "CC-BY-4.0 AND MIT",
         )
         self.assertEqual(
+            assert_spdx_permissive("(CC-BY-4.0)", allow_cc_by_4_notice=True),
+            "(CC-BY-4.0)",
+        )
+        self.assertEqual(
+            assert_spdx_permissive(
+                "CC-BY-4.0 AND LGPL-2.1-or-later",
+                allow_cc_by_4_notice=True,
+            ),
+            "CC-BY-4.0 AND LGPL-2.1-or-later",
+        )
+        self.assertEqual(
             assert_spdx_permissive(
                 "CC-BY-4.0 (non-defamatory commercial clause)",
                 allow_cc_by_4_notice=True,
@@ -82,7 +93,33 @@ class TestCvr4Hardening(unittest.TestCase):
             "CC-BY-4.0\uff0b",
             "CC-BY-4.0 +",
             "(CC-BY-4.0+)",
+            "(CC-BY-4.0)+",
+            "(CC-BY-4.0) +",
+            "(CC-BY-4.0) SA",
+            "(CC-BY-4.0) or later",
+            "CC-BY-4.0 (+)",
+            "CC-BY-4.0 (SA)",
+            "CC-BY-4.0 (ND)",
+            "CC-BY-4.0 (NC)",
+            "CC-BY-4.0 (or later)",
+            "CC-BY-4.0 - SA",
+            "CC-BY-4.0 / SA",
+            "CC-BY-4.0, +",
+            "CC-BY-4.0; SA",
+            "CC-BY-4.0 or/later",
+            "CC-BY-4.0 ShareAlike",
+            "CC-BY-4.0 NoDerivatives",
+            "CC-BY-4.0 (Attribution-ShareAlike)",
+            "CC-BY-4.0 (Attribution-NoDerivatives)",
+            "CC-BY-4.0 \ufe0f+",
+            "CC-BY-4.0 \ufe0fSA",
+            "CC-BY-4.0 \u034f+",
             "CC-BY-4.0 AND CC-BY-4.0+",
+            "CC-BY-4.0 OR CC-BYSA-4.0",
+            "CC-BY-4.0 OR CC-BYND-4.0",
+            "CC-BY-4.0 OR CC/BY/3.0",
+            "CC-BY-4.0 OR CC/BY/4.0+",
+            "CC-BY-4.0 AND CCBY3.0",
             "CC-BY-4.00",
             "CC-BY-4.0.1",
             "CC-BY-4.0-alpha",

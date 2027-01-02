@@ -71,11 +71,11 @@ _HEX_RGB_RE = re.compile(
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 _NON_LGPL_COPYLEFT_RE = re.compile(r"(?:agpl|sspl|gpl)")
 _STANDALONE_LGPL_RE = re.compile(r"(?<![a-z])lgpl(?=$|[^a-z]|v[0-9])")
-_CC_BY_ANY_RE = re.compile(r"(?<![a-z0-9])cc[\s._-]*by(?![a-z])")
 _CC_BY_40_EXACT_RE = re.compile(
     r"(?<![a-z0-9])cc[\s._-]*by[\s._-]*4\.0"
     r"(?=$|[\s),;])"
-    r"(?!\s*(?:\+|(?:sa|nc|nd|plus|or[\s._-]*later)(?=$|[^a-z0-9])))"
+    r"(?![\s),;/(\[\]:|._-]*"
+    r"(?:\+|(?:sa|nc|nd|plus|or[\s._/-]*later|share[\s._-]*alike|no[\s._-]*deriv(?:ative)?s?)(?=$|[^a-z0-9])))"
 )
 _NON_COMMERCIAL_RE = re.compile(r"(?<![a-z0-9])non[\s._-]*commercial(?![a-z])")
 _ESCAPE_SEQ_RE = re.compile(
@@ -87,6 +87,8 @@ _JSON_STRING_RE = re.compile(r'["\\]')
 _DEFAULT_BLOCKED_SPDX: tuple[str, ...] = (
     "noncommercial",
     "ccbync",
+    "sharealike",
+    "noderiv",
     "noassertion",
     "unverified",
     "proprietary",
@@ -245,9 +247,13 @@ def require_real_sequence(
 
 
 def deaccent_lower(text: str) -> str:
-    """NFKD-normalize, strip combining marks, and lowercase."""
+    """NFKD-normalize, strip combining/variation marks, and lowercase."""
     nfkd = unicodedata.normalize("NFKD", text)
-    return "".join(ch for ch in nfkd if not unicodedata.combining(ch)).lower()
+    return "".join(
+        ch
+        for ch in nfkd
+        if not unicodedata.combining(ch) and unicodedata.category(ch)[0] != "M"
+    ).lower()
 
 
 def fold_alnum(text: str) -> str:
@@ -279,12 +285,8 @@ def assert_spdx_permissive(
     if not allow_cc_by_4_notice:
         blocked.append("ccby")
     else:
-        cc_by_all = _CC_BY_ANY_RE.findall(deaccented)
-        if cc_by_all:
-            cc_by_40 = _CC_BY_40_EXACT_RE.findall(deaccented)
-            if len(cc_by_all) != len(cc_by_40):
-                raise ValueError(f"blocked_spdx:{lic}")
-        elif "ccby" in folded:
+        without_cc_by_40 = _CC_BY_40_EXACT_RE.sub(" 0 ", deaccented)
+        if "ccby" in _NON_ALNUM_RE.sub("", without_cc_by_40):
             raise ValueError(f"blocked_spdx:{lic}")
 
     for raw_tok in extra_blocked:

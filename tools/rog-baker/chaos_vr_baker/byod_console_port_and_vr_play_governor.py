@@ -104,20 +104,26 @@ def check_process_isolation_firewall(assets: Sequence[Mapping[str, Any]]) -> tup
             continue
 
         folded_path = deaccent_lower(norm_path).replace("\u3002", ".")
-        stripped_path = folded_path.rstrip(". /\\")
-        if not stripped_path:
+        trimmed_slashes = folded_path.lstrip("/\\")
+        if not trimmed_slashes:
             violations.append(f"invalid asset path at index {idx}")
             continue
-        segments = [seg for seg in re.split(r"[/\\]+", stripped_path) if seg]
-        if not segments:
+        raw_segments = re.split(r"[/\\]+", trimmed_slashes)
+        clean_segments: list[str] = []
+        path_invalid = False
+        for seg in raw_segments:
+            seg_stripped = seg.strip()
+            if not seg_stripped or not seg_stripped.strip(". "):
+                path_invalid = True
+                break
+            clean_segments.append(seg_stripped)
+        if path_invalid or not clean_segments:
             violations.append(f"invalid asset path at index {idx}")
             continue
 
         banned_ext: str | None = None
-        for seg in segments:
+        for seg in clean_segments:
             seg_clean = seg.rstrip(". ")
-            if not seg_clean:
-                continue
             parts = [p.strip() for p in seg_clean.split(".") if p.strip()]
             ext_tokens = parts if seg_clean.startswith(".") else parts[1:]
             for token in ext_tokens:
