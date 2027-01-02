@@ -76,9 +76,11 @@ class TestVmcSaveContinuityAndWidescreen(unittest.TestCase):
             with self.assertRaises(OSError):
                 inspect_psu_metadata(sub_dir, tmp, max_bytes=1024)
 
-            # Traversal rejected
+            # Traversal and non-string root rejected with ValueError
             with self.assertRaises(ValueError):
                 inspect_psu_metadata(os.path.join(tmp, "..", os.path.basename(outside_file)), tmp, max_bytes=1024)
+            with self.assertRaises(ValueError):
+                inspect_psu_metadata(ok_file, None, max_bytes=1024)  # type: ignore[arg-type]
 
     def test_three_way_sync_preserves_conflicts(self) -> None:
         plan = plan_three_way_save_sync(
@@ -89,8 +91,9 @@ class TestVmcSaveContinuityAndWidescreen(unittest.TestCase):
         self.assertEqual(plan["s1"]["action"], "KEEP_LOCAL")
         self.assertEqual(plan["s2"]["action"], "TAKE_REMOTE")
         self.assertEqual(plan["s3"]["action"], "PRESERVE_BOTH_CONFLICT")
-        with self.assertRaises(ValueError):
-            plan_three_way_save_sync({"../escape": "h0"}, {}, {})
+        for bad_key in ("../escape", ".", "   ", "slot\n1"):
+            with self.assertRaises(ValueError):
+                plan_three_way_save_sync({bad_key: "h0"}, {}, {})
 
     def test_widescreen_aspect_and_hud_disparity_solver(self) -> None:
         ntsc_16_9 = solve_widescreen_aspect_and_hud_disparity(640, 448, "16:9", base_disparity_deg=1.2)

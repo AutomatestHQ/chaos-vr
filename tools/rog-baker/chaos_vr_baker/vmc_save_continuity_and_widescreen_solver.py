@@ -97,6 +97,10 @@ def inspect_psu_metadata(path: str, allowed_root: str, max_bytes: int = MAX_PSU_
     """Read-only .psu/.ps2 metadata reader with component-wise O_NOFOLLOW, realpath containment & byte cap."""
     if not _is_strict_int(max_bytes) or max_bytes <= 0 or max_bytes > MAX_PSU_BYTES:
         raise ValueError(f"max_bytes must be in 1..{MAX_PSU_BYTES}, got {max_bytes!r}")
+    if not isinstance(allowed_root, str) or not allowed_root or "\x00" in allowed_root:
+        raise ValueError("allowed_root must be a non-empty string without NUL bytes")
+    if not isinstance(path, str) or not path or "\x00" in path:
+        raise ValueError("path must be a non-empty string without NUL bytes")
 
     root_real = os.path.realpath(allowed_root)
     if not os.path.isdir(root_real):
@@ -149,7 +153,15 @@ def plan_three_way_save_sync(
         if not isinstance(mapping, Mapping):
             raise TypeError(f"{name} must be a mapping")
         for k, v in mapping.items():
-            if not isinstance(k, str) or not k or "/" in k or "\\" in k or ".." in k or "\x00" in k:
+            if (
+                not isinstance(k, str)
+                or not k.strip()
+                or k == "."
+                or "/" in k
+                or "\\" in k
+                or ".." in k
+                or any(ord(ch) < 32 or ord(ch) == 127 for ch in k)
+            ):
                 raise ValueError(f"unsafe save slot key in {name}: {k!r}")
             if not isinstance(v, str):
                 raise ValueError(f"save slot digest must be str in {name}[{k!r}]")

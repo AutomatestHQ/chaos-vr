@@ -145,7 +145,7 @@ def pack_ds2_0x73_report(
             raise ValueError(f"unknown DS2 button: {btn!r}")
         active.add(btn)
 
-    triggers: Mapping[str, float] = analog_triggers or {}
+    triggers: Mapping[str, float] = {} if analog_triggers is None else analog_triggers
     if not isinstance(triggers, Mapping):
         raise ValueError("analog_triggers must be a mapping")
     for name in ("L2", "R2"):

@@ -40,6 +40,8 @@ class TestVrDory2LoopGovernor(unittest.TestCase):
             {"palette_hex": "#" + bytes((0x00, 0x55, 0x96)).hex()},
             {"palette_hex": " #3C8527 "},
             {"render_time_ms": 10.5},  # K=1 (1.0 ms) exceeds remaining 0.611 ms headroom at 90 Hz
+            {"loop_step_ms": {1: 5.0, 2: 3.0, 3: 2.0, 4: 1.0}},
+            {"loop_step_ms": {True: 1.0, 2: 2.0, 3: 3.0, 4: 4.0}},
         ):
             kw = {"refresh_hz": 90, "render_time_ms": 6.0, "loop_step_ms": steps, "rog_vram_mib": 3418}
             kw.update(bad)

@@ -68,12 +68,16 @@ def schedule_vr_companion_loops(
         raise ValueError(f"Invalid render_time_ms: {render_time_ms}")
     if not isinstance(loop_step_ms, Mapping):
         raise ValueError("loop_step_ms must be a mapping for K in {1, 2, 3, 4}")
+    if any(isinstance(key, bool) for key in loop_step_ms.keys()):
+        raise ValueError("loop_step_ms keys must be strict integers (bool keys forbidden)")
 
     validated_steps: dict[int, float] = {}
     for k in (1, 2, 3, 4):
         if k not in loop_step_ms or not _is_finite_real(loop_step_ms[k]) or float(loop_step_ms[k]) <= 0.0:
             raise ValueError(f"loop_step_ms[{k}] must be a positive finite real number")
         validated_steps[k] = float(loop_step_ms[k])
+    if not (validated_steps[1] <= validated_steps[2] <= validated_steps[3] <= validated_steps[4]):
+        raise ValueError("loop_step_ms must be monotonically non-decreasing across K in {1, 2, 3, 4}")
 
     frame_budget_ms = 1000.0 / float(refresh_hz)
     headroom_ms = frame_budget_ms - float(render_time_ms)

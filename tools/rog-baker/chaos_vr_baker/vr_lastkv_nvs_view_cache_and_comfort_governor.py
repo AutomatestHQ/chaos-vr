@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
 from typing import Any
 
 ROG_VRAM_LIMIT_MIB = 4740
@@ -15,7 +16,7 @@ ALLOWED_SUPERVISION = frozenset({"l1_ssim_edge", "charbonnier_fft"})
 BLOCKED_SOURCES = ("dl3dv", "objaverse_unfiltered", "imagenet_vgg19", "vgg19")
 _BLOCKED_NORMALIZED_TOKENS = ("dl3dv", "objaverse", "imagenetvgg19", "vgg19")
 VALID_QUEST3_HZ = frozenset({72, 90, 120})
-_EVASION_RE = re.compile(r"[\s\-_.\u200b\u200c\u200d\ufeff]+")
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 
 
 def _is_strict_int(value: object) -> bool:
@@ -27,7 +28,9 @@ def _is_finite_real(value: object) -> bool:
 
 
 def _normalize_provenance_token(raw: str) -> str:
-    return _EVASION_RE.sub("", raw.lower())
+    decomposed = unicodedata.normalize("NFKD", raw)
+    stripped = "".join(ch for ch in decomposed if unicodedata.combining(ch) == 0)
+    return _NON_ALNUM_RE.sub("", stripped.lower())
 
 
 def plan_vr_nvs_view_cache(
@@ -104,8 +107,8 @@ def plan_vr_nvs_view_cache(
     # BF16 K+V = 4 bytes * hidden_dim per token per layer
     bytes_per_view_layer = tokens_per_view * hidden_dim * 4
     full_24l_mib = (context_views * num_layers * bytes_per_view_layer) / (1024.0 * 1024.0)
-    # Context views stored in 1 donor layer; transient tail preview overwritten in place
-    shared_1l_mib = ((context_views + max(1, min(1, target_preview_views))) * donor_layers * bytes_per_view_layer) / (
+    # Context views stored in 1 donor layer; transient tail preview overwritten in place (0 when no preview)
+    shared_1l_mib = ((context_views + min(1, target_preview_views)) * donor_layers * bytes_per_view_layer) / (
         1024.0 * 1024.0
     )
     total_rog_mib_exact = float(weights_mib) + shared_1l_mib + 380.0

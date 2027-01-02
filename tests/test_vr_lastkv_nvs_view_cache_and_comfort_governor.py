@@ -33,14 +33,31 @@ class TestVrLastKvNvsGovernor(unittest.TestCase):
         self.assertFalse(res["ok"])
         self.assertEqual(len(res["reasons"]), 2)
 
-        evasion = cvr.plan_vr_nvs_view_cache(
-            context_views=16,
-            target_preview_views=4,
-            supervision_loss="vgg-19",
-            dataset_source="LastKV-NVS-Obja\u200bverse",
-        )
-        self.assertFalse(evasion["ok"])
-        self.assertEqual(len(evasion["reasons"]), 2)
+        for evasive_ds in (
+            "LastKV-NVS-Obja\u200bverse",
+            "\uff24\uff2c\uff13\uff24\uff36-10K",
+            "d\u0301l3dv_10k",
+            "\u00f3bjaverse",
+            "obja\u00adverse",
+            "dl3\u2060dv",
+            "dl/3dv",
+            "obja/verse",
+        ):
+            evasion = cvr.plan_vr_nvs_view_cache(
+                context_views=16,
+                target_preview_views=4,
+                supervision_loss="vgg-19",
+                dataset_source=evasive_ds,
+            )
+            self.assertFalse(evasion["ok"], msg=evasive_ds)
+            self.assertEqual(len(evasion["reasons"]), 2, msg=evasive_ds)
+
+    def test_zero_preview_views_does_not_overallocate_transient_slot(self) -> None:
+        res0 = cvr.plan_vr_nvs_view_cache(context_views=16, target_preview_views=0)
+        res1 = cvr.plan_vr_nvs_view_cache(context_views=16, target_preview_views=1)
+        self.assertTrue(res0["ok"])
+        self.assertEqual(res0["shared_1l_kv_mib"], 192.0)
+        self.assertEqual(res1["shared_1l_kv_mib"], 204.0)
 
     def test_blocks_comfort_and_coppa_violations(self) -> None:
         res = cvr.plan_vr_nvs_view_cache(

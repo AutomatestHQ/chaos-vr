@@ -62,6 +62,9 @@ class TestCanonicalVrControllerAndPollReplay(unittest.TestCase):
             pack_ds2_0x73_report(0, "CROSS", 0.0, 0.0, 0.0, 0.0)
         with self.assertRaises(ValueError):
             pack_ds2_0x73_report(0, {"NONEXISTENT"}, 0.0, 0.0, 0.0, 0.0)
+        for bad_triggers in ([], "", 0, False):
+            with self.assertRaises(ValueError):
+                pack_ds2_0x73_report(0, set(), 0.0, 0.0, 0.0, 0.0, analog_triggers=bad_triggers)  # type: ignore[arg-type]
 
     def test_back_navigation_dedup_and_exit_toast(self) -> None:
         nav = ChaosVrBackNavigationEngine()

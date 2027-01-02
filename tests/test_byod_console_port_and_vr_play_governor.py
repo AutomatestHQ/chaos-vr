@@ -84,8 +84,16 @@ class TestByodConsolePortGovernor(unittest.TestCase):
             self.assertTrue(ok, msg=errs)
         ok, _ = verify_byod_serial_and_dual_crc("XXXX-00000", "BAD", "123")
         self.assertFalse(ok)
-        ok_nl, _ = verify_byod_serial_and_dual_crc("SLUS-20312\nEVIL", "DEADBEEF", "12345678")
-        self.assertFalse(ok_nl)
+        for bad_serial, bad_c1, bad_c2 in (
+            ("SLUS-20312\nEVIL", "DEADBEEF", "12345678"),
+            ("SLUS-20312\n", "DEADBEEF", "12345678"),
+            ("SLUS-20312", "DEADBEEF\r\n", "12345678"),
+            ("SLUS-20312", "DEADBEEF", " 12345678\t"),
+            ("SLUS-\u0662\u0660\u0663\u0661\u0662", "DEADBEEF", "12345678"),
+            ("SLUS-\uff12\uff10\uff13\uff11\uff12", "DEADBEEF", "12345678"),
+        ):
+            ok_bad, _ = verify_byod_serial_and_dual_crc(bad_serial, bad_c1, bad_c2)
+            self.assertFalse(ok_bad, msg=(bad_serial, bad_c1, bad_c2))
 
     def test_firewall_blocks_binary_extensions_and_copyleft(self) -> None:
         errs = check_process_isolation_firewall([
@@ -103,8 +111,25 @@ class TestByodConsolePortGovernor(unittest.TestCase):
             {"path": "x.py", "spdx": "MIT OR GPL-3.0-or-later"},
             {"path": "y.tm2", "spdx": "MIT"},
             {"path": "z.iso\x00.txt", "spdx": "MIT"},
+            {"path": "a.iso.gz", "spdx": "MIT"},
+            {"path": "scph10000.bios.zip", "spdx": "MIT"},
+            {"path": "dump.chd.bak", "spdx": "MIT"},
+            {"path": "game.iso:Zone.Identifier", "spdx": "MIT"},
+            {"path": "", "spdx": "MIT"},
+            {"path": "c1.py", "spdx": "GPLv3"},
+            {"path": "c2.py", "spdx": "AGPLv3"},
+            {"path": "c3.py", "spdx": "GPL-2.0-or-later"},
+            {"path": "c4.py", "spdx": "GPL_3.0"},
+            {"path": "c5.py", "spdx": "GPL 3.0"},
+            {"path": "c6.py", "spdx": ""},
+            {"path": ".iso", "spdx": "MIT"},
         ])
-        self.assertEqual(len(compound), 3)
+        self.assertEqual(len(compound), 15)
+        # LGPL-2.1+ remains permitted (distinct from GPL/AGPL)
+        self.assertEqual(
+            check_process_isolation_firewall([{"path": "ffmpeg_bridge.py", "spdx": "LGPL-2.1-or-later"}]),
+            (),
+        )
 
     def test_comfort_and_legacy_blue_violations(self) -> None:
         res = evaluate_vr_play_governor(_base_spec(

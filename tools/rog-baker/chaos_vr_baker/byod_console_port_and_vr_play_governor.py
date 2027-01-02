@@ -28,15 +28,17 @@ VOXEL_EMERALD_PALETTE = {
 FORBIDDEN_LEGACY_BLUE = "#" + "005596"
 
 SERIAL_RE = re.compile(
-    r"\A(?:SLUS|SCUS|SLES|SCES|SLPS)[-_]\d{3}\.\d{2}\Z|\A(?:SLUS|SCUS|SLES|SCES|SLPS)[-_]\d{5}\Z"
+    r"\A(?:SLUS|SCUS|SLES|SCES|SLPS)[-_][0-9]{3}\.[0-9]{2}\Z|\A(?:SLUS|SCUS|SLES|SCES|SLPS)[-_][0-9]{5}\Z"
 )
 CRC32_HEX_RE = re.compile(r"\A[0-9A-Fa-f]{8}\Z")
 
 BANNED_ASSET_EXTS = frozenset({
     ".iso", ".elf", ".irx", ".chd", ".cso", ".zso", ".bios", ".bin", ".rom", ".tm2", ".vag", ".afs",
 })
-BANNED_SPDX_PREFIXES = ("GPL-3.0", "AGPL-3.0")
-_BANNED_SPDX_RE = re.compile(r"(?:^|[^A-Z0-9])A?GPL-3\.0(?:[^A-Z0-9]|$)")
+BANNED_SPDX_PREFIXES = ("GPL-3.0", "AGPL-3.0", "GPL-2.0", "GPLV", "AGPLV")
+_BANNED_SPDX_RE = re.compile(
+    r"(?:^|[^A-Z0-9])A?GPL(?:[-_\s]*V?[0-9]+(?:\.[0-9]+)?|(?:[^A-Z0-9]|$))"
+)
 
 VALID_MODES = frozenset({
     "BYOD_STATIC_RECOMP_ROG_RELAY",
@@ -63,11 +65,11 @@ class VrGovernorResult:
 def verify_byod_serial_and_dual_crc(serial: str, crc32_std: str, crc_pnach: str) -> tuple[bool, tuple[str, ...]]:
     """Verify PlayStation disc serial (SLUS/SCUS/SLES/SCES/SLPS) and dual CRC-32 hashes."""
     violations: list[str] = []
-    if not isinstance(serial, str) or not SERIAL_RE.match(serial.strip().upper()):
+    if not isinstance(serial, str) or not SERIAL_RE.match(serial.upper()):
         violations.append(f"invalid PlayStation serial: {serial}")
-    if not isinstance(crc32_std, str) or not CRC32_HEX_RE.match(crc32_std.strip()):
+    if not isinstance(crc32_std, str) or not CRC32_HEX_RE.match(crc32_std):
         violations.append(f"invalid crc32_std hex8: {crc32_std}")
-    if not isinstance(crc_pnach, str) or not CRC32_HEX_RE.match(crc_pnach.strip()):
+    if not isinstance(crc_pnach, str) or not CRC32_HEX_RE.match(crc_pnach):
         violations.append(f"invalid crc_pnach hex8: {crc_pnach}")
     return (not violations, tuple(violations))
 
@@ -84,18 +86,28 @@ def check_process_isolation_firewall(assets: Sequence[Mapping[str, Any]]) -> tup
             continue
         raw_path = asset.get("path", "")
         raw_spdx = asset.get("spdx", "")
-        if not isinstance(raw_path, str) or "\x00" in raw_path:
+        if not isinstance(raw_path, str) or not raw_path.strip() or any(ord(c) < 32 or ord(c) == 127 for c in raw_path):
             violations.append(f"invalid asset path at index {idx}")
             continue
         path = raw_path.strip()
-        spdx = raw_spdx.strip() if isinstance(raw_spdx, str) else ""
-        if not isinstance(raw_spdx, str):
-            violations.append(f"invalid spdx type for asset: {path}")
-        low = path.rstrip(". /\\").lower()
-        for ext in BANNED_ASSET_EXTS:
-            if low.endswith(ext):
+        if any(ch in path for ch in (":", "?", "#")):
+            violations.append(f"forbidden stream/query/fragment qualifier in asset path: {path}")
+            continue
+        if not isinstance(raw_spdx, str) or not raw_spdx.strip():
+            violations.append(f"missing or invalid spdx for asset: {path}")
+            spdx = ""
+        else:
+            spdx = raw_spdx.strip()
+
+        basename = re.split(r"[/\\]", path.rstrip(". /\\"))[-1].lower()
+        parts = [p for p in basename.split(".") if p]
+        ext_tokens = parts if basename.startswith(".") else parts[1:]
+        for token in ext_tokens:
+            ext = f".{token}"
+            if ext in BANNED_ASSET_EXTS:
                 violations.append(f"forbidden copyrighted/binary asset ({ext}): {path}")
                 break
+
         spdx_up = spdx.upper()
         if spdx_up and (
             any(spdx_up.startswith(p) for p in BANNED_SPDX_PREFIXES)
