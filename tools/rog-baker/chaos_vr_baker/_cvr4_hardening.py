@@ -72,7 +72,11 @@ _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 _NON_LGPL_COPYLEFT_RE = re.compile(r"(?:agpl|sspl|gpl)")
 _STANDALONE_LGPL_RE = re.compile(r"(?<![a-z])lgpl(?=$|[^a-z]|v[0-9])")
 _CC_BY_ANY_RE = re.compile(r"(?<![a-z0-9])cc[\s._-]*by(?![a-z])")
-_CC_BY_40_EXACT_RE = re.compile(r"(?<![a-z0-9])cc[\s._-]*by[\s._-]*4\.0(?![0-9a-z.-])")
+_CC_BY_40_EXACT_RE = re.compile(
+    r"(?<![a-z0-9])cc[\s._-]*by[\s._-]*4\.0"
+    r"(?=$|[\s),;])"
+    r"(?!\s*(?:\+|(?:sa|nc|nd|plus|or[\s._-]*later)(?=$|[^a-z0-9])))"
+)
 _NON_COMMERCIAL_RE = re.compile(r"(?<![a-z0-9])non[\s._-]*commercial(?![a-z])")
 _ESCAPE_SEQ_RE = re.compile(
     r"\\U([0-9A-Fa-f]{8})|\\u([0-9A-Fa-f]{4})|\\x([0-9A-Fa-f]{2})"
