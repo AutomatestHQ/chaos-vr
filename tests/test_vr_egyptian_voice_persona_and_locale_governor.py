@@ -85,6 +85,9 @@ class TestVrEgyptianVoicePersonaAndLocaleGovernor(unittest.TestCase):
             persona_tag("   ", "arz")
         with self.assertRaises(ValueError):
             persona_tag(12, "arz")  # type: ignore[arg-type]
+        for bad_locale in ("", "   ", "ar", "fr-fr"):
+            with self.assertRaises(ValueError):
+                persona_tag("tutor_nile", bad_locale)
 
     def test_split_harakat_safe_preserves_diacritics_and_dagger_alif(self) -> None:
         # Includes shadda+fatha (U+0651, U+064E), kasra (U+0650), sukun (U+0652), dagger alif (U+0670).
@@ -101,6 +104,11 @@ class TestVrEgyptianVoicePersonaAndLocaleGovernor(unittest.TestCase):
         dense = "\u0628\u0651\u064e\u0670"
         self.assertEqual(split_harakat_safe(dense, 2), [dense])
         self.assertEqual(split_harakat_safe("", 5), [])
+
+        # Arabic ligature/joiner preservation: ZWJ (U+200D), ZWNJ (U+200C), tatweel (U+0640).
+        self.assertEqual(split_harakat_safe("\u0645\u200d\u0628", 1), ["\u0645\u200d", "\u0628"])
+        self.assertEqual(split_harakat_safe("\u0645\u200c\u0628", 1), ["\u0645\u200c", "\u0628"])
+        self.assertEqual(split_harakat_safe("\u0628\u0640\u064e", 1), ["\u0628\u0640\u064e"])
 
         with self.assertRaises(ValueError):
             split_harakat_safe("abc", 0)
@@ -158,6 +166,21 @@ class TestVrEgyptianVoicePersonaAndLocaleGovernor(unittest.TestCase):
             "invalid_accent_hex",
         ):
             self.assertIn(expected, joined)
+
+    def test_evaluate_frame_rejects_accent_hex_whitespace(self) -> None:
+        res = evaluate_spatial_voice_persona_frame(
+            locale="arz",
+            peak_vram_mib=1024,
+            sample_rate_hz=48000,
+            refresh_hz=90,
+            chunk_duration_ms=40.0,
+            audio_dba=70.0,
+            audio_dbtp=-2.0,
+            pulse_hz=1.0,
+            accent_hex=" #3C8527 \n",
+        )
+        self.assertFalse(res["ok"])
+        self.assertTrue(any(v.startswith("invalid_accent_hex:") for v in res["violations"]))  # type: ignore[arg-type]
 
     def test_evaluate_frame_rejects_bool_fields(self) -> None:
         res = evaluate_spatial_voice_persona_frame(

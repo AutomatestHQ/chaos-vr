@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Sequence
+from collections.abc import Sequence
 
 ALLOWED_REFRESH_HZ = frozenset({72, 90, 120})
 MAX_SATURATION_PCT = 5.0
@@ -75,6 +75,10 @@ def evaluate_neural_diagnostics(
     snapshot: NeuralDiagnosticSnapshot,
 ) -> tuple[float, float, list[str]]:
     """Evaluate activation saturation and log10 update-to-parameter ratio."""
+    if not isinstance(snapshot.activations, Sequence) or isinstance(
+        snapshot.activations, (str, bytes, bytearray)
+    ):
+        raise ValueError("activations must be a non-string sequence")
     if not snapshot.activations:
         raise ValueError("activations must be non-empty")
     for idx, value in enumerate(snapshot.activations):
@@ -89,18 +93,19 @@ def evaluate_neural_diagnostics(
         raise ValueError("param_std must be a positive finite real number (not bool)")
 
     saturated = sum(1 for x in snapshot.activations if abs(float(x)) > SATURATION_ABS_THRESHOLD)
-    saturation_pct = round((saturated / len(snapshot.activations)) * 100.0, 2)
-    log10_ud = round(
-        math.log10((float(snapshot.lr) * float(snapshot.grad_std)) / float(snapshot.param_std)),
-        4,
+    raw_sat_pct = (saturated / len(snapshot.activations)) * 100.0
+    raw_log10_ud = (
+        math.log10(float(snapshot.lr))
+        + math.log10(float(snapshot.grad_std))
+        - math.log10(float(snapshot.param_std))
     )
 
     violations: list[str] = []
-    if saturation_pct > MAX_SATURATION_PCT:
-        violations.append(f"activation_saturation_exceeded:{saturation_pct:.2f}pct")
-    if log10_ud < LOG10_UD_MIN or log10_ud > LOG10_UD_MAX:
-        violations.append(f"log10_ud_out_of_band:{log10_ud:.3f}")
-    return saturation_pct, log10_ud, violations
+    if raw_sat_pct > MAX_SATURATION_PCT:
+        violations.append(f"activation_saturation_exceeded:{raw_sat_pct:.4f}pct")
+    if raw_log10_ud < LOG10_UD_MIN or raw_log10_ud > LOG10_UD_MAX:
+        violations.append(f"log10_ud_out_of_band:{raw_log10_ud:.5f}")
+    return round(raw_sat_pct, 2), round(raw_log10_ud, 4), violations
 
 
 def evaluate_spatial_comfort(pose: SpatialComfortPose) -> tuple[bool, list[str]]:
@@ -135,11 +140,11 @@ def evaluate_spatial_comfort(pose: SpatialComfortPose) -> tuple[bool, list[str]]
     else:
         turn_rate = float(pose.turn_rate_deg_s)
         if turn_rate < 0.0:
-            violations.append(f"turn_rate_hard_reject:negative:{turn_rate:.2f}")
+            violations.append(f"turn_rate_hard_reject:negative:{turn_rate:.3f}")
         else:
             vignette_required = turn_rate >= VIGNETTE_ONSET_DEG_S
             if turn_rate > HARD_MAX_TURN_DEG_S:
-                violations.append(f"turn_rate_hard_reject:{turn_rate:.2f}")
+                violations.append(f"turn_rate_hard_reject:{turn_rate:.3f}")
             elif vignette_required and not (vignette_flag_valid and pose.vignette_enabled):
                 violations.append(f"comfort_vignette_required_at_deg_s:{turn_rate:.2f}")
 

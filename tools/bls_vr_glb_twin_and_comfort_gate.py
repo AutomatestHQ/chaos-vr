@@ -15,6 +15,7 @@ import json
 import math
 import re
 import struct
+import unicodedata
 from typing import Any
 
 MAX_GLTF_JSON_DEPTH = 32
@@ -108,6 +109,8 @@ _SINGLE_CHAR_VISEME_MAP: dict[str, str] = {
     "\u0639": "Ah",  # ع
     "\u0649": "Ah",  # ى
     "\u064e": "Ah",  # fatha
+    "\u064b": "Ah",  # fathatan
+    "\u0670": "Ah",  # dagger alif
     "e": "Eh",
     "\u0629": "Eh",  # ة
     "i": "Ee",
@@ -115,8 +118,10 @@ _SINGLE_CHAR_VISEME_MAP: dict[str, str] = {
     "\u064a": "Ee",  # ي
     "\u0626": "Ee",  # ئ
     "\u0650": "Ee",  # kasra
+    "\u064d": "Ee",  # kasratan
     "o": "Oh",
     "\u064f": "Oh",  # damma
+    "\u064c": "Oh",  # dammatan
 }
 
 
@@ -128,38 +133,77 @@ def _is_finite_real(value: object) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
+def _reject_nonfinite(token: str) -> None:
+    raise ValueError(f"GLTF_JSON_NONFINITE: {token}")
+
+
+def _has_nonfinite_float(obj: Any) -> bool:
+    seen_ids: set[int] = set()
+    stack: list[Any] = [obj]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, float):
+            if not math.isfinite(node):
+                return True
+            continue
+        if not isinstance(node, (dict, list)):
+            continue
+        nid = id(node)
+        if nid in seen_ids:
+            continue
+        seen_ids.add(nid)
+        if isinstance(node, dict):
+            stack.extend(node.values())
+        else:
+            stack.extend(node)
+    return False
+
+
 def _json_depth(obj: Any) -> int:
-    """Iteratively compute nesting depth matching Issue #186 semantics.
+    """Iteratively compute nesting depth matching Issue #186 semantics (memoized DP).
 
     {} -> 0, [] -> 0, {"asset": {"version": "2.0"}} -> 2, 36 nested dicts -> 36.
     """
     if not isinstance(obj, (dict, list)) or len(obj) == 0:
         return 0
 
-    max_depth = 0
     active: set[int] = set()
-    stack: list[tuple[Any, int, bool]] = [(obj, 0, False)]
+    memo: dict[int, int] = {}
+    stack: list[tuple[Any, bool]] = [(obj, False)]
 
     while stack:
-        node, cur_depth, exiting = stack.pop()
+        node, exiting = stack.pop()
         node_id = id(node)
         if exiting:
             active.discard(node_id)
+            children = node.values() if isinstance(node, dict) else node
+            max_child = 0
+            for child in children:
+                if isinstance(child, (dict, list)) and len(child) > 0:
+                    cd = memo[id(child)]
+                    if cd > max_child:
+                        max_child = cd
+            memo[node_id] = 1 + max_child
+            continue
+        if node_id in memo:
             continue
         if node_id in active:
             raise ValueError("GLTF_JSON_CYCLE: cyclic container reference")
         active.add(node_id)
-        stack.append((node, cur_depth, True))
+        stack.append((node, True))
 
+        pushed: set[int] = set()
         children = node.values() if isinstance(node, dict) else node
-        next_depth = cur_depth + 1
-        if next_depth > max_depth:
-            max_depth = next_depth
         for child in children:
             if isinstance(child, (dict, list)) and len(child) > 0:
-                stack.append((child, next_depth, False))
+                cid = id(child)
+                if cid in active:
+                    raise ValueError("GLTF_JSON_CYCLE: cyclic container reference")
+                if cid not in memo and cid not in pushed:
+                    pushed.add(cid)
+                    stack.append((child, False))
 
-    return max_depth
+    return memo[id(obj)]
 
 
 def _extract_glb_json_chunk(glb_bytes: bytes, *, max_json_bytes: int = MAX_GLTF_JSON_BYTES) -> bytes:
@@ -188,7 +232,13 @@ def _extract_glb_json_chunk(glb_bytes: bytes, *, max_json_bytes: int = MAX_GLTF_
         raise ValueError(f"GLB_JSON_CHUNK_OUT_OF_BOUNDS: {offset} > {total_length}")
 
     json_bytes = glb_bytes[GLB_HEADER_BYTES + GLB_CHUNK_HEADER_BYTES : offset]
+    last_brace = json_bytes.rfind(b"}")
+    if last_brace != -1:
+        trailing_pad = json_bytes[last_brace + 1 :]
+        if any(b != 0x20 for b in trailing_pad):
+            raise ValueError("GLB_JSON_INVALID_PADDING: trailing JSON chunk bytes must be 0x20 spaces")
 
+    bin_seen = False
     while offset < total_length:
         if total_length - offset < GLB_CHUNK_HEADER_BYTES:
             raise ValueError("GLB_TRAILING_GARBAGE: truncated trailing chunk header")
@@ -196,8 +246,11 @@ def _extract_glb_json_chunk(glb_bytes: bytes, *, max_json_bytes: int = MAX_GLTF_
         offset += GLB_CHUNK_HEADER_BYTES
         if c_type != GLB_CHUNK_TYPE_BIN:
             raise ValueError(f"GLB_UNEXPECTED_CHUNK_TYPE: 0x{c_type:08X}")
+        if bin_seen:
+            raise ValueError("GLB_MULTIPLE_BIN_CHUNKS: glTF 2.0 allows at most one BIN chunk")
         if c_len % 4 != 0 or offset + c_len > total_length:
             raise ValueError(f"GLB_BIN_CHUNK_OUT_OF_BOUNDS: offset={offset} len={c_len}")
+        bin_seen = True
         offset += c_len
 
     return json_bytes
@@ -260,8 +313,8 @@ def _scan_json_depth(raw_json: str, *, max_bytes: int = MAX_GLTF_JSON_BYTES) -> 
     return max_seen
 
 
-def _inspect_gltf_depth(gltf_header: Any) -> tuple[int, bool, str | None]:
-    """Safely measure glTF/GLB depth across dict/list/str/bytes inputs without recursion."""
+def _inspect_gltf_header(gltf_header: Any) -> tuple[int, bool, dict[str, Any] | None, str | None]:
+    """Safely inspect glTF/GLB depth and root object across dict/str/bytes without recursion."""
     try:
         if isinstance(gltf_header, (bytes, bytearray, memoryview)):
             raw_bytes = bytes(gltf_header)
@@ -270,33 +323,47 @@ def _inspect_gltf_depth(gltf_header: Any) -> tuple[int, bool, str | None]:
                 text = json_bytes.decode("utf-8")
             else:
                 if len(raw_bytes) > MAX_GLTF_JSON_BYTES:
-                    return 0, False, f"GLTF_JSON_TOO_LARGE: {len(raw_bytes)} > {MAX_GLTF_JSON_BYTES}"
+                    return 0, False, None, f"GLTF_JSON_TOO_LARGE: {len(raw_bytes)} > {MAX_GLTF_JSON_BYTES}"
                 text = raw_bytes.decode("utf-8")
             lexer_depth = _scan_json_depth(text)
-            if lexer_depth > MAX_GLTF_JSON_DEPTH + 1:
-                return lexer_depth, False, f"GLTF_DEPTH_EXCEEDED: {lexer_depth} > {MAX_GLTF_JSON_DEPTH}"
-            parsed = json.loads(text)
+            if lexer_depth > MAX_GLTF_JSON_DEPTH:
+                return lexer_depth, False, None, f"GLTF_DEPTH_EXCEEDED: {lexer_depth} > {MAX_GLTF_JSON_DEPTH}"
+            parsed = json.loads(text, parse_constant=_reject_nonfinite)
             depth = _json_depth(parsed)
         elif isinstance(gltf_header, str):
             lexer_depth = _scan_json_depth(gltf_header)
-            if lexer_depth > MAX_GLTF_JSON_DEPTH + 1:
-                return lexer_depth, False, f"GLTF_DEPTH_EXCEEDED: {lexer_depth} > {MAX_GLTF_JSON_DEPTH}"
-            parsed = json.loads(gltf_header)
+            if lexer_depth > MAX_GLTF_JSON_DEPTH:
+                return lexer_depth, False, None, f"GLTF_DEPTH_EXCEEDED: {lexer_depth} > {MAX_GLTF_JSON_DEPTH}"
+            parsed = json.loads(gltf_header, parse_constant=_reject_nonfinite)
             depth = _json_depth(parsed)
-        elif isinstance(gltf_header, (dict, list)):
+        elif isinstance(gltf_header, dict):
             depth = _json_depth(gltf_header)
+            parsed = gltf_header
+            if _has_nonfinite_float(parsed):
+                return depth, False, None, "GLTF_JSON_NONFINITE: non-finite float in dict"
+        elif isinstance(gltf_header, list):
+            depth = _json_depth(gltf_header)
+            return depth, False, None, "GLTF_ROOT_NOT_OBJECT: list"
         else:
-            return 0, False, f"GLTF_INVALID_TYPE: {type(gltf_header).__name__}"
+            return 0, False, None, f"GLTF_INVALID_TYPE: {type(gltf_header).__name__}"
     except UnicodeDecodeError as exc:
-        return 0, False, f"GLTF_JSON_BAD_UTF8: {exc}"
+        return 0, False, None, f"GLTF_JSON_BAD_UTF8: {exc}"
     except json.JSONDecodeError as exc:
-        return 0, False, f"GLTF_JSON_PARSE_ERROR: {exc.msg}"
+        return 0, False, None, f"GLTF_JSON_PARSE_ERROR: {exc.msg}"
     except ValueError as exc:
-        return 0, False, str(exc)
+        return 0, False, None, str(exc)
 
+    if not isinstance(parsed, dict):
+        return depth, False, None, f"GLTF_ROOT_NOT_OBJECT: {type(parsed).__name__}"
     if depth > MAX_GLTF_JSON_DEPTH:
-        return depth, False, f"GLTF_DEPTH_EXCEEDED: {depth} > {MAX_GLTF_JSON_DEPTH}"
-    return depth, True, None
+        return depth, False, None, f"GLTF_DEPTH_EXCEEDED: {depth} > {MAX_GLTF_JSON_DEPTH}"
+    return depth, True, parsed, None
+
+
+def _inspect_gltf_depth(gltf_header: Any) -> tuple[int, bool, str | None]:
+    """Safely measure glTF/GLB depth across dict/list/str/bytes inputs without recursion."""
+    depth, depth_ok, _, err = _inspect_gltf_header(gltf_header)
+    return depth, depth_ok, err
 
 
 def validate_vr_glb_twin_placement(
@@ -403,6 +470,8 @@ def compile_bilingual_viseme_track(text: str) -> list[str]:
         viseme = _SINGLE_CHAR_VISEME_MAP.get(ch)
         if viseme is not None:
             track.append(viseme)
+        elif ch in ("\u0651", "\u0652") or unicodedata.combining(ch) != 0:
+            continue
         elif not track or track[-1] != "Rest":
             track.append("Rest")
 
@@ -461,7 +530,7 @@ def _has_dielectric_ior(gltf_header: dict[str, Any], target_ior: float = EYEGLAS
 
 
 def validate_twin_glb_rig_and_blinks(
-    gltf_header: dict[str, Any],
+    gltf_header: dict[str, Any] | str | bytes | bytearray,
     *,
     blink_weights_by_viseme: dict[str, float],
     synthetic_yaw_deg: float = 0.0,
@@ -470,11 +539,11 @@ def validate_twin_glb_rig_and_blinks(
     """Validate 15-viseme rig completeness, open-vowel zero blinks, yaw, and eyeglasses IOR."""
     violations: list[str] = []
 
-    depth, depth_ok, depth_err = _inspect_gltf_depth(gltf_header)
+    depth, depth_ok, parsed_header, depth_err = _inspect_gltf_header(gltf_header)
     if depth_err is not None:
         violations.append(depth_err)
 
-    target_names = _extract_target_names(gltf_header) if isinstance(gltf_header, dict) else set()
+    target_names = _extract_target_names(parsed_header) if isinstance(parsed_header, dict) else set()
     missing_visemes = tuple(name for name in REQUIRED_VISEME_TARGETS if name not in target_names)
     visemes_ok = len(missing_visemes) == 0
     if not visemes_ok:
@@ -506,7 +575,7 @@ def validate_twin_glb_rig_and_blinks(
         violations.append(f"SYNTHETIC_YAW_FORBIDDEN: {synthetic_yaw_deg!r}")
 
     if require_dielectric_ior:
-        ior_ok = isinstance(gltf_header, dict) and _has_dielectric_ior(gltf_header)
+        ior_ok = isinstance(parsed_header, dict) and _has_dielectric_ior(parsed_header)
         if not ior_ok:
             violations.append(f"EYEGLASSES_DIELECTRIC_IOR_MISSING: expected {EYEGLASSES_DIELECTRIC_IOR}")
     else:

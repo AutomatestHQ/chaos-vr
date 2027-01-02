@@ -29,7 +29,11 @@ def _is_finite_real(value: object) -> bool:
 
 def _is_harakat_or_combining(ch: str) -> bool:
     code = ord(ch)
-    return (0x064B <= code <= 0x065F) or code == 0x0670 or unicodedata.combining(ch) != 0
+    return (
+        (0x064B <= code <= 0x065F)
+        or code in (0x0640, 0x0670, 0x200C, 0x200D)
+        or unicodedata.combining(ch) != 0
+    )
 
 
 def normalize_vr_locale(locale: str) -> str:
@@ -83,7 +87,10 @@ def persona_tag(persona_id: str, locale: str) -> str:
     clean_id = persona_id.strip()
     if not clean_id:
         raise ValueError("persona_id must not be empty")
-    return f"{clean_id}:{normalize_vr_locale(locale)}"
+    norm = normalize_vr_locale(locale)
+    if norm not in SUPPORTED_VR_LOCALES:
+        raise ValueError(f"unsupported or collapsed locale: {locale!r}")
+    return f"{clean_id}:{norm}"
 
 
 def split_harakat_safe(text: str, max_chars: int) -> list[str]:
@@ -175,7 +182,7 @@ def evaluate_spatial_voice_persona_frame(
     if not _is_strict_int(coppa_egress_bytes) or coppa_egress_bytes != 0:
         violations.append(f"coppa_egress_nonzero:{coppa_egress_bytes}")
 
-    if not isinstance(accent_hex, str) or accent_hex.strip().upper() not in VOXEL_EMERALD_PALETTE:
+    if not isinstance(accent_hex, str) or accent_hex.upper() not in VOXEL_EMERALD_PALETTE:
         violations.append(f"invalid_accent_hex:{accent_hex}")
 
     return {

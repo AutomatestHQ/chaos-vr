@@ -118,6 +118,10 @@ class TestVrSpatialTutorDiagnosticAndVoiceComfortGovernor(unittest.TestCase):
 
         for bad_snap in (
             NeuralDiagnosticSnapshot([], 1e-2, 0.1, 1.0),
+            NeuralDiagnosticSnapshot({}, 1e-2, 0.1, 1.0),  # type: ignore[arg-type]
+            NeuralDiagnosticSnapshot("0.1", 1e-2, 0.1, 1.0),  # type: ignore[arg-type]
+            NeuralDiagnosticSnapshot(b"123", 1e-2, 0.1, 1.0),  # type: ignore[arg-type]
+            NeuralDiagnosticSnapshot(bytearray(b"123"), 1e-2, 0.1, 1.0),  # type: ignore[arg-type]
             NeuralDiagnosticSnapshot([math.nan], 1e-2, 0.1, 1.0),
             NeuralDiagnosticSnapshot([math.inf], 1e-2, 0.1, 1.0),
             NeuralDiagnosticSnapshot([True], 1e-2, 0.1, 1.0),  # type: ignore[list-item]
@@ -127,6 +131,33 @@ class TestVrSpatialTutorDiagnosticAndVoiceComfortGovernor(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 evaluate_neural_diagnostics(bad_snap)
+
+    def test_log10_ud_extreme_magnitudes_do_not_overflow_or_underflow(self) -> None:
+        _, lo, v_lo = evaluate_neural_diagnostics(NeuralDiagnosticSnapshot([0.1], 1e-200, 1e-200, 1.0))
+        self.assertAlmostEqual(lo, -400.0, places=4)
+        self.assertTrue(any(v.startswith("log10_ud_out_of_band") for v in v_lo))
+
+        _, hi, v_hi = evaluate_neural_diagnostics(NeuralDiagnosticSnapshot([0.1], 1e200, 1e200, 1.0))
+        self.assertAlmostEqual(hi, 400.0, places=4)
+        self.assertTrue(any(v.startswith("log10_ud_out_of_band") for v in v_hi))
+
+        _, mid, v_mid = evaluate_neural_diagnostics(NeuralDiagnosticSnapshot([0.1], 1e-200, 1e197, 1.0))
+        self.assertAlmostEqual(mid, -3.0, places=4)
+        self.assertEqual(v_mid, [])
+
+    def test_unrounded_boundary_comparison_catches_tiny_overages(self) -> None:
+        # 1001 / 20001 = 5.00474976...% -> rounds to 5.00 at 2 decimals, must STILL fail.
+        acts = [0.98] * 1001 + [0.1] * (20001 - 1001)
+        sat_pct, _, v_sat = evaluate_neural_diagnostics(NeuralDiagnosticSnapshot(acts, 1e-2, 0.1, 1.0))
+        self.assertEqual(sat_pct, 5.0)
+        self.assertTrue(any(v.startswith("activation_saturation_exceeded") for v in v_sat))
+
+        # 10**(-3.50004) rounds to -3.5 at 4 decimals, must STILL fail.
+        _, log10_ud, v_ud = evaluate_neural_diagnostics(
+            NeuralDiagnosticSnapshot([0.1], 10.0 ** (-3.50004), 1.0, 1.0)
+        )
+        self.assertEqual(log10_ud, -3.5)
+        self.assertTrue(any(v.startswith("log10_ud_out_of_band") for v in v_ud))
 
     def test_spatial_comfort_violations_and_vignette_onset(self) -> None:
         pose = SpatialComfortPose(
@@ -170,6 +201,10 @@ class TestVrSpatialTutorDiagnosticAndVoiceComfortGovernor(unittest.TestCase):
         too_fast = SpatialComfortPose(72, 0.0, 0.0, 0.0, 61.0, True, 1.0, 1.0)
         _, vfast = evaluate_spatial_comfort(too_fast)
         self.assertTrue(any(v.startswith("turn_rate_hard_reject") for v in vfast))
+
+        barely_fast = SpatialComfortPose(72, 0.0, 0.0, 0.0, 60.001, True, 1.0, 1.0)
+        _, vbarely = evaluate_spatial_comfort(barely_fast)
+        self.assertIn("turn_rate_hard_reject:60.001", vbarely)
 
     def test_spatial_comfort_rejects_nan_inf_bool_and_negative_turn(self) -> None:
         pose = SpatialComfortPose(

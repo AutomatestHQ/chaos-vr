@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import struct
 import sys
+import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
@@ -230,6 +232,120 @@ class BlsVrGlbTwinAndComfortGateTest(unittest.TestCase):
         self.assertEqual(res_bad["missing_visemes"], ("BrowUp",))
         self.assertFalse(res_bad["ior_ok"])
         self.assertFalse(res_bad["yaw_ok"])
+
+    def test_r1_shared_dag_30_levels_memoized_fast(self) -> None:
+        dag: dict[str, object] = {"v": 1}
+        for _ in range(30):
+            dag = {"a": dag, "b": dag}
+        t0 = time.perf_counter()
+        depth = _json_depth(dag)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertEqual(depth, 31)
+        self.assertLess(elapsed_ms, 10.0, f"Shared DAG took {elapsed_ms:.2f}ms")
+
+        cyc: dict[str, object] = {}
+        cyc["self"] = cyc
+        with self.assertRaisesRegex(ValueError, "GLTF_JSON_CYCLE"):
+            _json_depth(cyc)
+
+    def test_r1_nonfinite_json_and_non_object_root_rejected(self) -> None:
+        for bad in ('{"x":NaN}', '{"x":Infinity}', '{"x":-Infinity}', "[]", "123", '"hi"', "true", "null"):
+            res = validate_vr_glb_twin_placement(
+                bad,
+                distance_m=1.4,
+                disparity_deg=1.0,
+                flash_hz=1.0,
+                refresh_hz=90,
+                binaural_dba=70.0,
+                true_peak_dbtp=-2.0,
+            )
+            self.assertFalse(res["ok"], f"Expected rejection for {bad}")
+            self.assertFalse(res["depth_ok"])
+
+        res_nan = validate_vr_glb_twin_placement(
+            {"x": float("inf")},
+            distance_m=1.4,
+            disparity_deg=1.0,
+            flash_hz=1.0,
+            refresh_hz=90,
+            binaural_dba=70.0,
+            true_peak_dbtp=-2.0,
+        )
+        self.assertFalse(res_nan["ok"])
+        self.assertFalse(res_nan["depth_ok"])
+
+    def test_r1_glb_multiple_bin_chunks_and_tab_padding_rejected(self) -> None:
+        json_chunk = struct.pack("<II", 28, GLB_CHUNK_TYPE_JSON) + _pad4(b'{"asset":{"version":"2.0"}}', b" ")
+        bin1 = struct.pack("<II", 4, GLB_CHUNK_TYPE_BIN) + b"\x01\x02\x03\x04"
+        bin2 = struct.pack("<II", 4, GLB_CHUNK_TYPE_BIN) + b"\x05\x06\x07\x08"
+        body = json_chunk + bin1 + bin2
+        two_bin_glb = struct.pack("<4sII", GLB_MAGIC, 2, 12 + len(body)) + body
+        res_two = validate_vr_glb_twin_placement(
+            two_bin_glb,
+            distance_m=1.4,
+            disparity_deg=1.0,
+            flash_hz=1.0,
+            refresh_hz=90,
+            binaural_dba=70.0,
+            true_peak_dbtp=-2.0,
+        )
+        self.assertFalse(res_two["ok"])
+        self.assertTrue(any("GLB_MULTIPLE_BIN_CHUNKS" in v for v in res_two["violations"]))  # type: ignore[union-attr]
+
+        tab_pad_glb = _build_glb(b'{"asset":{"version":"2.0"}}\t')
+        res_tab = validate_vr_glb_twin_placement(
+            tab_pad_glb,
+            distance_m=1.4,
+            disparity_deg=1.0,
+            flash_hz=1.0,
+            refresh_hz=90,
+            binaural_dba=70.0,
+            true_peak_dbtp=-2.0,
+        )
+        self.assertFalse(res_tab["ok"])
+        self.assertTrue(any("GLB_JSON_INVALID_PADDING" in v for v in res_tab["violations"]))  # type: ignore[union-attr]
+
+    def test_r1_empty_container_depth_33_raw_json_rejected(self) -> None:
+        raw_33 = '{"a":' * 32 + "{}" + "}" * 32
+        res = validate_vr_glb_twin_placement(
+            raw_33,
+            distance_m=1.4,
+            disparity_deg=1.0,
+            flash_hz=1.0,
+            refresh_hz=90,
+            binaural_dba=70.0,
+            true_peak_dbtp=-2.0,
+        )
+        self.assertFalse(res["ok"])
+        self.assertFalse(res["depth_ok"])
+        self.assertEqual(res["gltf_depth"], 33)
+
+    def test_r1_rig_validation_accepts_json_str_and_glb_bytes(self) -> None:
+        good_header = {
+            "asset": {"version": "2.0"},
+            "meshes": [{"extras": {"targetNames": list(REQUIRED_VISEME_TARGETS)}}],
+            "materials": [{"extensions": {"KHR_materials_ior": {"ior": EYEGLASSES_DIELECTRIC_IOR}}}],
+        }
+        zero_blinks = {v: 0.0 for v in OPEN_VOWEL_VISEMES}
+        raw_str = json.dumps(good_header)
+        raw_glb = _build_glb(raw_str.encode("utf-8"))
+
+        for payload in (raw_str, raw_glb):
+            res = validate_twin_glb_rig_and_blinks(
+                payload,
+                blink_weights_by_viseme=zero_blinks,
+                synthetic_yaw_deg=0.0,
+                require_dielectric_ior=True,
+            )
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["visemes_ok"])
+            self.assertTrue(res["ior_ok"])
+
+    def test_r1_arabic_harakat_no_mid_word_rest(self) -> None:
+        for word in ("\u0645\u064e\u0631\u0652\u062d\u064e\u0628\u064b\u0627", "\u0645\u064f\u062d\u064e\u0645\u0651\u064e\u062f"):
+            track = compile_bilingual_viseme_track(word)
+            self.assertNotIn("Rest", track, f"Unexpected mid-word Rest in {word!r}: {track}")
+            self.assertIn("Mm", track)
 
 
 if __name__ == "__main__":

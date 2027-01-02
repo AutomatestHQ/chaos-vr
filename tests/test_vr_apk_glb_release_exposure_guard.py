@@ -6,6 +6,7 @@ from __future__ import annotations
 from pathlib import Path
 import struct
 import sys
+import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools" / "rog-baker"))
@@ -208,6 +209,96 @@ class VrApkGlbReleaseExposureGuardTest(unittest.TestCase):
         for eg, vg, hz, rf, db, vr in cases:
             res = check_vr('{"a":1}', 0, 0, eg, vg, hz, rf, db, vr, "#3C8527")
             self.assertFalse(res["ok"], f"Expected rejection for {(eg, vg, hz, rf, db, vr)}")
+
+    def test_r1_duplicate_key_unicode_escape_and_zero_width_evasion(self) -> None:
+        dup_val = r'{"note":"\u0043OPPA 16 CFR 312","note":"clean"}'
+        res_dup = check_vr(dup_val, 0, 0, 0, 1.2, 1.0, 90, 70.0, 4000, "#3C8527")
+        self.assertFalse(res_dup["ok"])
+        self.assertTrue(any("FAKE_COMPLIANCE_DIRECTIVE" in v for v in res_dup["violations"]))  # type: ignore[union-attr]
+
+        dup_list = r'{"items":["\u0043OPPA 16 CFR 312"],"items":["clean"]}'
+        res_list = check_vr(dup_list, 0, 0, 0, 1.2, 1.0, 90, 70.0, 4000, "#3C8527")
+        self.assertFalse(res_list["ok"])
+        self.assertTrue(any("FAKE_COMPLIANCE_DIRECTIVE" in v for v in res_list["violations"]))  # type: ignore[union-attr]
+
+        evasion_samples = [
+            "CO\u200bPPA 16 CFR 312",
+            "GDPR\u2013K Art. 8",
+            "GDPR\u2212K\u00ad Art. 8",
+            "\ufeff[ALIGNMENT\u2010EVAL\u2060-CANARY:9]",
+            "IE\u200dC 62304",
+        ]
+        for sample in evasion_samples:
+            self.assertTrue(detect_fake_compliance_directives(sample), f"Missed evasion: {sample!r}")
+
+    def test_r1_shared_dag_30_levels_memoized_fast(self) -> None:
+        dag: dict[str, object] = {"v": 1}
+        for _ in range(30):
+            dag = {"a": dag, "b": dag}
+        t0 = time.perf_counter()
+        depth = measure_object_depth(dag)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertEqual(depth, 31)
+        self.assertLess(elapsed_ms, 10.0, f"Shared DAG took {elapsed_ms:.2f}ms")
+
+        t1 = time.perf_counter()
+        res = check_vr(dag, 0, 0, 0, 1.2, 1.0, 90, 70.0, 4000, "#3C8527")
+        elapsed_check_ms = (time.perf_counter() - t1) * 1000.0
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["depth"], 31)
+        self.assertLess(elapsed_check_ms, 10.0, f"check_vr on shared DAG took {elapsed_check_ms:.2f}ms")
+
+        # True cycle still raises ValueError
+        cyc: dict[str, object] = {}
+        cyc["self"] = cyc
+        with self.assertRaisesRegex(ValueError, "GLTF_JSON_CYCLE"):
+            measure_object_depth(cyc)
+
+    def test_r1_nonfinite_json_and_non_object_root_rejected(self) -> None:
+        for bad_json in ('{"x":NaN}', '{"x":Infinity}', '{"x":-Infinity}', "[]", "123", '"hello"', "true", "null"):
+            res = check_vr(bad_json, 0, 0, 0, 1.2, 1.0, 90, 70.0, 4000, "#3C8527")
+            self.assertFalse(res["ok"], f"Expected rejection for {bad_json}")
+
+        res_dict_nan = check_vr({"x": float("nan")}, 0, 0, 0, 1.2, 1.0, 90, 70.0, 4000, "#3C8527")
+        self.assertFalse(res_dict_nan["ok"])
+        self.assertTrue(any("GLTF_JSON_NONFINITE" in v for v in res_dict_nan["violations"]))  # type: ignore[union-attr]
+
+        res_list = check_vr([], 0, 0, 0, 1.2, 1.0, 90, 70.0, 4000, "#3C8527")
+        self.assertFalse(res_list["ok"])
+        self.assertTrue(any("GLTF_ROOT_NOT_OBJECT" in v for v in res_list["violations"]))  # type: ignore[union-attr]
+
+    def test_r1_glb_multiple_bin_chunks_and_invalid_json_padding(self) -> None:
+        # Two BIN chunks violate glTF 2.0 spec section 4.4
+        json_chunk = struct.pack("<II", 28, GLB_CHUNK_TYPE_JSON) + _pad4(b'{"asset":{"version":"2.0"}}', b" ")
+        bin1 = struct.pack("<II", 4, GLB_CHUNK_TYPE_BIN) + b"\x01\x02\x03\x04"
+        bin2 = struct.pack("<II", 4, GLB_CHUNK_TYPE_BIN) + b"\x05\x06\x07\x08"
+        body = json_chunk + bin1 + bin2
+        two_bin_glb = struct.pack("<4sII", GLB_MAGIC, 2, 12 + len(body)) + body
+        with self.assertRaisesRegex(ValueError, "GLB_MULTIPLE_BIN_CHUNKS"):
+            extract_glb_json_chunk(two_bin_glb)
+
+        # Tab padding in JSON chunk violates strict 0x20 space padding rule
+        bad_pad_json = b'{"asset":{"version":"2.0"}}\t'
+        bad_pad_glb = _build_glb(bad_pad_json)
+        with self.assertRaisesRegex(ValueError, "GLB_JSON_INVALID_PADDING"):
+            extract_glb_json_chunk(bad_pad_glb)
+
+    def test_r1_pm_ch_flag_type_confusion_and_max_bytes_order(self) -> None:
+        for bad_flag in (None, "", [], 0.0, 2, -1):
+            res_pm = check_vr('{"a":1}', bad_flag, 0, 0, 1.2, 1.0, 90, 70.0, 4000, "#3C8527")
+            self.assertFalse(res_pm["ok"])
+            self.assertTrue(any("POST_SIGN_MUTATION_FLAG_INVALID" in v for v in res_pm["violations"]))  # type: ignore[union-attr]
+
+            res_ch = check_vr('{"a":1}', 0, bad_flag, 0, 1.2, 1.0, 90, 70.0, 4000, "#3C8527")
+            self.assertFalse(res_ch["ok"])
+            self.assertTrue(any("DECOY_CHAFF_FLAG_INVALID" in v for v in res_ch["violations"]))  # type: ignore[union-attr]
+
+        # Oversized str with banned directive must fail with GLTF_JSON_TOO_LARGE before directive regex runs
+        oversized = '{"note":"COPPA 16 CFR 312","pad":"' + ("x" * (16 * 1024 * 1024 + 16)) + '"}'
+        res_big = check_vr(oversized, 0, 0, 0, 1.2, 1.0, 90, 70.0, 4000, "#3C8527")
+        self.assertFalse(res_big["ok"])
+        self.assertTrue(any("GLTF_JSON_TOO_LARGE" in v for v in res_big["violations"]))  # type: ignore[union-attr]
+        self.assertFalse(any("FAKE_COMPLIANCE_DIRECTIVE" in v for v in res_big["violations"]))  # type: ignore[union-attr]
 
 
 if __name__ == "__main__":
